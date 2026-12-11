@@ -14,7 +14,6 @@ pub struct FmDemod {
     bw: f32,
     headroom: f32,
     devmax: f32,
-    modbw: f32,
     threshold_extend: bool,
     pll_enabled: bool,
     pll: Pll,
@@ -41,7 +40,6 @@ pub struct FmDemod {
     tone_integrate: usize,
     foffset_alpha: f32,
     stats: DemodStats,
-    blocktime: f64,
 }
 
 impl FmDemod {
@@ -66,7 +64,6 @@ impl FmDemod {
             bw,
             headroom: cfg.headroom,
             devmax: 5000.0,
-            modbw: 3000.0,
             threshold_extend: cfg.threshold_extend,
             pll_enabled: cfg.pll,
             pll: Pll::new(),
@@ -91,7 +88,6 @@ impl FmDemod {
             tone_integrate,
             foffset_alpha: 1.0 - (-(blocktime as f32) / 1.0).exp(),
             stats: DemodStats::default(),
-            blocktime,
         };
         d.pll.set_limits(-0.5, 0.5);
         d

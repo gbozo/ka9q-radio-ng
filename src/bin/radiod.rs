@@ -122,10 +122,11 @@ fn main() {
         STOP.store(true, Ordering::SeqCst);
     }
     let running = radiod.running_flag();
+    let handler = on_signal as *const () as libc::sighandler_t;
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGQUIT, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGQUIT, handler);
     }
     {
         let running = running.clone();

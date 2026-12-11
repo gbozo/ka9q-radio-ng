@@ -757,10 +757,6 @@ fn finish(ssrc: u32, generation: u64, event_tx: &Sender<ChannelEvent>) {
     let _ = event_tx.send(ChannelEvent::Finished { ssrc, generation });
 }
 
-fn fe_snapshot(frontend: &Arc<Mutex<FrontendStatus>>) -> FrontendStatus {
-    frontend.lock().unwrap().clone()
-}
-
 /// Send a compound RTCP SR + SDES packet like rtcp.c.
 fn send_rtcp(out: &UdpSender, runtime: &ChannelRuntime, start_gps_ns: u64, hostname: &str) {
     let packet = rtcp_compound(&RtcpReport {

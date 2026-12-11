@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_longlong, c_void};
-type c_size_t = usize;
+type CSizeT = usize;
 use std::sync::Arc;
 
 use libloading::Library;
@@ -107,64 +107,62 @@ pub(crate) fn single_element_target(
 
 #[repr(C)]
 struct SoapyKwargs {
-    size: c_size_t,
+    size: CSizeT,
     keys: *mut *mut c_char,
     vals: *mut *mut c_char,
 }
 
-type EnumerateFn = unsafe extern "C" fn(*const SoapyKwargs, *mut c_size_t) -> *mut SoapyKwargs;
+type EnumerateFn = unsafe extern "C" fn(*const SoapyKwargs, *mut CSizeT) -> *mut SoapyKwargs;
 type MakeFn = unsafe extern "C" fn(*const SoapyKwargs) -> *mut c_void;
 type UnmakeFn = unsafe extern "C" fn(*mut c_void);
-type SetSampleRateFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64) -> c_int;
-type GetSampleRateFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> f64;
+type SetSampleRateFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, f64) -> c_int;
+type GetSampleRateFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT) -> f64;
 type SetFrequencyFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64, *const SoapyKwargs) -> c_int;
-type GetFrequencyFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> f64;
-type SetGainFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64) -> c_int;
-type GetGainFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> f64;
-type SetGainModeFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, bool) -> c_int;
-type HasGainModeFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> bool;
-type SetAntennaFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char) -> c_int;
-type SetFrequencyCorrectionFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64) -> c_int;
-type HasFrequencyCorrectionFn = unsafe extern "C" fn(*const c_void, c_int, c_size_t) -> bool;
-type GetFrequencyCorrectionFn = unsafe extern "C" fn(*const c_void, c_int, c_size_t) -> f64;
-type SetBandwidthFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64) -> c_int;
-type GetBandwidthFn = unsafe extern "C" fn(*const c_void, c_int, c_size_t) -> f64;
-type GetNumChannelsFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_size_t;
+    unsafe extern "C" fn(*mut c_void, c_int, CSizeT, f64, *const SoapyKwargs) -> c_int;
+type GetFrequencyFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT) -> f64;
+type SetGainFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, f64) -> c_int;
+type GetGainFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT) -> f64;
+type SetGainModeFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, bool) -> c_int;
+type HasGainModeFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT) -> bool;
+type SetAntennaFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char) -> c_int;
+type SetFrequencyCorrectionFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, f64) -> c_int;
+type HasFrequencyCorrectionFn = unsafe extern "C" fn(*const c_void, c_int, CSizeT) -> bool;
+type GetFrequencyCorrectionFn = unsafe extern "C" fn(*const c_void, c_int, CSizeT) -> f64;
+type SetBandwidthFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, f64) -> c_int;
+type GetBandwidthFn = unsafe extern "C" fn(*const c_void, c_int, CSizeT) -> f64;
+type GetNumChannelsFn = unsafe extern "C" fn(*mut c_void, c_int) -> CSizeT;
 type GetStreamFormatsFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *mut c_size_t) -> *mut *mut c_char;
-type StringsClearFn = unsafe extern "C" fn(*mut *mut *mut c_char, c_size_t);
+    unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *mut CSizeT) -> *mut *mut c_char;
+type StringsClearFn = unsafe extern "C" fn(*mut *mut *mut c_char, CSizeT);
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type SetupStreamFn = unsafe extern "C" fn(
     *mut c_void,
     c_int,
     *const c_char,
-    *const c_size_t,
-    c_size_t,
+    *const CSizeT,
+    CSizeT,
     *const SoapyKwargs,
 ) -> *mut c_void;
-type ActivateStreamFn = unsafe extern "C" fn(*mut c_void, c_int, c_longlong, c_size_t) -> c_int;
+type ActivateStreamFn = unsafe extern "C" fn(*mut c_void, c_int, c_longlong, CSizeT) -> c_int;
 type ReadStreamFn = unsafe extern "C" fn(
     *mut c_void,
     *const *mut c_void,
-    c_size_t,
+    CSizeT,
     *mut c_int,
     *mut c_longlong,
     c_long,
 ) -> c_int;
-type DeactivateStreamFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> c_int;
+type DeactivateStreamFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT) -> c_int;
 type CloseStreamFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type KwargsClearFn = unsafe extern "C" fn(*mut SoapyKwargs);
-type KwargsListClearFn = unsafe extern "C" fn(*mut SoapyKwargs, c_size_t);
+type KwargsListClearFn = unsafe extern "C" fn(*mut SoapyKwargs, CSizeT);
 type GetSampleRateRangeFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *mut c_size_t) -> *mut SoapyRange;
+    unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *mut CSizeT) -> *mut SoapyRange;
 type ListGainsFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *mut c_size_t) -> *mut *mut c_char;
-type GetGainRangeFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char) -> SoapyRange;
+    unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *mut CSizeT) -> *mut *mut c_char;
+type GetGainRangeFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char) -> SoapyRange;
 type SetGainElementFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char, f64) -> c_int;
-type GetGainElementFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char) -> f64;
+    unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char, f64) -> c_int;
+type GetGainElementFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char) -> f64;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct Api {
@@ -180,7 +178,6 @@ struct Api {
     deactivate_stream: DeactivateStreamFn,
     close_stream: CloseStreamFn,
     enumerate: Option<EnumerateFn>,
-    kwargs_clear: Option<KwargsClearFn>,
     kwargs_list_clear: Option<KwargsListClearFn>,
     get_sample_rate: Option<GetSampleRateFn>,
     get_frequency: Option<GetFrequencyFn>,
@@ -255,7 +252,6 @@ impl Api {
                 deactivate_stream: *lib.get(b"SoapySDRDevice_deactivateStream")?,
                 close_stream: *lib.get(b"SoapySDRDevice_closeStream")?,
                 enumerate: lib.get(b"SoapySDRDevice_enumerate").ok().map(|s| *s),
-                kwargs_clear: lib.get(b"SoapySDRKwargs_clear").ok().map(|s| *s),
                 kwargs_list_clear: lib.get(b"SoapySDRKwargsList_clear").ok().map(|s| *s),
                 get_sample_rate: lib.get(b"SoapySDRDevice_getSampleRate").ok().map(|s| *s),
                 get_frequency: lib.get(b"SoapySDRDevice_getFrequency").ok().map(|s| *s),
@@ -311,9 +307,9 @@ impl Api {
 
     /// Advertised receive sample-rate ranges.  `None` means the library is too
     /// old to expose the symbol, so the request is used as-is.
-    fn sample_rate_ranges(&self, dev: *mut c_void, channel: c_size_t) -> Option<Vec<SoapyRange>> {
+    fn sample_rate_ranges(&self, dev: *mut c_void, channel: CSizeT) -> Option<Vec<SoapyRange>> {
         let get = self.get_sample_rate_range?;
-        let mut count: c_size_t = 0;
+        let mut count: CSizeT = 0;
         let list = unsafe { get(dev, SOAPY_SDR_RX, channel, &mut count) };
         if list.is_null() {
             return Some(Vec::new());
@@ -329,11 +325,11 @@ impl Api {
 
     /// Named gain stages and their ranges.  Empty when the library does not
     /// expose `listGains` or the driver reports no named elements.
-    fn gain_elements(&self, dev: *mut c_void, channel: c_size_t) -> Vec<GainElement> {
+    fn gain_elements(&self, dev: *mut c_void, channel: CSizeT) -> Vec<GainElement> {
         let Some(list_fn) = self.list_gains else {
             return Vec::new();
         };
-        let mut count: c_size_t = 0;
+        let mut count: CSizeT = 0;
         let mut list = unsafe { list_fn(dev, SOAPY_SDR_RX, channel, &mut count) };
         if list.is_null() {
             return Vec::new();
@@ -380,9 +376,9 @@ impl Api {
 
     /// `None` means the library is too old to expose the format list, in which
     /// case the caller simply tries the format.
-    fn format_available(&self, dev: *mut c_void, channel: c_size_t, wanted: &str) -> Option<bool> {
+    fn format_available(&self, dev: *mut c_void, channel: CSizeT, wanted: &str) -> Option<bool> {
         let get = self.get_stream_formats?;
-        let mut count: c_size_t = 0;
+        let mut count: CSizeT = 0;
         let mut list = unsafe { get(dev, SOAPY_SDR_RX, channel, &mut count) };
         if list.is_null() {
             return Some(false);
@@ -498,7 +494,7 @@ pub struct SoapySource {
     api: Api,
     dev: *mut c_void,
     stream: *mut c_void,
-    channel: c_size_t,
+    channel: CSizeT,
     format: SampleFormat,
     samprate: f64,
     frequency: f64,
@@ -807,7 +803,7 @@ impl SoapySource {
                 }
             }
             let name = CString::new(fmt.name()).unwrap();
-            let channels: [c_size_t; 1] = [channel];
+            let channels: [CSizeT; 1] = [channel];
             let stream = unsafe {
                 (s.api.setup_stream)(
                     s.dev,
@@ -1255,7 +1251,7 @@ pub fn enumerate() -> Vec<String> {
         return Vec::new();
     };
     let empty = Kwargs::default();
-    let mut length: c_size_t = 0;
+    let mut length: CSizeT = 0;
     let list = unsafe { en(&empty.args, &mut length) };
     if list.is_null() {
         return Vec::new();

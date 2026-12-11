@@ -572,7 +572,7 @@ impl Radiod {
 
     fn add_channel(&mut self, cfg: ChannelConfig, ssrc: u32) -> Result<()> {
         let fe = self.frontend.lock().unwrap().clone();
-        let mut rt = ChannelRuntime::new(
+        let rt = ChannelRuntime::new(
             cfg,
             ssrc,
             &self.spec,
@@ -919,7 +919,7 @@ impl Radiod {
             cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, cfg.use_dns);
         }
         let fe = self.frontend.lock().unwrap().clone();
-        let mut runtime = ChannelRuntime::new(
+        let runtime = ChannelRuntime::new(
             cfg,
             ssrc,
             &self.spec,

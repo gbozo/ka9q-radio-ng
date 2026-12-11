@@ -55,7 +55,6 @@ pub struct SpectrumDemod {
     step_override: Option<f32>,
     noise_bw: f32,
     stats: DemodStats,
-    blocktime: f64,
 }
 
 fn goodchoice(n: usize) -> bool {
@@ -186,7 +185,6 @@ impl SpectrumDemod {
             step_override: None,
             noise_bw,
             stats: DemodStats::default(),
-            blocktime,
         }
     }
 
