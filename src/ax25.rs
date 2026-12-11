@@ -187,6 +187,47 @@ impl Ax25Frame {
         s.push_str(&String::from_utf8_lossy(&self.info));
         s
     }
+
+    /// APRS-IS monitor line, including C's `qAO,USER` path and filters.
+    /// Returns `None` for frames C deliberately refuses to relay.
+    pub fn tnc2_for_is(&self, user: &str) -> Option<String> {
+        if self.control != 0x03 || self.pid != Some(0xf0) || self.info.is_empty() {
+            return None;
+        }
+        if self.info.first() == Some(&b'{') {
+            return None;
+        }
+        if self
+            .digipeaters
+            .iter()
+            .any(|d| d.to_string().eq_ignore_ascii_case("TCPIP"))
+        {
+            return None;
+        }
+        let mut out = format!("{}>{}", self.source, self.destination);
+        for d in &self.digipeaters {
+            out.push(',');
+            out.push_str(&d.to_string());
+            if d.repeated {
+                out.push('*');
+            }
+        }
+        out.push_str(",qAO,");
+        out.push_str(user);
+        out.push(':');
+        let mut info = Vec::with_capacity(self.info.len());
+        for &b in &self.info {
+            let c = b & 0x7f;
+            if c != b'\r' && c != b'\n' && c != 0 {
+                info.push(c);
+            }
+        }
+        if info.is_empty() {
+            return None;
+        }
+        out.push_str(&String::from_utf8_lossy(&info));
+        Some(out)
+    }
 }
 
 /// CRC-16/X.25 (poly 0x1021, init 0xFFFF, reflected).
@@ -593,6 +634,22 @@ mod tests {
             pid: Some(0xf0),
             info: info.to_vec(),
         }
+    }
+
+    #[test]
+    fn tnc2_for_is_builds_qao_and_filters() {
+        let mut f = sample_frame(b"hello\r\n");
+        let line = f.tnc2_for_is("N0CALL").unwrap();
+        assert_eq!(line, "N0CALL-1>APRS,qAO,N0CALL:hello");
+        // Third-party traffic, TCPIP paths and non-UI frames are refused.
+        f.info = b"{third".to_vec();
+        assert!(f.tnc2_for_is("N0CALL").is_none());
+        f.info = b"ok".to_vec();
+        f.control = 0x13;
+        assert!(f.tnc2_for_is("N0CALL").is_none());
+        f.control = 0x03;
+        f.digipeaters.push(Address::new("TCPIP", 0));
+        assert!(f.tnc2_for_is("N0CALL").is_none());
     }
 
     #[test]

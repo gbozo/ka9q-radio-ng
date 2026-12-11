@@ -130,15 +130,24 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::RADIO_FREQUENCY => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetFrequency(t.as_f64()));
+                let f = t.as_f64().abs();
+                if f.is_finite() {
+                    cmds.push(ChannelCommand::SetFrequency(f));
+                }
             }
             StatusType::SHIFT_FREQUENCY => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetShift(t.as_f64()));
+                let f = t.as_f64();
+                if f.is_finite() {
+                    cmds.push(ChannelCommand::SetShift(f));
+                }
             }
             StatusType::FIRST_LO_FREQUENCY => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetFirstLo(t.as_f64()));
+                let f = t.as_f64();
+                if f.is_finite() {
+                    cmds.push(ChannelCommand::SetFirstLo(f));
+                }
             }
             StatusType::OUTPUT_SAMPRATE => {
                 poll_only = false;
@@ -176,11 +185,13 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             StatusType::KAISER_BETA => {
                 poll_only = false;
                 let k = t.as_f32().abs();
-                cmds.push(ChannelCommand::SetFilter {
-                    low: 0.0,
-                    high: 0.0,
-                    kaiser: Some(k),
-                });
+                if k.is_finite() {
+                    cmds.push(ChannelCommand::SetFilter {
+                        low: 0.0,
+                        high: 0.0,
+                        kaiser: Some(k),
+                    });
+                }
             }
             StatusType::SQUELCH_OPEN => {
                 poll_only = false;
@@ -211,15 +222,24 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::GAIN => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetGainDb(t.as_f32()));
+                let v = t.as_f32();
+                if v.is_finite() {
+                    cmds.push(ChannelCommand::SetGainDb(v));
+                }
             }
             StatusType::RF_GAIN => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetRfGain(t.as_f32()));
+                let v = t.as_f32();
+                if v.is_finite() {
+                    cmds.push(ChannelCommand::SetRfGain(v));
+                }
             }
             StatusType::RF_ATTEN => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetRfAttenuation(t.as_f32().abs()));
+                let v = t.as_f32();
+                if v.is_finite() {
+                    cmds.push(ChannelCommand::SetRfAttenuation(v));
+                }
             }
             StatusType::HEADROOM => {
                 poll_only = false;
@@ -263,15 +283,24 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::RESOLUTION_BW => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetResolutionBw(t.as_f32().abs()));
+                let v = t.as_f32().abs();
+                if v.is_finite() && v > 0.0 {
+                    cmds.push(ChannelCommand::SetResolutionBw(v));
+                }
             }
             StatusType::BIN_COUNT => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetBinCount(t.as_i32().max(0)));
+                let v = t.as_i32().abs();
+                if v > 0 {
+                    cmds.push(ChannelCommand::SetBinCount(v));
+                }
             }
             StatusType::CROSSOVER => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetCrossover(t.as_f32().abs()));
+                let v = t.as_f32().abs();
+                if v.is_finite() {
+                    cmds.push(ChannelCommand::SetCrossover(v));
+                }
             }
             StatusType::WINDOW_TYPE => {
                 poll_only = false;
@@ -281,7 +310,10 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::SPECTRUM_SHAPE => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetSpectrumShape(t.as_f32().abs()));
+                let v = t.as_f32().abs();
+                if v.is_finite() {
+                    cmds.push(ChannelCommand::SetSpectrumShape(v));
+                }
             }
             StatusType::SPECTRUM_AVG => {
                 poll_only = false;
@@ -289,9 +321,10 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::SPECTRUM_OVERLAP => {
                 poll_only = false;
-                cmds.push(ChannelCommand::SetSpectrumOverlap(
-                    t.as_f32().clamp(0.0, 0.95),
-                ));
+                let v = t.as_f32();
+                if v.is_finite() && (0.0..1.0).contains(&v) {
+                    cmds.push(ChannelCommand::SetSpectrumOverlap(v));
+                }
             }
             StatusType::SPECTRUM_BASE => {
                 poll_only = false;
@@ -828,10 +861,10 @@ impl ChannelRuntime {
             }
             None => {
                 if let Some(d) = dest {
-                    let sender = UdpSender::new(d, cfg.ttl, true, dest_iface.as_deref())?;
+                    let sender = UdpSender::new_radio(d, cfg.ttl, true, dest_iface.as_deref())?;
                     source_socket = sender.local_addr().ok();
                     out = Some(sender);
-                    status_out = Some(UdpSender::new(
+                    status_out = Some(UdpSender::new_radio(
                         crate::multicast::channel_status_addr(d),
                         cfg.ttl,
                         true,
@@ -1800,8 +1833,18 @@ impl ChannelRuntime {
                 }
             }
             ChannelCommand::SetFilter2(v) => {
-                self.cfg.filter2 = v.abs();
-                return true;
+                let v = v.abs();
+                if v <= 10 {
+                    let old = self.cfg.filter2;
+                    self.cfg.filter2 = v;
+                    if old > 0 && v > 0 {
+                        // C keeps the demod running and only recalculates
+                        // the secondary response.
+                        self.refresh_filters_in_place();
+                        return false;
+                    }
+                    return true;
+                }
             }
             ChannelCommand::SetFilter2Kaiser(v) => {
                 self.cfg.filter2_kaiser_beta = v;
@@ -1819,7 +1862,22 @@ impl ChannelRuntime {
             ChannelCommand::SetUpdate(v) => self.update = v.abs(),
             ChannelCommand::SetOutputDest(sa) => {
                 self.cfg.dest = Some(sa);
-                return true;
+                // C overwrites the output/status destinations in place: the
+                // demod, queue, RTP source port and RTCP/SAP sockets survive.
+                if let Ok(sender) =
+                    UdpSender::new_radio(sa, self.cfg.ttl, true, self.cfg.dest_iface.as_deref())
+                {
+                    self.source_socket = sender.local_addr().ok();
+                    self.out = Some(sender);
+                    if let Ok(status) = UdpSender::new_radio(
+                        crate::multicast::channel_status_addr(sa),
+                        self.cfg.ttl,
+                        true,
+                        self.cfg.dest_iface.as_deref(),
+                    ) {
+                        self.status_out = Some(status);
+                    }
+                }
             }
             ChannelCommand::SetOptions(o) => self.cfg.options_bits(o),
             ChannelCommand::ClearOptions(o) => self.cfg.options_bits_clear(o),
@@ -1880,6 +1938,11 @@ impl ChannelRuntime {
             ChannelCommand::Poll(_) => {}
         }
         false
+    }
+
+    pub(crate) fn apply_preset_in_place(&mut self) {
+        self.demod.apply_config(&self.cfg);
+        self.refresh_filters_in_place();
     }
 
     /// Rebuild the main and secondary filter responses from the live
@@ -1977,7 +2040,9 @@ impl ChannelRuntime {
         fresh.rtp.init = self.rtp.init;
         fresh.rtp.packets = self.rtp.packets;
         fresh.rtp.bytes = self.rtp.bytes;
-        let fresh_update = fresh.update;
+        // STATUS_INTERVAL lives on C's long-lived channel, so a rebuild must
+        // not reset a value set by control.
+        let fresh_update = self.update;
         self.filter = fresh.filter;
         self.filter2 = fresh.filter2;
         self.spec = fresh.spec;

@@ -478,7 +478,8 @@ pub fn spawn_channel(
     // front-end and poll-reply metadata to `Frontend.metadata_dest_socket`
     // verbatim.  Only per-channel beacons use `data-group:5006`, which the
     // runtime sets up in `status_out`.
-    let global_status = UdpSender::new(status_addr, metadata_ttl, true, iface.as_deref()).ok();
+    let global_status =
+        UdpSender::new_radio(status_addr, metadata_ttl, true, iface.as_deref()).ok();
     let mut rtcp_out = if rtcp {
         runtime.cfg.dest.and_then(|d| {
             // rtcp.c always reports through the TTL-1 output socket, even for
@@ -494,7 +495,7 @@ pub fn spawn_channel(
     let mut rtcp_dest = runtime.cfg.dest;
     // sap.mcast.net:9875
     let mut sap_out = if sap {
-        match UdpSender::new(sap_destination(), runtime.cfg.ttl, true, iface.as_deref()) {
+        match UdpSender::new_radio(sap_destination(), runtime.cfg.ttl, true, iface.as_deref()) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("sap socket: {e}");
@@ -512,7 +513,7 @@ pub fn spawn_channel(
             apply_priority(prio);
             let mut last_dropped = 0u64;
             let rtcp_start = gps_time_ns();
-            let mut last_rtcp = Instant::now();
+            let mut last_rtcp = Instant::now() - Duration::from_secs(1);
             let sap_start = unix_time_ns() / 1_000_000_000 + crate::NTP_EPOCH;
             let sap_id = (ssrc ^ sap_start as u32) as u16;
             // sap_send() announces immediately, then every 5 s.
@@ -544,6 +545,11 @@ pub fn spawn_channel(
                             for cmd in req.commands {
                                 if let ChannelCommand::SetPreset(ref p) = cmd {
                                     if presets.section(p).is_some() {
+                                        let old_rate = runtime.cfg.samprate;
+                                        let old_demod = runtime.cfg.demod;
+                                        let old_channels = runtime.cfg.channels;
+                                        let old_encoding = runtime.cfg.encoding;
+                                        let old_filter2 = runtime.cfg.filter2;
                                         runtime.cfg.preset = p.to_string();
                                         runtime.cfg.apply_section(&presets, p, blocktime);
                                         // modes.c quantises every applied
@@ -554,7 +560,36 @@ pub fn spawn_channel(
                                             spec.overlap,
                                         );
                                         runtime.cfg.apply_demod_defaults();
-                                        restart = true;
+                                        // A preset `data =` key retargets the
+                                        // stream (and its status socket) in
+                                        // place, as loadpreset() does.
+                                        if let Some(section) = presets.section(p) {
+                                            if section.get("data").is_some() {
+                                                runtime.cfg.resolve_dest_with_dns(
+                                                    crate::DEFAULT_RTP_PORT,
+                                                    runtime.cfg.use_dns,
+                                                );
+                                                if let Some(dest) = runtime.cfg.dest {
+                                                    runtime.apply(
+                                                        ChannelCommand::SetOutputDest(dest),
+                                                        blocktime,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        // C restarts the demod only when the
+                                        // rate or demod type changes; other
+                                        // preset fields are applied live.
+                                        if runtime.cfg.samprate != old_rate
+                                            || runtime.cfg.demod != old_demod
+                                            || runtime.cfg.channels != old_channels
+                                            || runtime.cfg.encoding != old_encoding
+                                            || runtime.cfg.filter2 != old_filter2
+                                        {
+                                            restart = true;
+                                        } else {
+                                            runtime.apply_preset_in_place();
+                                        }
                                         continue;
                                     }
                                 }
@@ -620,7 +655,8 @@ pub fn spawn_channel(
                 if sap && runtime.cfg.ttl != sap_ttl {
                     sap_ttl = runtime.cfg.ttl;
                     sap_out =
-                        UdpSender::new(sap_destination(), sap_ttl, true, iface.as_deref()).ok();
+                        UdpSender::new_radio(sap_destination(), sap_ttl, true, iface.as_deref())
+                            .ok();
                 }
                 if runtime.deleted {
                     break;
@@ -662,11 +698,13 @@ pub fn spawn_channel(
                 //    arms the output timer, `response_needed` (a squelch close
                 //    or a poll) forces an immediate beacon, and the timer only
                 //    restarts while the channel is producing audio.
+                let mut status_due = false;
+                let mut forced = false;
+                let timer_was_idle = runtime.output_timer == 0;
                 if runtime.update != 0 && runtime.output_timer == 0 && !runtime.silence {
                     runtime.output_timer = 1;
                 }
-                let mut status_due = false;
-                let mut forced = false;
+                let armed = timer_was_idle && runtime.output_timer != 0;
                 if let Some((reply, global_poll)) = pending_status.take() {
                     // Deferred command/poll reply, built after this frame was
                     // processed (C's response() runs on the next iteration).
@@ -693,7 +731,7 @@ pub fn spawn_channel(
                         runtime.output_timer = runtime.update;
                         status_due = true;
                         forced = true;
-                    } else if runtime.update != 0 && runtime.output_timer > 0 {
+                    } else if !armed && runtime.update != 0 && runtime.output_timer > 0 {
                         runtime.output_timer -= 1;
                         if runtime.output_timer == 0 {
                             if !runtime.silence {

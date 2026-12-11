@@ -107,8 +107,11 @@ fn gap_frames(
         return Some(0);
     }
     let delta = ts.wrapping_sub(last_ts) as i32;
-    if delta <= 0 {
+    if delta < 0 {
         return None;
+    }
+    if delta == 0 {
+        return Some(0);
     }
     let gap = delta - last_spp as i32;
     Some(if gap > 0 { gap as u32 } else { 0 })
@@ -921,8 +924,15 @@ fn main() {
                     pkt.marker,
                 ) {
                     Some(pad) => pad,
-                    // Probable duplicate or reordered packet.
-                    None => continue,
+                    // Probable duplicate or reordered packet.  C drops this
+                    // packet but still adopts its timestamp, so the next one
+                    // is judged against the restart rather than the old epoch.
+                    None => {
+                        sess.last_ts = pkt.timestamp;
+                        sess.last_spp = spp;
+                        sess.primed = true;
+                        continue;
+                    }
                 };
                 let mut frames = Vec::new();
                 if pad > 0 {
@@ -1084,8 +1094,10 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_or_reordered_is_dropped() {
-        assert_eq!(gap_frames(true, 1000, 480, 1000, 480, false), None);
+    fn duplicate_or_reordered_is_handled_like_c() {
+        // C returns time_step == 0 and still delivers the packet.
+        assert_eq!(gap_frames(true, 1000, 480, 1000, 480, false), Some(0));
+        // Negative time_step is dropped, but the caller adopts its timestamp.
         assert_eq!(gap_frames(true, 1000, 480, 900, 480, false), None);
     }
 

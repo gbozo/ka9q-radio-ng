@@ -702,6 +702,15 @@ impl FilterOutput {
         self.fine_offset = fine_offset_hz;
     }
 
+    /// Set tuning for a filter driven directly by `execute_filter_output()`
+    /// in C, which has no fine-tuning NCO or block phase adjustment.
+    pub fn set_tuning_direct(&mut self, shift: i32, fine_offset_hz: f64) {
+        self.bin_shift = shift;
+        self.shift = shift;
+        self.fine_offset = fine_offset_hz;
+        self.phase_adjust = 0;
+    }
+
     /// Compute the integer bin shift and residual for a target frequency.
     pub fn compute_tuning(
         input_points: usize,

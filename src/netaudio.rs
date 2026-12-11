@@ -53,6 +53,10 @@ pub struct AudioPacket {
     pub payload: Vec<u8>,
     /// Missing input samples before this packet, from an RTP timestamp jump.
     pub gap_samples: u32,
+    /// Missing samples implied by a timestamp jump even when the packet's
+    /// marker bit suppresses normal gap padding (C's pcmrecord still pads
+    /// WAV/Raw files across a DTX/talkspurt marker).
+    pub marker_gap: u32,
 }
 
 /// Per-SSRC receive state.  A multicast group can carry several channels;
@@ -429,6 +433,7 @@ impl AudioStream {
             payload_len: payload.len(),
             payload: raw_payload,
             gap_samples: ev.samples_skipped,
+            marker_gap: ev.marker_gap,
         }))
     }
 

@@ -23,7 +23,6 @@ use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{AudioPacket, AudioStream, MAX_GAP_FRAMES};
 use ka9q_radio::record::payload_frame_bytes;
-use ka9q_radio::rtp::Encoding;
 
 fn usage() {
     eprintln!(
@@ -39,8 +38,10 @@ fn usage() {
 /// `None` means "use the C default": only big-endian 16-bit PCM (payload
 /// types 10/11 and their `s16be` encoding) is swapped.  `Some(true/false)`
 /// comes from `-b` and overrides the guess.
-fn wants_byteswap(explicit: Option<bool>, encoding: Encoding) -> bool {
-    explicit.unwrap_or(matches!(encoding, Encoding::S16Be))
+fn wants_byteswap(explicit: Option<bool>, payload_type: u8) -> bool {
+    // C pcmcat.c: explicit -b overrides; its automatic guess is hard-coded
+    // to payload types 10 and 11 (16-bit big-endian PCM).
+    explicit.unwrap_or(payload_type == 10 || payload_type == 11)
 }
 
 /// Swap 16-bit words in place, ignoring an odd trailing byte (C divides the
@@ -149,9 +150,8 @@ fn main() {
                 }
             }
             "-b" | "--byteswap" => {
-                // C's -b argument selects byte order explicitly; without it
-                // the RTP payload type decides.
-                byte_order = Some(need().trim() != "0");
+                // C parses the argument as an integer and swaps only for 1.
+                byte_order = Some(need().trim().parse::<i32>().unwrap_or(0) == 1);
             }
             "-d" | "--data" => data = Some(need()),
             "--iface" => iface = Some(need()),
@@ -253,7 +253,7 @@ fn main() {
                     );
                 }
                 let mut payload = pkt.payload.clone();
-                if wants_byteswap(byte_order, pkt.encoding) {
+                if wants_byteswap(byte_order, pkt.payload_type) {
                     byteswap_s16(&mut payload);
                 }
                 // Fill a forward sequence gap with silence like the C
@@ -316,22 +316,24 @@ mod tests {
             marker,
             rate: 48_000,
             channels: 2,
-            encoding: Encoding::S16Be,
+            encoding: ka9q_radio::rtp::Encoding::S16Be,
             samples: Vec::new(),
             payload_len: frames * 4,
             payload: vec![0; frames * 4],
             gap_samples: 0,
+            marker_gap: 0,
         }
     }
 
     #[test]
-    fn byteswap_defaults_to_s16be_only() {
-        assert!(wants_byteswap(None, Encoding::S16Be));
-        assert!(!wants_byteswap(None, Encoding::S16Le));
-        assert!(!wants_byteswap(None, Encoding::Opus));
+    fn byteswap_defaults_to_c_payload_types_10_and_11() {
+        assert!(wants_byteswap(None, 10));
+        assert!(wants_byteswap(None, 11));
+        assert!(!wants_byteswap(None, 112));
+        assert!(!wants_byteswap(None, 116));
         // -b overrides the automatic choice in both directions.
-        assert!(wants_byteswap(Some(true), Encoding::S16Le));
-        assert!(!wants_byteswap(Some(false), Encoding::S16Be));
+        assert!(wants_byteswap(Some(true), 116));
+        assert!(!wants_byteswap(Some(false), 10));
     }
 
     #[test]

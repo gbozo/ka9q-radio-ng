@@ -311,6 +311,9 @@ impl FrontendConfig {
         }
         if let Some(v) = dict.get(&hardware, "agc") {
             cfg.agc = crate::config::parse_bool(v);
+        } else if hardware == "funcube" {
+            // funcube.c defaults AGC on.
+            cfg.agc = true;
         }
         let bias_key = ["bias", "bias-t", "bias_tee", "bias-tee"]
             .iter()
@@ -331,6 +334,14 @@ impl FrontendConfig {
             cfg.direct_sampling =
                 v.parse()
                     .unwrap_or_else(|_| if crate::config::parse_bool(v) { 1 } else { 0 });
+        }
+        if cfg.gaincal.is_none() {
+            // C's native drivers have per-device reference levels.
+            cfg.gaincal = match hardware.as_str() {
+                "rx888" => Some(1.4),
+                "fobos" => Some(if cfg.direct_sampling != 0 { -0.8 } else { -7.1 }),
+                _ => None,
+            };
         }
         if let Some(v) = dict
             .get(&hardware, "offset_tuning")
@@ -401,10 +412,7 @@ impl FrontendConfig {
             cfg.rtl_tcp = parse_dest(v, 1234).ok();
         }
         // Soapy arguments come from `device = driver=...,serial=...`, an
-        // explicit `driver =` key, and `args = ...`.  Only harvest them for
-        // backends that are actually opened through SoapySDR.
-        if matches!(cfg.hardware.as_str(), "soapy" | "bladerf" | "funcube")
-            || cfg.device.starts_with("driver=")
+        // explicit `driver =` key, and `args = ...` for any hardware alias.
         {
             if let Some(driver) = dict.get(&hardware, "driver") {
                 let driver = driver
@@ -430,18 +438,63 @@ impl FrontendConfig {
                 }
             }
         }
+        if hardware == "soapy"
+            && dict.get(&hardware, "frequency").is_none()
+            && dict.get("global", "frequency").is_none()
+        {
+            // soapy.c leaves the device untuned unless `frequency` is set.
+            cfg.frequency = 0.0;
+        }
         cfg.siggen =
             sig_gen::SigGenConfig::from_dictionary(dict, &hardware, cfg.samprate, cfg.frequency);
+        if matches!(
+            hardware.as_str(),
+            "sig_gen" | "siggen" | "sim" | "demo" | "test"
+        ) {
+            cfg.is_real = cfg.siggen.real;
+        }
         Ok(cfg)
     }
 
-    /// Front-end passband edges reported in status.  C uses
-    /// `±if_fraction * samprate`, not a fraction of Nyquist.
+    /// Front-end passband edges reported in status.  C uses per-driver edges,
+    /// not one symmetric fraction for every device.
+    pub fn fe_edges_hz(&self) -> (f32, f32) {
+        self.fe_edges_hz_at(self.samprate as f32)
+    }
+
+    /// Passband edges for a specific actual sample rate (Soapy may snap the
+    /// requested rate).
+    pub fn fe_edges_hz_at(&self, fs: f32) -> (f32, f32) {
+        let frac = self.if_fraction * fs;
+        match self.hardware.as_str() {
+            "airspy" => (-0.47 * fs, -600_000.0),
+            "airspyhf" => (-0.43 * fs, 0.43 * fs),
+            "hackrf" => {
+                let bw = self.bandwidth.unwrap_or(fs as f64 / 2.0) as f32;
+                let bw = bw.min(fs / 2.0);
+                (-bw, bw)
+            }
+            "bladerf" => (-fs, fs),
+            "funcube" => (-75_000.0, 75_000.0),
+            "sdrplay" => (-0.46 * fs, 0.46 * fs),
+            "fobos" | "hydrasdr" => (-0.47 * fs, 0.47 * fs),
+            "rx888" => {
+                if self.direct_sampling != 0 {
+                    (15_000.0, 0.5 * fs)
+                } else {
+                    (-0.5 * fs, -15_000.0)
+                }
+            }
+            "sig_gen" | "siggen" | "sim" | "demo" | "test" if self.is_real => (0.0, 0.5 * fs),
+            _ => (-frac, frac),
+        }
+    }
+
     pub fn fe_low_edge_hz(&self) -> f32 {
-        -self.if_fraction * self.samprate as f32
+        self.fe_edges_hz().0
     }
     pub fn fe_high_edge_hz(&self) -> f32 {
-        self.if_fraction * self.samprate as f32
+        self.fe_edges_hz().1
     }
     pub fn min_if_hz(&self) -> f32 {
         self.fe_low_edge_hz()
@@ -586,7 +639,11 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
 /// Open the dlopen-based RTL-SDR source and apply the generic front-end
 /// settings before the reader starts.
 fn open_rtlsdr(cfg: &FrontendConfig) -> Result<librtlsdr::RtlSdrSource> {
-    let mut source = librtlsdr::RtlSdrSource::open(cfg.device_index, cfg.samprate, cfg.frequency)?;
+    let mut source = if let Some(serial) = cfg.serial.as_deref() {
+        librtlsdr::RtlSdrSource::open_serial(serial, cfg.samprate, cfg.frequency)?
+    } else {
+        librtlsdr::RtlSdrSource::open(cfg.device_index, cfg.samprate, cfg.frequency)?
+    };
     if cfg.ppm != 0 {
         source.set_ppm(cfg.ppm);
     }
@@ -595,6 +652,9 @@ fn open_rtlsdr(cfg: &FrontendConfig) -> Result<librtlsdr::RtlSdrSource> {
     }
     if cfg.direct_sampling != 0 {
         source.set_direct_sampling(cfg.direct_sampling)?;
+        // C enables direct sampling before programming the LO.  librtlsdr
+        // reconfigures the tuner path, so re-apply the frequency afterwards.
+        source.tune(cfg.frequency)?;
     }
     if cfg.offset_tuning {
         source.set_offset_tuning(true)?;
@@ -623,6 +683,7 @@ pub fn soapy_driver_name(hardware: &str) -> &str {
         "sdrplay" => "sdrplay",
         "hydrasdr" => "hydrasdr",
         "fobos" => "fobos",
+        "funcube" => "fcdpp",
         "rx888" => "rx888",
         other => other,
     }

@@ -30,6 +30,9 @@ type ResetBufferFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ReadSyncFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_int) -> c_int;
 type SetBiasTeeFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type GetNameFn = unsafe extern "C" fn(u32) -> *const c_char;
+type GetDeviceCountFn = unsafe extern "C" fn() -> u32;
+type GetDeviceUsbStringsFn =
+    unsafe extern "C" fn(u32, *mut c_char, *mut c_char, *mut c_char) -> c_int;
 
 struct Api {
     _lib: Arc<Library>,
@@ -50,6 +53,8 @@ struct Api {
     get_center_freq: Option<GetCenterFreqFn>,
     get_tuner_gain: Option<GetTunerGainFn>,
     get_name: Option<GetNameFn>,
+    get_device_count: Option<GetDeviceCountFn>,
+    get_device_usb_strings: Option<GetDeviceUsbStringsFn>,
 }
 
 impl Api {
@@ -97,6 +102,8 @@ impl Api {
                 get_center_freq: lib.get(b"rtlsdr_get_center_freq").ok().map(|s| *s),
                 get_tuner_gain: lib.get(b"rtlsdr_get_tuner_gain").ok().map(|s| *s),
                 get_name: lib.get(b"rtlsdr_get_device_name").ok().map(|s| *s),
+                get_device_count: lib.get(b"rtlsdr_get_device_count").ok().map(|s| *s),
+                get_device_usb_strings: lib.get(b"rtlsdr_get_device_usb_strings").ok().map(|s| *s),
                 _lib: lib,
             })
         }
@@ -114,14 +121,77 @@ pub struct RtlSdrSource {
     name: String,
     ppm: i32,
     calibrate: f64,
+    overranges: u64,
+    rf_gain: Option<f32>,
 }
 
 // The device handle is only used from the owning thread.
 unsafe impl Send for RtlSdrSource {}
 
+/// R820T PLL true-frequency model from `rtlsdr.c` (the !USE_NEW_LIBRTLSDR
+/// path).  It corrects the library's imprecise readback, including C's
+/// deliberate quarter-step bias.
+fn r820_true_freq(freq_hz: u64) -> f64 {
+    const VCO_MIN: u64 = 1_770_000_000;
+    const VCO_MAX: u64 = VCO_MIN << 1;
+    const MAX_DIV: u32 = 5;
+    const PLL_REF: u64 = 28_800_000 / 2;
+    let mut div_num = 0u32;
+    while div_num <= MAX_DIV {
+        let vco = freq_hz << (div_num + 1);
+        if (VCO_MIN..=VCO_MAX).contains(&vco) {
+            break;
+        }
+        div_num += 1;
+    }
+    if div_num > MAX_DIV {
+        return freq_hz as f64;
+    }
+    let r = ((freq_hz << (div_num + 16)) + (PLL_REF >> 1)) / PLL_REF;
+    (r as f64 + 0.25) * PLL_REF as f64 / (1u64 << (div_num + 16)) as f64
+}
+
 impl RtlSdrSource {
     pub fn open(index: usize, samprate: f64, frequency: f64) -> Result<Self> {
+        Self::open_with_api(Api::load()?, index, samprate, frequency)
+    }
+
+    /// Open the device whose USB serial string matches, as rtlsdr.c does.
+    pub fn open_serial(serial: &str, samprate: f64, frequency: f64) -> Result<Self> {
         let api = Api::load()?;
+        let (Some(count), Some(strings)) = (api.get_device_count, api.get_device_usb_strings)
+        else {
+            return Err(Error::Unavailable(
+                "librtlsdr does not expose device enumeration; use device_index".into(),
+            ));
+        };
+        let count = unsafe { count() };
+        for index in 0..count {
+            let mut serial_buf = [0i8; 256];
+            let mut product = [0i8; 256];
+            let mut manufacturer = [0i8; 256];
+            let rc = unsafe {
+                strings(
+                    index,
+                    manufacturer.as_mut_ptr(),
+                    product.as_mut_ptr(),
+                    serial_buf.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                continue;
+            }
+            let found = unsafe { std::ffi::CStr::from_ptr(serial_buf.as_ptr()) };
+            if found.to_string_lossy() == serial {
+                return Self::open_with_api(api, index as usize, samprate, frequency);
+            }
+        }
+        Err(Error::frontend(format!(
+            "RTL-SDR serial {serial} not found among {count} device(s)"
+        )))
+    }
+
+    fn open_with_api(api: Api, index: usize, samprate: f64, frequency: f64) -> Result<Self> {
         let mut dev: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { (api.open)(&mut dev, index as u32) };
         if rc != 0 || dev.is_null() {
@@ -151,6 +221,8 @@ impl RtlSdrSource {
             name,
             ppm: 0,
             calibrate: 0.0,
+            overranges: 0,
+            rf_gain: None,
         };
         unsafe {
             if let Some(f) = s.api.set_direct_sampling {
@@ -167,8 +239,14 @@ impl RtlSdrSource {
                 f(s.dev, 0);
             }
             (s.api.set_gain_mode)(s.dev, 1);
-            (s.api.set_sample_rate)(s.dev, samprate as u32);
-            (s.api.set_center_freq)(s.dev, frequency as u32);
+            let rc = (s.api.set_sample_rate)(s.dev, samprate as u32);
+            if rc != 0 {
+                eprintln!("rtlsdr_set_sample_rate({samprate}): {rc}");
+            }
+            let rc = (s.api.set_center_freq)(s.dev, frequency as u32);
+            if rc != 0 {
+                eprintln!("rtlsdr_set_center_freq({frequency}): {rc}");
+            }
             (s.api.reset_buffer)(s.dev);
         }
         Ok(s)
@@ -266,6 +344,12 @@ impl Source for RtlSdrSource {
             let p = self.pos + i * 2;
             let i0 = self.buf[p];
             let q0 = self.buf[p + 1];
+            if i0 == 0 || i0 == 255 {
+                self.overranges += 1;
+            }
+            if q0 == 0 || q0 == 255 {
+                self.overranges += 1;
+            }
             *s = Complex32::new((i0 as f32 - 127.5) / 128.0, (q0 as f32 - 127.5) / 128.0);
         }
         self.pos += need;
@@ -287,8 +371,9 @@ impl Source for RtlSdrSource {
         let actual = self
             .api
             .get_center_freq
-            .map(|f| unsafe { f(self.dev) as f64 })
-            .unwrap_or(device_hz);
+            .map(|f| unsafe { f(self.dev) as u64 })
+            .map(r820_true_freq)
+            .unwrap_or(device_hz as f64);
         self.frequency = actual * (1.0 + self.calibrate);
         unsafe {
             (self.api.reset_buffer)(self.dev);
@@ -300,6 +385,7 @@ impl Source for RtlSdrSource {
         if rc < 0 {
             return Err(Error::frontend(format!("set_tuner_gain_mode: {rc}")));
         }
+        self.rf_gain = Some(0.0);
         Ok(())
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
@@ -317,7 +403,11 @@ impl Source for RtlSdrSource {
             .get_tuner_gain
             .map(|f| unsafe { f(self.dev) as f32 / 10.0 })
             .unwrap_or(db);
+        self.rf_gain = Some(actual);
         Ok(actual)
+    }
+    fn gain_db(&self) -> Option<f32> {
+        self.rf_gain
     }
     fn set_bias_tee(&mut self, on: bool) -> Result<()> {
         match self.api.set_bias_tee {
@@ -334,6 +424,9 @@ impl Source for RtlSdrSource {
     }
     fn samples(&self) -> u64 {
         self.samples
+    }
+    fn overranges(&self) -> u64 {
+        self.overranges
     }
     fn shutdown(&mut self) -> Result<()> {
         if !self.dev.is_null() {

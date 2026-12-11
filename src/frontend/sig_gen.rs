@@ -58,6 +58,9 @@ impl SigGenConfig {
         if let Some(v) = dict.get(section, "real") {
             c.real = parse_bool(v);
         }
+        if let Some(v) = dict.get(section, "complex") {
+            c.real = !parse_bool(v);
+        }
         if let Some(v) = dict.get(section, "seed").and_then(parse_number) {
             c.seed = v as u64;
         }
@@ -148,6 +151,10 @@ impl Source for SigGen {
     }
     fn is_real(&self) -> bool {
         self.cfg.real
+    }
+    fn bits_per_sample(&self) -> u32 {
+        // sig_gen.c reports the floating-point input, not a 16-bit A/D.
+        1
     }
     fn description(&self) -> String {
         "sig_gen".into()

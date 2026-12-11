@@ -331,14 +331,14 @@ fn main() {
         };
         ka9q_radio::report::publish_avahi(&service, false).ok()
     });
-    let mut sessions: HashMap<(SocketAddr, u32), Session> = HashMap::new();
+    let mut sessions: HashMap<(std::net::IpAddr, u32), Session> = HashMap::new();
     let mut packet = Vec::new();
     let mut encoded = Vec::new();
     let mut count = 0u64;
     loop {
         match stream.recv_timeout(Duration::from_secs(2)) {
             Ok(Some(pkt)) => {
-                let key = (pkt.source, pkt.ssrc);
+                let key = (pkt.source.ip(), pkt.ssrc);
                 if !sessions.contains_key(&key) {
                     match Session::new(pkt.ssrc, pkt.rate, pkt.channels, params) {
                         Ok(s) => {
@@ -356,6 +356,12 @@ fn main() {
                 encoded.clear();
                 session.push(&pkt, &mut encoded);
                 for frame in &encoded {
+                    // C with --discontinuous suppresses 2-byte DTX frames but
+                    // still advances the RTP timestamp, leaving a sequence gap.
+                    if params.dtx && frame.payload.len() <= 2 {
+                        session.rtp.timestamp = session.rtp.timestamp.wrapping_add(frame.frames);
+                        continue;
+                    }
                     session
                         .rtp
                         .packet(&frame.payload, frame.frames, frame.marker, &mut packet);
@@ -404,6 +410,7 @@ mod tests {
             payload_len: frames * channels as usize * 2,
             payload: Vec::new(),
             gap_samples: 0,
+            marker_gap: 0,
         }
     }
 

@@ -165,6 +165,7 @@ type SetGainElementFn =
 type GetGainElementFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char) -> f64;
 type WriteSettingFn =
     unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char, *const c_char) -> c_int;
+type GetHardwareKeyFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct Api {
@@ -201,6 +202,7 @@ struct Api {
     get_gain_range: Option<GetGainRangeFn>,
     set_gain_element: Option<SetGainElementFn>,
     write_setting: Option<WriteSettingFn>,
+    get_hardware_key: Option<GetHardwareKeyFn>,
     get_gain_element: Option<GetGainElementFn>,
     free: Option<FreeFn>,
 }
@@ -288,6 +290,7 @@ impl Api {
                 get_gain_range: lib.get(b"SoapySDRDevice_getGainRange").ok().map(|s| *s),
                 set_gain_element: lib.get(b"SoapySDRDevice_setGainElement").ok().map(|s| *s),
                 write_setting: lib.get(b"SoapySDRDevice_writeSetting").ok().map(|s| *s),
+                get_hardware_key: lib.get(b"SoapySDRDevice_getHardwareKey").ok().map(|s| *s),
                 get_gain_element: lib.get(b"SoapySDRDevice_getGainElement").ok().map(|s| *s),
                 free: lib.get(b"SoapySDR_free").ok().map(|s| *s),
                 _lib: lib,
@@ -566,19 +569,19 @@ impl SoapySource {
             }
         }
 
-        let driver = pairs
-            .iter()
-            .find(|(k, _)| k == "driver")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
         let description = if cfg.description_explicit && !cfg.description.is_empty() {
             cfg.description.clone()
         } else if cfg.hardware == "soapy" {
-            if driver.is_empty() {
-                "SoapySDR".to_string()
-            } else {
-                format!("SoapySDR {driver}")
-            }
+            let key = api.get_hardware_key.map(|f| unsafe {
+                let p = f(dev);
+                if p.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            });
+            key.filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "SoapySDR".to_string())
         } else {
             cfg.hardware.clone()
         };

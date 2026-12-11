@@ -625,6 +625,7 @@ impl RtpReceiver {
                 ev.silence = true;
                 ev.timestamp_jump = true;
                 ev.samples_skipped = time_step as u32;
+                ev.marker_gap = time_step as u32;
             } else if time_step < 0 {
                 ev.timestamp_jump = true;
                 ev.overlap = (-(time_step as i64)).min(u32::MAX as i64) as u32;
@@ -656,6 +657,8 @@ pub struct RtpEvent {
     pub sequence_gap: u32,
     /// Missing samples implied by a positive RTP timestamp jump.
     pub samples_skipped: u32,
+    /// The timestamp jump before a marker bit suppressed `samples_skipped`.
+    pub marker_gap: u32,
     /// Redundant/overlapping samples implied by a negative timestamp jump.
     pub overlap: u32,
 }
@@ -914,6 +917,17 @@ pub fn opus_bandwidth_name(code: i32) -> &'static str {
         1104 => "superwideband",
         1105 => "fullband",
         _ => "unknown",
+    }
+}
+
+pub fn opus_bandwidth_hz(code: i32) -> u32 {
+    match code {
+        1101 => 4_000,
+        1102 => 6_000,
+        1103 => 8_000,
+        1104 => 12_000,
+        1105 => 20_000,
+        _ => 0,
     }
 }
 

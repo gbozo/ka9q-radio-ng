@@ -153,4 +153,58 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 400 lib tests plus all bin/integration targets pass.
+10. Tests: 404 lib tests plus all bin/integration targets pass.
+
+## Post-serverrs convergence audit (2026-12-12)
+
+A fresh four-way audit against C `d6fde79d` found two P1s and several P2s.
+Fixed in this pass:
+
+- **AudioStream** now keeps RTP sequence/timestamp and Opus decoder state per
+  SSRC; multi-channel groups no longer reset loss accounting or share a
+  decoder.  `pcmrecord` finalizes the old segment when an SSRC changes source,
+  payload type, rate, channels or encoding.
+- **WFM stereo**: the internal pilot/L-R/RDS filters no longer inherit the
+  downconverter's `bin_shift` sentinel phase, which had rotated L-R by +j and
+  collapsed stereo to mono.
+- Front ends: Soapy bias tee and `bias-t`, converter offsets, C per-stage gain
+  keys, `.local` destination resolution, RTL-SDR serial selection, R820 true
+  frequency, overrange counting, AGC/gain seeds, C per-driver IF edges based
+  on the actual rate, RX888/Fobos gaincal defaults, Funcube AGC default,
+  Funcube Soapy module name, Soapy hardware-key descriptions, and all-hardware
+  `args`/`driver` harvesting.
+- Daemon: radiod output/status/SAP wire TTL is 0/1 while the configured TTL is
+  reported, retune decisions include SHIFT/filter-edge/preset changes, PRESET,
+  FILTER2 and OUTPUT_DATA_DEST_SOCKET apply in place where C does, status
+  interval survives rebuilds, front-end status arming matches C, RTCP starts
+  immediately with a short hostname, and multicast receivers disable
+  `IP_MULTICAST_ALL` (IPv4 and IPv6).
+- Tools: per-SSRC receiver state; pcmrecord finalizes replaced sessions,
+  swaps S16BE for `--stdout/--exec --raw`, pads WAV/Raw through marker gaps,
+  writes core `user.*` xattrs and honors `--flush` for Ogg files; packetd
+  recovers from backward timestamp restarts; opusd keys sessions by SSRC+IP
+  and suppresses DTX frames; aprsfeed builds the C `qAO,USER` path, applies
+  C's filters, computes the APRS-IS passcode and accepts C `-h/-u/-p/-f`;
+  pcmcat uses C's payload-type byte-swap rule; metadump prints Opus bandwidth
+  in Hz; spectrum byte bins use `lrint` (ties-to-even).
+
+Remaining accepted gaps:
+
+1. RDS: full ISO databases, TMC decryption, RDS2/UCS-2 and standalone `rdsd`.
+2. Beam combining and spur notches; wideband spectrum history still comes
+   from overlap-save blocks rather than a raw A/D ring.
+3. Hardware settings still supplied only through Soapy vendor modules; no
+   native SDRplay/Airspy/HackRF etc. software AGC or `isreal`/bits overrides.
+   `elad`/`rx888` have no standard Soapy module at this C HEAD.
+4. Receiver tools still drop late/reordered RTP packets rather than running a
+   full resequencing queue.
+5. pcmrecord segment budgets still overrun WAV by up to one packet and discard
+   the Raw tail; WAV S16 headers lack C's extended `fmt`/`fact` chunks; Ogg
+   OpusHead/tags/EOS differ; retuning does not restart the Ogg logical stream.
+6. monitor CLI names/semantics, PortAudio-style clocked mixing, pcmrecord
+   timeout/length/SSRC edge cases, control/powers/metadump P3 CLI details,
+   and `aprs` (Rust AFSK/APRS vs C rotator/az-el tool).
+7. `cwd` CW generator and `wd-record` are not ported; obsolete `setfilt`,
+   `set_xcvr`, `show-pkt`, `show-sig` are intentionally omitted. `pcmspawn`,
+   `jt-decoded`, `rdsd` and `stereod` have functional replacements.
+

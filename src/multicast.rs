@@ -29,6 +29,15 @@ fn default_tos() -> i32 {
     IP_TOS.load(Ordering::Relaxed)
 }
 
+/// C's radio output sockets use TTL 1 for all nonzero configured values.
+fn wire_ttl(ttl: u8) -> u8 {
+    if ttl == 0 {
+        0
+    } else {
+        1
+    }
+}
+
 /// A UDP sender (unicast or multicast) with the ka9q-radio socket options.
 #[derive(Debug)]
 pub struct UdpSender {
@@ -40,6 +49,10 @@ pub struct UdpSender {
     /// can rebuild the socket with the right `SO_BINDTODEVICE`/`IP_MULTICAST_IF`
     /// settings.
     iface: Option<String>,
+    /// radiod's C output sockets use IP TTL 1 for every nonzero configured
+    /// TTL; the configured value is only reported in status and SAP.  Tools
+    /// and other senders keep the literal TTL.
+    clamp_wire_ttl: bool,
 }
 
 impl UdpSender {
@@ -53,6 +66,18 @@ impl UdpSender {
         Self::with_source_port(dest, ttl, loopback, iface, 0)
     }
 
+    /// Create a radiod output/status sender.  The configured TTL is retained
+    /// for status/SAP, but the IP header always uses 0 or 1 like C's
+    /// `Output_fd0`/`Output_fd`.
+    pub fn new_radio(
+        dest: SocketAddr,
+        ttl: u8,
+        loopback: bool,
+        iface: Option<&str>,
+    ) -> Result<Self> {
+        Self::with_source_port_wire(dest, ttl, wire_ttl(ttl), loopback, iface, 0, true)
+    }
+
     /// Like [`UdpSender::new`], but tries to bind the local source port
     /// `port` (0 = ephemeral).  Used when a TTL change rebuilds the socket so
     /// downstream receivers keep seeing the same source port.
@@ -63,13 +88,26 @@ impl UdpSender {
         iface: Option<&str>,
         port: u16,
     ) -> Result<Self> {
-        let socket = Self::open(dest, ttl, loopback, iface, port)?;
+        Self::with_source_port_wire(dest, ttl, ttl, loopback, iface, port, false)
+    }
+
+    fn with_source_port_wire(
+        dest: SocketAddr,
+        ttl: u8,
+        wire_ttl: u8,
+        loopback: bool,
+        iface: Option<&str>,
+        port: u16,
+        clamp_wire_ttl: bool,
+    ) -> Result<Self> {
+        let socket = Self::open(dest, wire_ttl, loopback, iface, port)?;
         Ok(Self {
             socket,
             dest,
             ttl,
             loopback,
             iface: iface.map(str::to_string),
+            clamp_wire_ttl,
         })
     }
 
@@ -164,6 +202,11 @@ impl UdpSender {
     pub fn set_ttl(&mut self, ttl: u8) -> io::Result<()> {
         let local_before = self.ttl == 0;
         let local_after = ttl == 0;
+        let wire = if self.clamp_wire_ttl {
+            wire_ttl(ttl)
+        } else {
+            ttl
+        };
         if local_before != local_after && self.dest.ip().is_multicast() {
             // Keep the local source port stable for SAP/RTCP/downstream
             // receivers.  SO_REUSEADDR lets the replacement bind the same
@@ -174,26 +217,35 @@ impl UdpSender {
                 .local_addr()
                 .map(|a| a.port())
                 .unwrap_or_default();
-            let fresh =
-                Self::with_source_port(self.dest, ttl, self.loopback, self.iface.as_deref(), port)
-                    .or_else(|_| {
-                        Self::with_source_port(
-                            self.dest,
-                            ttl,
-                            self.loopback,
-                            self.iface.as_deref(),
-                            0,
-                        )
-                    })
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+            let fresh = Self::with_source_port_wire(
+                self.dest,
+                ttl,
+                wire,
+                self.loopback,
+                self.iface.as_deref(),
+                port,
+                self.clamp_wire_ttl,
+            )
+            .or_else(|_| {
+                Self::with_source_port_wire(
+                    self.dest,
+                    ttl,
+                    wire,
+                    self.loopback,
+                    self.iface.as_deref(),
+                    0,
+                    self.clamp_wire_ttl,
+                )
+            })
+            .map_err(|e| io::Error::other(e.to_string()))?;
             *self = fresh;
             return Ok(());
         }
         self.ttl = ttl;
         if self.dest.is_ipv4() {
-            self.socket.set_multicast_ttl_v4(ttl as u32)
+            self.socket.set_multicast_ttl_v4(wire as u32)
         } else {
-            set_multicast_hops(&self.socket, ttl as u32)
+            set_multicast_hops(&self.socket, wire as u32)
         }
     }
 
@@ -293,6 +345,14 @@ impl UdpReceiver {
             bind_to_iface(&socket, iface)?;
         }
         set_tos(&socket, default_tos())?;
+        // A receiver that explicitly joins groups must not also receive every
+        // multicast group that happens to arrive on the port.  C binds the
+        // group address, which has the same effect.
+        if local.is_ipv4() {
+            let _ = set_multicast_all(&socket, false);
+        } else {
+            let _ = set_multicast_all_v6(&socket, false);
+        }
         Ok(socket)
     }
 
@@ -375,6 +435,32 @@ pub fn set_multicast_all<T: AsRawFd>(socket: &T, enabled: bool) -> io::Result<()
                 fd,
                 libc::IPPROTO_IP,
                 libc::IP_MULTICAST_ALL,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, enabled);
+    }
+    Ok(())
+}
+
+/// IPv6 counterpart of [`set_multicast_all`].
+pub fn set_multicast_all_v6<T: AsRawFd>(socket: &T, enabled: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let value: libc::c_int = enabled as libc::c_int;
+        let fd = socket.as_raw_fd();
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MULTICAST_ALL,
                 &value as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             )
@@ -726,10 +812,20 @@ fn parse_addr(spec: &str, default_port: u16) -> Result<SocketAddr> {
     if let Ok(ip) = spec.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, default_port));
     }
-    let with_port = if spec.contains(':') && !spec.contains("::") {
-        spec.to_string()
+    let (host, port) = match spec.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => (host, port),
+        _ => (spec, ""),
+    };
+    // C's resolve_mcast() assumes `.local` when the name has no domain zone.
+    let host = if host.contains('.') {
+        host.to_string()
     } else {
-        format!("{spec}:{default_port}")
+        format!("{host}.local")
+    };
+    let with_port = if port.is_empty() {
+        format!("{host}:{default_port}")
+    } else {
+        format!("{host}:{port}")
     };
     with_port
         .to_socket_addrs()
@@ -846,6 +942,20 @@ mod tests {
             channel_status_addr(data),
             "239.9.9.9:5006".parse::<SocketAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn radio_senders_clamp_nonzero_wire_ttl() {
+        assert_eq!(wire_ttl(0), 0);
+        assert_eq!(wire_ttl(1), 1);
+        assert_eq!(wire_ttl(3), 1);
+        let group: SocketAddr = "239.255.42.43:5004".parse().unwrap();
+        let mut sender = UdpSender::new_radio(group, 3, true, None).unwrap();
+        assert_eq!(sender.ttl, 3);
+        sender.set_ttl(5).unwrap();
+        assert_eq!(sender.ttl, 5);
+        sender.set_ttl(0).unwrap();
+        assert_eq!(sender.ttl, 0);
     }
 
     /// A TTL-0 sender reaches a receiver that joined the group on loopback,

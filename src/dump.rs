@@ -9,7 +9,7 @@ use std::env;
 
 use crate::dsp::window::WindowType;
 use crate::record::c_encoding_string;
-use crate::rtp::{opus_bandwidth_name, Encoding};
+use crate::rtp::{opus_bandwidth_hz, opus_bandwidth_name, Encoding};
 use crate::status::{DemodType, StatusType, Tlv, TlvIter};
 use crate::util::power2dB;
 
@@ -514,7 +514,11 @@ pub fn format_tlv(ty_code: u8, t: &Tlv<'_>, nf: &NumberFormat) -> String {
         OPUS_FEC => format!("opus fec {}%", t.as_u32()),
         OPUS_BANDWIDTH => {
             let code = t.as_i32();
-            format!("opus bw {} ({code})", opus_bandwidth_name(code))
+            format!(
+                "opus bw {} ({})",
+                opus_bandwidth_name(code),
+                opus_bandwidth_hz(code)
+            )
         }
         MAXDELAY => format!("maximum buffered pkts {}", t.as_i32()),
         FILTER2 => format!("filter2 blocks {}", t.as_i32()),

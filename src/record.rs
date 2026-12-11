@@ -413,6 +413,7 @@ mod tests {
             payload_len: 0,
             payload: Vec::new(),
             gap_samples: 0,
+            marker_gap: 0,
         };
         let mut st = ChannelStatus::default();
         st.clocktime = 5_000_000_000_000;

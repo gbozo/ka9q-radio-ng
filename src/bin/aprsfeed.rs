@@ -13,12 +13,13 @@ use ka9q_radio::PKTSIZE;
 fn usage() {
     eprintln!(
         "aprsfeed {}\n\
-         usage: aprsfeed [options] -I AX25_GROUP\n\
-           -I, --ax25-in GROUP   input AX.25 RTP group\n\
-           -S, --server HOST:PORT  APRS-IS server (default rotate.aprs2.net:14580)\n\
-           -L, --login CALL-SSID   login callsign\n\
-           -P, --passcode N        APRS-IS passcode (-1 for receive-only)\n\
-           -F, --filter FILTER     APRS-IS filter\n\
+         usage: aprsfeed [options] [AX25_GROUP]\n\
+           -I, --ax25-in GROUP   input AX.25 RTP group (default ax25.mcast.local)\n\
+           -h, --host HOST:PORT  APRS-IS server (default noam.aprs2.net:14580)\n\
+           -u, -L, --user CALL-SSID  login callsign\n\
+           -p, -P, --passcode N  APRS-IS passcode (computed when omitted)\n\
+           -f, --log FILE        log monitor lines\n\
+           -F, --filter FILTER   APRS-IS filter\n\
            --iface IFACE\n\
            -v, --verbose\n",
         ka9q_radio::VERSION
@@ -65,14 +66,32 @@ impl Feed {
     }
 }
 
+fn aprs_passcode(login: &str) -> u16 {
+    let call = login
+        .split('-')
+        .next()
+        .unwrap_or(login)
+        .to_ascii_uppercase();
+    let mut hash: u16 = 0x73e2;
+    for (i, b) in call.bytes().enumerate() {
+        if i % 2 == 0 {
+            hash ^= (b as u16) << 8;
+        } else {
+            hash ^= b as u16;
+        }
+    }
+    hash & 0x7fff
+}
+
 fn main() {
-    let mut input = None;
-    let mut server = "rotate.aprs2.net:14580".to_string();
+    let mut input = Some("ax25.mcast.local".to_string());
+    let mut server = "noam.aprs2.net:14580".to_string();
     let mut login = "N0CALL".to_string();
-    let mut passcode = "-1".to_string();
+    let mut passcode: Option<String> = None;
     let mut filter = None;
     let mut iface = None;
     let mut verbose = false;
+    let mut logfile: Option<std::fs::File> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -82,14 +101,26 @@ fn main() {
             })
         };
         match a.as_str() {
-            "-h" | "--help" => {
+            "-h" | "--host" => server = need(),
+            "--help" => {
                 usage();
                 exit(0);
             }
             "-I" | "--ax25-in" => input = Some(need()),
             "-S" | "--server" => server = need(),
-            "-L" | "--login" => login = need(),
-            "-P" | "--passcode" => passcode = need(),
+            "-u" | "-L" | "--user" | "--login" => login = need(),
+            "-p" | "-P" | "--passcode" => passcode = Some(need()),
+            "-f" | "--log" => {
+                let path = need();
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    Ok(f) => logfile = Some(f),
+                    Err(e) => eprintln!("aprsfeed: {path}: {e}"),
+                }
+            }
             "-F" | "--filter" => filter = Some(need()),
             "--iface" => iface = Some(need()),
             "-v" | "--verbose" => verbose = true,
@@ -100,6 +131,7 @@ fn main() {
         eprintln!("aprsfeed: --ax25-in is required");
         exit(2);
     };
+    let passcode = passcode.unwrap_or_else(|| aprs_passcode(&login).to_string());
     let group = parse_dest(&spec, 5004).unwrap_or_else(|e| {
         eprintln!("aprsfeed: {e}");
         exit(1)
@@ -122,11 +154,19 @@ fn main() {
                     continue;
                 };
                 let line = frame.tnc2();
+                if let Some(log) = &mut logfile {
+                    let _ = writeln!(log, " {line}");
+                }
                 if verbose || AprsPacket::parse(&frame).is_some() {
                     println!("{line}");
                 }
+                // APRS-IS gets C's qAO path and refuses TCPIP/third-party
+                // and non-UI frames.
+                let Some(is_line) = frame.tnc2_for_is(&login) else {
+                    continue;
+                };
                 if let Some(f) = &mut feed {
-                    if !f.send(&line) {
+                    if !f.send(&is_line) {
                         eprintln!("aprsfeed: disconnected, reconnecting");
                         feed = Feed::connect(&server, &login, &passcode, filter.as_deref());
                     }
@@ -138,5 +178,17 @@ fn main() {
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => eprintln!("aprsfeed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passcode_matches_aprs_is() {
+        assert_eq!(aprs_passcode("N0CALL"), 13023);
+        assert_eq!(aprs_passcode("KA9Q"), 498);
+        assert_eq!(aprs_passcode("n0call-10"), 13023);
     }
 }

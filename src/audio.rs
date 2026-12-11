@@ -464,6 +464,10 @@ pub fn stream_wav_header(
 }
 
 impl WavWriter {
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+
     pub fn create(path: impl AsRef<Path>, channels: u16, sample_rate: u32) -> io::Result<Self> {
         Self::create_inner(path, channels, sample_rate, None, WavSampleFormat::S16)
     }

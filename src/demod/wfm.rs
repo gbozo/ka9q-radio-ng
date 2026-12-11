@@ -64,7 +64,10 @@ impl WfmFilter {
     fn set_tuning(&mut self, shift: i32, fine: f64) {
         self.shift = shift;
         self.fine = fine;
-        self.filter.set_tuning(shift, fine);
+        // wfm.c drives its internal filters with execute_filter_output(),
+        // which has no fine-tuning NCO/phase adjustment.  Priming bin_shift
+        // directly avoids the sentinel phase jump.
+        self.filter.set_tuning_direct(shift, fine);
     }
 
     fn process(&mut self, frame: &InputFrame, out: &mut Vec<Complex32>) {
@@ -532,6 +535,63 @@ mod tests {
         assert_eq!(status.ps, "TESTFM");
         assert_eq!(status.pty, 10);
         assert!(status.synced);
+    }
+
+    #[test]
+    fn stereo_matrix_recovers_l_minus_r() {
+        let fs = 256_000.0f64;
+        let block_len = 5120usize;
+        let blocks = 60usize;
+        let audio_hz = 1_000.0f64;
+        let df = 15_000.0f64;
+        let cfg = ChannelConfig {
+            demod: DemodType::Wfm,
+            samprate: 256_000,
+            channels: 2,
+            low: -100_000.0,
+            high: 100_000.0,
+            ..Default::default()
+        };
+        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+        let mut phase = 0.0f32;
+        let mut n = 0usize;
+        let mut energy = [0.0f64; 2];
+        let mut count = 0usize;
+        for b in 0..blocks {
+            let mut block = Vec::with_capacity(block_len);
+            for _ in 0..block_len {
+                let t = n as f64 / fs;
+                let angle = std::f64::consts::TAU * audio_hz * t;
+                let pilot_angle = std::f64::consts::TAU * 19_000.0 * t;
+                let left = angle.sin();
+                let right = 0.0;
+                let mono = 0.5 * (left + right);
+                let diff = 0.5 * (left - right);
+                // Pilot sine and L-R on the quadrature 38 kHz sine are the
+                // convention wfm.c demodulates (`Carrier is in quadrature`).
+                let dev = (df * (mono + diff * (2.0 * pilot_angle).sin())
+                    + 6_750.0 * pilot_angle.sin())
+                    / fs;
+                phase = (phase + dev as f32).rem_euclid(1.0);
+                let a = phase * TAU;
+                block.push(Complex32::new(a.cos(), a.sin()));
+                n += 1;
+            }
+            let out = d.process(&block, 0.0);
+            if out.channels == 2 && b >= 15 {
+                for (i, s) in out.samples.iter().enumerate() {
+                    energy[i % 2] += (*s as f64) * (*s as f64);
+                }
+                count += out.samples.len() / 2;
+            }
+        }
+        let left = (energy[0] / count as f64).sqrt();
+        let right = (energy[1] / count as f64).sqrt();
+        assert!(left > 0.01, "L-R was not recovered (left RMS {left})");
+        assert!(
+            left > 8.0 * right,
+            "stereo separation lost: left {left}, right {right}"
+        );
     }
 
     /// The WFM L+R (mono) path is a REAL-output filter, like `mono.output.r`

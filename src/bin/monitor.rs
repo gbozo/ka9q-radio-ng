@@ -607,6 +607,7 @@ mod tests {
             payload_len: frames * channels as usize * 2,
             payload: Vec::new(),
             gap_samples: 0,
+            marker_gap: 0,
         }
     }
 

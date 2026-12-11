@@ -546,7 +546,15 @@ impl SpectrumDemod {
         self.byte_bins.extend((0..n).map(|k| {
             let p = self.bins[(n / 2 + k) % n];
             let x = (crate::util::power2dB(p) - self.base) / self.step;
-            x.round().clamp(0.0, 255.0) as u8
+            // spectrum.c clamps first and then uses lrint() (ties to even).
+            let x = if x < 0.0 {
+                0.0
+            } else if x > 255.0 {
+                255.0
+            } else {
+                x
+            };
+            x.round_ties_even() as u8
         }));
     }
 

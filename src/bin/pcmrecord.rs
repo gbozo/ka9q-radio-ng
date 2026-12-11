@@ -398,6 +398,53 @@ fn resolve_source(s: &str) -> Option<IpAddr> {
 // File sessions
 // ---------------------------------------------------------------------------
 
+/// Write C pcmrecord's `user.*` extended attributes on Linux.  Errors are
+/// non-fatal; some filesystems do not support xattrs.
+fn write_user_xattrs(path: &std::path::Path, s: &Session) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let set = |key: &str, value: &str| {
+            let Ok(name) = std::ffi::CString::new(format!("user.{key}")) else {
+                return;
+            };
+            unsafe {
+                libc::setxattr(
+                    cpath.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr() as *const libc::c_void,
+                    value.len(),
+                    0,
+                );
+            }
+        };
+        set("encoding", s.encoding.name());
+        set("samprate", &s.rate.to_string());
+        set("channels", &s.channels.to_string());
+        set(
+            "filter",
+            &format!("{:+.0},{:+.0}", s.filter_low, s.filter_high),
+        );
+        set("ssrc", &s.ssrc.to_string());
+        set("frequency", &format!("{:.3}", s.freq_hz));
+        set("demod", &s.demod);
+        set("source", &s.source.to_string());
+        let sec = s.start_ns.div_euclid(1_000_000_000);
+        let nsec = s.start_ns.rem_euclid(1_000_000_000);
+        set("unixstarttime", &format!("{sec}.{nsec:09}"));
+        if !s.description.is_empty() {
+            set("description", &s.description);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, s);
+    }
+}
+
 struct Session {
     ssrc: u32,
     rate: u32,
@@ -411,6 +458,8 @@ struct Session {
     demod: String,
     description: String,
     source: SocketAddr,
+    filter_low: f32,
+    filter_high: f32,
     sink: Option<FileSink>,
     path: PathBuf,
     /// `<path>.tmp` while writing; renamed on close like pcmrecord.c.
@@ -458,6 +507,8 @@ impl Session {
             demod,
             description: String::new(),
             source: pkt.source,
+            filter_low: 0.0,
+            filter_high: 0.0,
             sink: None,
             path: PathBuf::new(),
             tmp_path: None,
@@ -618,6 +669,16 @@ impl Session {
         }
         // `written` includes gap padding; `advance` excludes it because the
         // packet's RTP timestamp already reflects the skipped samples.
+        let pcm_gap = if first_packet {
+            0
+        } else if pkt.gap_samples > 0 {
+            pkt.gap_samples
+        } else if pkt.marker {
+            // C pcmrecord pads WAV/Raw through a marker/DTX jump as well.
+            pkt.marker_gap
+        } else {
+            0
+        };
         let (written, advance) = match self.format {
             RecordFormat::Ogg => {
                 // RTP timestamp gaps and DTX pauses are padded with the same
@@ -639,6 +700,9 @@ impl Session {
                         }
                         if let Some(sink) = &mut self.sink {
                             sink.write_opus(&pkt.payload, spp)?;
+                            if opts.flush {
+                                sink.flush()?;
+                            }
                         }
                         self.rtp_end_timestamp = Some(pkt.timestamp.wrapping_add(spp));
                         (silence + spp as u64, spp as u64)
@@ -648,10 +712,10 @@ impl Session {
             }
             RecordFormat::Raw if self.is_opus() => {
                 // `--wav --raw` on an Opus stream: headerless decoded S16LE.
-                self.write_samples(pkt)?
+                self.write_samples(pkt, pcm_gap)?
             }
-            RecordFormat::Raw => self.write_exact_payload(pkt)?,
-            RecordFormat::Wav => self.write_samples(pkt)?,
+            RecordFormat::Raw => self.write_exact_payload(pkt, pcm_gap)?,
+            RecordFormat::Wav => self.write_samples(pkt, pcm_gap)?,
         };
         self.seg_frames += written;
         self.remaining_frames = self.remaining_frames.map(|r| r.saturating_sub(written));
@@ -697,11 +761,11 @@ impl Session {
     /// Write decoded PCM (WAV fallback, or Opus with `--wav --raw`),
     /// including RTP timestamp gap silence.  Returns
     /// `(frames written, timestamp frames)`.
-    fn write_samples(&mut self, pkt: &AudioPacket) -> io::Result<(u64, u64)> {
+    fn write_samples(&mut self, pkt: &AudioPacket, gap: u32) -> io::Result<(u64, u64)> {
         let channels = self.channels.max(1) as usize;
         let mut frames = 0u64;
-        if pkt.gap_samples > 0 {
-            let silence = gap_silence(pkt.gap_samples, self.channels, MAX_GAP_FRAMES);
+        if gap > 0 {
+            let silence = gap_silence(gap, self.channels, MAX_GAP_FRAMES);
             if let Some(sink) = &mut self.sink {
                 sink.write_f32(&silence)?;
             }
@@ -719,15 +783,15 @@ impl Session {
     /// is what makes `--raw` useful for float, mu-law, A-law and big-endian
     /// S16 streams instead of silently normalizing everything to S16LE.
     /// Returns `(frames written, timestamp frames)`.
-    fn write_exact_payload(&mut self, pkt: &AudioPacket) -> io::Result<(u64, u64)> {
+    fn write_exact_payload(&mut self, pkt: &AudioPacket, gap: u32) -> io::Result<(u64, u64)> {
         let channels = self.channels.max(1);
         let frame_bytes = payload_frame_bytes(pkt.encoding, channels);
         let mut frames = 0u64;
         let mut data_frames = 0u64;
         let mut budget = self.remaining_frames.unwrap_or(u64::MAX);
-        if pkt.gap_samples > 0 {
+        if gap > 0 {
             if let Some(fb) = frame_bytes {
-                let gap = (pkt.gap_samples.min(MAX_GAP_FRAMES) as u64).min(budget);
+                let gap = (gap.min(MAX_GAP_FRAMES) as u64).min(budget);
                 if gap > 0 {
                     if let Some(sink) = &mut self.sink {
                         sink.write_zeros(gap * fb as u64)?;
@@ -832,6 +896,9 @@ impl Session {
                 );
             }
         }
+        if path.exists() {
+            write_user_xattrs(&path, self);
+        }
         self.seg_frames = 0;
         self.remaining_frames = None;
         Ok(())
@@ -910,6 +977,8 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                     session.freq_hz = st.tune_freq;
                     session.demod = st.demod_type.name().to_string();
                     session.description = description;
+                    session.filter_low = st.filter_low;
+                    session.filter_high = st.filter_high;
                 }
                 let center = opts
                     .center_override
@@ -1126,6 +1195,14 @@ impl FileSink {
         }
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            FileSink::Wav(w) => w.flush(),
+            FileSink::Raw { file, .. } => file.flush(),
+            FileSink::Ogg { writer } => writer.flush(),
+        }
+    }
+
     fn finish(self) -> io::Result<()> {
         match self {
             FileSink::Wav(w) => w.finish(),
@@ -1253,6 +1330,13 @@ impl CatSink {
             return false;
         }
         let format = self.format.unwrap_or(RecordFormat::Wav);
+        let pcm_gap = if pkt.gap_samples > 0 {
+            pkt.gap_samples
+        } else if pkt.marker {
+            pkt.marker_gap
+        } else {
+            0
+        };
         match format {
             RecordFormat::Ogg => {
                 let Some(spp) = opus_packet_samples(&pkt.payload) else {
@@ -1286,8 +1370,8 @@ impl CatSink {
             RecordFormat::Raw if matches!(pkt.encoding, Encoding::Opus | Encoding::OpusVoip) => {
                 // `--wav --raw`: headerless decoded S16LE.
                 let mut samples = Vec::new();
-                if pkt.gap_samples > 0 {
-                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES));
+                if pcm_gap > 0 {
+                    samples.extend(gap_silence(pcm_gap, pkt.channels, MAX_GAP_FRAMES));
                 }
                 samples.extend_from_slice(&pkt.samples);
                 self.write_s16le(&samples)
@@ -1298,22 +1382,29 @@ impl CatSink {
                 };
                 let frame_bytes = payload_frame_bytes(pkt.encoding, pkt.channels.max(1));
                 if let Some(fb) = frame_bytes {
-                    if pkt.gap_samples > 0 {
-                        let zeros = vec![0u8; pkt.gap_samples.min(MAX_GAP_FRAMES) as usize * fb];
+                    if pcm_gap > 0 {
+                        let zeros = vec![0u8; pcm_gap.min(MAX_GAP_FRAMES) as usize * fb];
                         if w.write_all(&zeros).is_err() {
                             return false;
                         }
                     }
                 }
-                if w.write_all(&pkt.payload).is_err() {
-                    return false;
+                if pkt.encoding == Encoding::S16Be {
+                    // C byteswaps S16BE on receive for every output mode,
+                    // including --stdout/--exec --raw.
+                    let mut le = pkt.payload.clone();
+                    for pair in le.chunks_exact_mut(2) {
+                        pair.swap(0, 1);
+                    }
+                    w.write_all(&le).is_ok() && w.flush().is_ok()
+                } else {
+                    w.write_all(&pkt.payload).is_ok() && w.flush().is_ok()
                 }
-                w.flush().is_ok()
             }
             RecordFormat::Wav => {
                 let mut samples = Vec::new();
-                if pkt.gap_samples > 0 {
-                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES));
+                if pcm_gap > 0 {
+                    samples.extend(gap_silence(pcm_gap, pkt.channels, MAX_GAP_FRAMES));
                 }
                 samples.extend_from_slice(&pkt.samples);
                 self.write_pcm_native(&samples)
@@ -1541,6 +1632,7 @@ mod tests {
             payload_len: 3,
             payload: vec![0xf8, 0xff, 0xfe],
             gap_samples: gap,
+            marker_gap: 0,
         }
     }
 
@@ -1570,6 +1662,40 @@ mod tests {
         }
         assert_eq!(pos, data.len(), "trailing bytes in Ogg file");
         (packets, last_granule)
+    }
+
+    fn pcm_packet(timestamp: u32, mark: bool) -> AudioPacket {
+        AudioPacket {
+            source: "127.0.0.1:5004".parse().unwrap(),
+            ssrc: 1,
+            payload_type: 116,
+            sequence: 1,
+            timestamp,
+            marker: mark,
+            rate: 48_000,
+            channels: 1,
+            encoding: Encoding::S16Be,
+            samples: vec![0.1; 240],
+            payload_len: 480,
+            payload: vec![0; 480],
+            gap_samples: 0,
+            marker_gap: if mark { 480 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn wav_pads_a_marker_suppressed_timestamp_gap() {
+        let path = temp_output("marker.wav");
+        let opts = options(path.clone());
+        let first = pcm_packet(0, false);
+        let mut session = Session::new(&first, &opts, None, 0);
+        session.write(&first, &opts, 0).unwrap();
+        let resumed = pcm_packet(960, true);
+        session.write(&resumed, &opts, 0).unwrap();
+        // 240 samples + 480 missing + 240 samples.
+        assert_eq!(session.seg_frames, 960);
+        session.close_segment(false, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

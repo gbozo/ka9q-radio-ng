@@ -294,8 +294,8 @@ impl Radiod {
             calibrate: frontend_cfg.calibrate,
             isreal: source.is_real(),
             bitspersample: source.bits_per_sample() as i32,
-            min_if: frontend_cfg.fe_low_edge_hz(),
-            max_if: frontend_cfg.fe_high_edge_hz(),
+            min_if: frontend_cfg.fe_edges_hz_at(source.sample_rate() as f32).0,
+            max_if: frontend_cfg.fe_edges_hz_at(source.sample_rate() as f32).1,
             rf_level_cal: frontend_cfg.gaincal.unwrap_or(f32::NAN),
             rf_agc: source.agc_enabled(),
             filter_blocksize: input.block_len as i32,
@@ -329,7 +329,7 @@ impl Radiod {
         // explicit [global] status-ttl override, but never accept 0.
         let metadata_ttl = metadata_ttl(&dict);
         let status_sender =
-            UdpSender::new(status_addr, metadata_ttl, true, status_iface.as_deref()).ok();
+            UdpSender::new_radio(status_addr, metadata_ttl, true, status_iface.as_deref()).ok();
 
         // Build the template from [global] settings, including the global preset.
         let mut template = ChannelConfig::default();
@@ -366,7 +366,7 @@ impl Radiod {
             .get("global", "sap")
             .map(crate::config::parse_bool)
             .unwrap_or(false);
-        let hostname = Arc::new(local_hostname());
+        let hostname = Arc::new(crate::report::local_hostname());
         let advertise = dict.get_bool("global", "advertise", true);
         let static_avahi = dict.get_bool("global", "static", false);
         // Only opt-in: a realtime priority can starve the machine if the user
@@ -463,7 +463,6 @@ impl Radiod {
             })
             .map(str::to_string)
             .collect();
-        let mut count = 0;
         for section in sections {
             if section.eq_ignore_ascii_case("hw") {
                 continue;
@@ -531,21 +530,7 @@ impl Radiod {
                 c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, c.use_dns);
                 let ssrc = self.alloc_ssrc(c.freq);
                 self.add_channel(c, ssrc)?;
-                count += 1;
             }
-        }
-        if count == 0 {
-            let mut c = self.template.clone();
-            c.name = "default".into();
-            c.freq = self.frontend.lock().unwrap().frequency;
-            c.demod = DemodType::Linear;
-            c.low = -5000.0;
-            c.high = 5000.0;
-            c.samprate = 12_000;
-            c.data = Some("default.local".into());
-            c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, c.use_dns);
-            let ssrc = self.alloc_ssrc(c.freq);
-            self.add_channel(c, ssrc)?;
         }
         Ok(())
     }
@@ -801,27 +786,52 @@ impl Radiod {
             self.create_dynamic(ssrc, &pkt)?;
         }
         // Retune the front end before touching channel state if any command
-        // asks for a frequency outside the current passband.
-        if let Some(f) = pkt.commands.iter().find_map(|c| match c {
-            ChannelCommand::SetFrequency(f) => Some(*f),
-            _ => None,
-        }) {
-            let half = self.source_rate * self.frontend_cfg.if_fraction as f64;
+        // asks for a frequency/shift/filter outside the current passband.
+        // radio_status.c retunes for SHIFT_FREQUENCY and every filter-edge
+        // change, not just RADIO_FREQUENCY.
+        if let Some(ch) = self.channels.iter().find(|c| c.ssrc == ssrc) {
+            let mut cfg = ch.cfg.lock().unwrap().clone();
+            let mut f = cfg.freq;
+            let mut shift = cfg.shift;
+            let mut low = cfg.low;
+            let mut high = cfg.high;
+            let mut preset = None;
+            for cmd in &pkt.commands {
+                match cmd {
+                    ChannelCommand::SetFrequency(v) => f = v.abs(),
+                    ChannelCommand::SetFirstLo(v) => f = v.abs(),
+                    ChannelCommand::SetShift(v) => {
+                        f += *v - shift;
+                        shift = *v;
+                    }
+                    ChannelCommand::SetLowEdge(v) => low = *v,
+                    ChannelCommand::SetHighEdge(v) => high = *v,
+                    ChannelCommand::SetFilter {
+                        low: l, high: h, ..
+                    } => {
+                        if *l != 0.0 || *h != 0.0 {
+                            low = *l;
+                            high = *h;
+                        }
+                    }
+                    ChannelCommand::SetPreset(p) => preset = Some(p.clone()),
+                    _ => {}
+                }
+            }
+            if let Some(p) = preset {
+                if self.preset_table.section(&p).is_some() {
+                    cfg.apply_section(&self.preset_table, &p, self.cfg.blocktime);
+                    cfg.apply_demod_defaults();
+                    f = cfg.freq;
+                    low = cfg.low;
+                    high = cfg.high;
+                }
+            }
+            let (fe_low, fe_high) = self.frontend_cfg.fe_edges_hz_at(self.source_rate as f32);
             let fudge = 1000.0;
             let current = self.frontend.lock().unwrap().frequency;
-            let (low, high) = self
-                .channels
-                .iter()
-                .find(|c| c.ssrc == ssrc)
-                .map(|c| {
-                    let cfg = c.cfg.lock().unwrap();
-                    (cfg.low, cfg.high)
-                })
-                .unwrap_or((-5000.0, 5000.0));
-            // Retune only when the requested channel would fall outside the
-            // front-end passband, like set_freq() in radio.c.
-            if f + (high as f64) > current + half - fudge
-                || f + (low as f64) < current - half + fudge
+            if f + (high as f64) > current + fe_high as f64 - fudge
+                || f + (low as f64) < current + fe_low as f64 + fudge
             {
                 if let Ok(tx) = self.reader_cmd_tx() {
                     if let Ok(actual) = tune_source(&tx, f) {
@@ -1608,14 +1618,4 @@ fn radiod_rtcp_enabled(dict: &Dictionary) -> bool {
     dict.get("global", "rtcp")
         .map(crate::config::parse_bool)
         .unwrap_or(false)
-}
-
-fn local_hostname() -> String {
-    let mut buf = [0u8; 256];
-    let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if r != 0 {
-        return "localhost".into();
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
