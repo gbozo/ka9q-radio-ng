@@ -254,7 +254,9 @@ impl WavSampleFormat {
     }
 
     fn is_extended(self) -> bool {
-        !matches!(self, Self::S16)
+        // C pcmrecord writes the extended WAVE_FORMAT_EXTENSIBLE fmt chunk
+        // and a fact chunk for every recording, including integer S16.
+        true
     }
 }
 
@@ -707,9 +709,9 @@ impl WavWriter {
 /// center frequency and 128 reserved bytes.
 fn auxi_payload(center_hz: i32, start_unix_ns: i64, stop_unix_ns: Option<i64>) -> [u8; AUXI_SIZE] {
     let mut payload = [0u8; AUXI_SIZE];
-    write_tm(&mut payload[0..16], start_unix_ns);
+    write_tm(&mut payload[0..16], start_unix_ns, true);
     if let Some(stop) = stop_unix_ns {
-        write_tm(&mut payload[16..32], stop);
+        write_tm(&mut payload[16..32], stop, false);
     }
     payload[32..36].copy_from_slice(&center_hz.to_le_bytes());
     payload
@@ -717,9 +719,15 @@ fn auxi_payload(center_hz: i32, start_unix_ns: i64, stop_unix_ns: Option<i64>) -
 
 /// Write eight little-endian int16 fields: year, month, weekday, day, hour,
 /// minute, second, millisecond.
-fn write_tm(dst: &mut [u8], unix_ns: i64) {
+fn write_tm(dst: &mut [u8], unix_ns: i64, start: bool) {
     let secs = unix_ns.div_euclid(1_000_000_000);
-    let millis = (unix_ns.rem_euclid(1_000_000_000) / 1_000_000) as i32;
+    // pcmrecord.c's start-of-file millisecond field is its odd `% 10` value;
+    // the stop field uses real milliseconds.
+    let millis = if start {
+        (unix_ns / 1_000_000).rem_euclid(10) as i32
+    } else {
+        (unix_ns.rem_euclid(1_000_000_000) / 1_000_000) as i32
+    };
     let t = secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::gmtime_r(&t as *const libc::time_t, &mut tm) }.is_null() {
@@ -1133,8 +1141,11 @@ mod tests {
             u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
             data.len() - 8
         );
-        assert_eq!(u32::from_le_bytes(data[40..44].try_into().unwrap()), 200);
-        assert_eq!(data.len(), 44 + 200);
+        let mut file = std::io::Cursor::new(&data);
+        let info = WavInfo::read(&mut file).unwrap();
+        assert_eq!(info.data_len, 200);
+        // Extended fmt + fact + data header before the samples.
+        assert_eq!(data.len(), 80 + 200);
     }
 
     #[test]

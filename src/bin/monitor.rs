@@ -312,8 +312,17 @@ fn main() {
                     exit(2);
                 }
             }
-            "-d" | "--data" => data = Some(need(&mut it)),
-            "-c" | "--channel" => section = Some(need(&mut it)),
+            "-d" | "-I" | "--data" | "--input" => data = Some(need(&mut it)),
+            "-c" | "--channel" => {
+                let v = need(&mut it);
+                // C's -c takes the channel count; keep the port's section
+                // spelling for non-numeric values.
+                match v.parse::<u8>() {
+                    Ok(1) => channels = 1,
+                    Ok(_) => channels = 2,
+                    Err(_) => section = Some(v),
+                }
+            }
             "--iface" => iface = Some(need(&mut it)),
             "--rate" => rate = need(&mut it).parse().unwrap_or(rate),
             "--channels" => channels = need(&mut it).parse().unwrap_or(channels),

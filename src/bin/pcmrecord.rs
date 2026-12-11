@@ -27,7 +27,6 @@ use std::time::Instant;
 
 use ka9q_radio::audio::{encode_pcm, stream_wav_header, WavSampleFormat, WavWriter};
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
 use ka9q_radio::oggopus::{
     opus_gap_frames, opus_packet_samples, write_opus_silence, OggOpusOptions, OggOpusWriter,
@@ -168,6 +167,22 @@ fn utc_parts(unix_ns: i64, round_seconds: bool) -> Option<Utc> {
     })
 }
 
+fn parse_ssrc_c(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (radix, digits) = if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
+    {
+        (16, rest)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (8, &t[1..])
+    } else {
+        (10, t)
+    };
+    u32::from_str_radix(digits, radix).ok()
+}
+
 fn main() {
     let mut opts = Options {
         data: None,
@@ -221,14 +236,11 @@ fn main() {
             "-s" | "--subdirs" | "--subdirectories" => opts.subdirs = true,
             "-S" | "--ssrc" => {
                 let v = take_arg(&mut it, &a);
-                match parse_ssrc(&v) {
-                    // C treats `-S 0` as "no filter", not SSRC zero.
-                    Some(0) => opts.ssrc_filter = None,
+                // C uses strtol(...,0), so 0x hex, leading-zero octal and
+                // invalid values (which become 0 = no filter) are accepted.
+                match parse_ssrc_c(&v) {
+                    Some(0) | None => opts.ssrc_filter = None,
                     Some(s) => opts.ssrc_filter = Some(s),
-                    None => {
-                        eprintln!("pcmrecord: invalid SSRC {v}");
-                        exit(2);
-                    }
                 }
             }
             "-o" | "--source" => {
@@ -258,7 +270,7 @@ fn main() {
             "-m" | "--minfiletime" | "--mintime" => {
                 opts.min_file_time = take_number(&mut it, &a).abs()
             }
-            "-t" | "--timeout" => opts.timeout = take_number(&mut it, &a).abs(),
+            "-t" | "--timeout" => opts.timeout = take_number(&mut it, &a),
             "-j" | "--jt" => opts.jt = true,
             "-p" | "--prefix-source" => opts.prefix_source = true,
             "-4" | "--ft4" => {
@@ -324,8 +336,28 @@ fn main() {
         opts.pad = true;
         opts.reset = true;
     }
-    if opts.jt && opts.subdirs {
-        eprintln!("pcmrecord: --jt supersedes --subdirs");
+    // C's preflight checks.
+    if opts.to_stdout && opts.exec.is_some() {
+        eprintln!("--exec supersedes --stdout");
+        opts.to_stdout = false;
+    }
+    if opts.reacquire && !opts.to_stdout {
+        eprintln!("--reacquire requires --stdout");
+        exit(2);
+    }
+    if (opts.to_stdout || opts.exec.is_some())
+        && (opts.subdirs || opts.jt || opts.length.is_some() || opts.pad)
+    {
+        eprintln!(
+            "--stdout and --exec supersede --subdirs, --jtmode, --max-length, --length and --pad"
+        );
+        opts.subdirs = false;
+        opts.jt = false;
+        opts.length = None;
+        opts.pad = false;
+    }
+    if opts.subdirs && opts.jt {
+        eprintln!("--jtmode supersedes --subdirs");
         opts.subdirs = false;
     }
     if opts.ogg && opts.wav {
@@ -579,6 +611,11 @@ impl Session {
             RecordFormat::Ogg => {
                 let mut options =
                     OggOpusOptions::new(ogg_serial(self.ssrc, self.segment), self.channels);
+                // C pcmrecord always publishes 48 kHz input with 312 samples
+                // of encoder pre-skip, regardless of the channel rate.
+                options.pre_skip = 312;
+                options.input_rate = 48_000;
+                options.vendor = "KA9Q-radio".into();
                 options
                     .comments
                     .push(format!("KA9Q_SSRC={:08x}", self.ssrc));
@@ -679,7 +716,7 @@ impl Session {
         } else {
             0
         };
-        let (written, advance) = match self.format {
+        let advance = match self.format {
             RecordFormat::Ogg => {
                 // RTP timestamp gaps and DTX pauses are padded with the same
                 // standard Opus silence packets as C `emit_opus_silence()`, so
@@ -705,20 +742,22 @@ impl Session {
                             }
                         }
                         self.rtp_end_timestamp = Some(pkt.timestamp.wrapping_add(spp));
-                        (silence + spp as u64, spp as u64)
+                        let written = silence + spp as u64;
+                        self.seg_frames += written;
+                        self.remaining_frames =
+                            self.remaining_frames.map(|r| r.saturating_sub(written));
+                        spp as u64
                     }
-                    None => (0, 0),
+                    None => 0,
                 }
             }
             RecordFormat::Raw if self.is_opus() => {
                 // `--wav --raw` on an Opus stream: headerless decoded S16LE.
-                self.write_samples(pkt, pcm_gap)?
+                self.write_pcm_budgeted(pkt, pcm_gap, false, opts)?
             }
-            RecordFormat::Raw => self.write_exact_payload(pkt, pcm_gap)?,
-            RecordFormat::Wav => self.write_samples(pkt, pcm_gap)?,
+            RecordFormat::Raw => self.write_pcm_budgeted(pkt, pcm_gap, true, opts)?,
+            RecordFormat::Wav => self.write_pcm_budgeted(pkt, pcm_gap, false, opts)?,
         };
-        self.seg_frames += written;
-        self.remaining_frames = self.remaining_frames.map(|r| r.saturating_sub(written));
         self.last_active = Instant::now();
         if let Some(center) = opts.center_override {
             self.set_center(center);
@@ -726,18 +765,10 @@ impl Session {
         self.last_sender_ns = sender_ns
             .saturating_add((advance as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64);
 
-        let too_long = self.remaining_frames == Some(0)
-            || (self.remaining_frames.is_none() && {
-                let max_frames = opts
-                    .length
-                    .map(|sec| (sec * self.rate.max(1) as f64).round() as u64)
-                    .filter(|v| *v > 0);
-                max_frames.map_or(false, |m| self.seg_frames >= m)
-            });
         let too_big = opts.max_size.map_or(false, |m| {
             self.sink.as_ref().map_or(0, |s| s.data_bytes()) >= m
         });
-        if too_long || too_big {
+        if too_big {
             self.rotate(opts)?;
         }
         Ok(())
@@ -761,75 +792,99 @@ impl Session {
     /// Write decoded PCM (WAV fallback, or Opus with `--wav --raw`),
     /// including RTP timestamp gap silence.  Returns
     /// `(frames written, timestamp frames)`.
-    fn write_samples(&mut self, pkt: &AudioPacket, gap: u32) -> io::Result<(u64, u64)> {
-        let channels = self.channels.max(1) as usize;
-        let mut frames = 0u64;
-        if gap > 0 {
-            let silence = gap_silence(gap, self.channels, MAX_GAP_FRAMES);
-            if let Some(sink) = &mut self.sink {
-                sink.write_f32(&silence)?;
-            }
-            frames += (silence.len() / channels) as u64;
-        }
-        let data_frames = (pkt.samples.len() / channels) as u64;
-        if let Some(sink) = &mut self.sink {
-            sink.write_f32(&pkt.samples)?;
-        }
-        frames += data_frames;
-        Ok((frames, data_frames))
-    }
-
-    /// Write the exact RTP payload bytes for the advertised encoding.  This
-    /// is what makes `--raw` useful for float, mu-law, A-law and big-endian
-    /// S16 streams instead of silently normalizing everything to S16LE.
-    /// Returns `(frames written, timestamp frames)`.
-    fn write_exact_payload(&mut self, pkt: &AudioPacket, gap: u32) -> io::Result<(u64, u64)> {
+    /// Write PCM/raw payload across segment boundaries, splitting at the
+    /// current file's frame budget.  This mirrors C pcmrecord, which writes
+    /// only `samples_remaining` and carries the rest into the next file.
+    fn write_pcm_budgeted(
+        &mut self,
+        pkt: &AudioPacket,
+        gap: u32,
+        exact: bool,
+        opts: &Options,
+    ) -> io::Result<u64> {
         let channels = self.channels.max(1);
         let frame_bytes = payload_frame_bytes(pkt.encoding, channels);
-        let mut frames = 0u64;
-        let mut data_frames = 0u64;
-        let mut budget = self.remaining_frames.unwrap_or(u64::MAX);
-        if gap > 0 {
-            if let Some(fb) = frame_bytes {
-                let gap = (gap.min(MAX_GAP_FRAMES) as u64).min(budget);
-                if gap > 0 {
-                    if let Some(sink) = &mut self.sink {
-                        sink.write_zeros(gap * fb as u64)?;
-                    }
-                    frames += gap;
-                    budget = budget.saturating_sub(gap);
-                }
-            }
-        }
-        if let Some(fb) = frame_bytes {
-            let total = payload_frames(pkt.payload.len(), pkt.encoding, channels);
-            let allowed = total.min(budget);
-            let bytes = (allowed * fb as u64) as usize;
-            if bytes > 0 {
-                if let Some(sink) = &mut self.sink {
-                    if pkt.encoding == Encoding::S16Be {
-                        // The C tool always converts S16BE to little-endian on
-                        // receive, even in raw mode (pcmrecord.c `bswap_16`).
-                        let mut le = pkt.payload[..bytes].to_vec();
-                        for pair in le.chunks_exact_mut(2) {
-                            pair.swap(0, 1);
-                        }
-                        sink.write_payload(&le)?;
-                    } else {
-                        sink.write_payload(&pkt.payload[..bytes])?;
-                    }
-                }
-                frames += allowed;
-                data_frames = allowed;
-            }
-        } else if !pkt.payload.is_empty() {
-            // Compressed/non-PCM payload: copy it verbatim without trying to
-            // account for frames.
+        if exact && frame_bytes.is_none() {
+            // Compressed/non-PCM payload: copy verbatim without frame
+            // accounting (there is no way to split it).
             if let Some(sink) = &mut self.sink {
                 sink.write_payload(&pkt.payload)?;
             }
+            return Ok(payload_frames(pkt.payload.len(), pkt.encoding, channels));
         }
-        Ok((frames, data_frames))
+        let total_frames = if exact {
+            payload_frames(pkt.payload.len(), pkt.encoding, channels)
+        } else {
+            (pkt.samples.len() / channels as usize) as u64
+        };
+        let mut gap_left = (gap.min(MAX_GAP_FRAMES)) as u64;
+        let mut frame_off = 0u64;
+        let ns_per_frame = 1_000_000_000i128 / self.rate.max(1) as i128;
+        while gap_left > 0 || frame_off < total_frames {
+            let (budget, limited) = match self.remaining_frames {
+                Some(b) => (b, true),
+                None => (u64::MAX, false),
+            };
+            if budget == 0 {
+                self.rotate(opts)?;
+                continue;
+            }
+            if gap_left > 0 {
+                let n = gap_left.min(budget);
+                if let Some(sink) = &mut self.sink {
+                    if exact {
+                        let fb = frame_bytes.unwrap_or(1);
+                        sink.write_zeros(n * fb as u64)?;
+                    } else {
+                        let zeros = vec![0.0f32; n as usize * channels as usize];
+                        sink.write_f32(&zeros)?;
+                    }
+                }
+                gap_left -= n;
+                self.seg_frames += n;
+                if limited {
+                    self.remaining_frames = Some(budget - n);
+                }
+                self.last_sender_ns = self
+                    .last_sender_ns
+                    .saturating_add((n as i128 * ns_per_frame) as i64);
+                continue;
+            }
+            let n = (total_frames - frame_off).min(budget);
+            if n > 0 {
+                if let Some(sink) = &mut self.sink {
+                    if exact {
+                        let fb = frame_bytes.unwrap_or(1);
+                        let start = (frame_off * fb as u64) as usize;
+                        let end = start + (n * fb as u64) as usize;
+                        let mut bytes = pkt.payload[start..end].to_vec();
+                        if pkt.encoding == Encoding::S16Be {
+                            // C byteswaps S16BE on receive in every mode.
+                            for pair in bytes.chunks_exact_mut(2) {
+                                pair.swap(0, 1);
+                            }
+                        }
+                        sink.write_payload(&bytes)?;
+                    } else {
+                        let start = (frame_off * channels as u64) as usize;
+                        let end = start + (n * channels as u64) as usize;
+                        sink.write_f32(&pkt.samples[start..end])?;
+                    }
+                }
+                frame_off += n;
+                self.seg_frames += n;
+                if limited {
+                    self.remaining_frames = Some(budget - n);
+                }
+                self.last_sender_ns = self
+                    .last_sender_ns
+                    .saturating_add((n as i128 * ns_per_frame) as i64);
+            }
+            if n == 0 {
+                self.rotate(opts)?;
+            }
+        }
+        Ok(total_frames)
     }
 
     /// Emit zero padding at the start of a `--pad` file.
@@ -951,7 +1006,9 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                 let status = stream.status_channels.get(&pkt.ssrc).cloned();
                 // K1JT file names need the frequency and demodulator from a
                 // status beacon, as in pcmrecord.c.
-                if status.is_none() && opts.jt {
+                // C pcmrecord cannot process RTP timestamps without a status
+                // beacon (it needs the payload map, frame size and rate).
+                if status.is_none() {
                     continue;
                 }
                 let description = stream.frontend.description.clone();
@@ -1004,8 +1061,7 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                 let stale: Vec<u32> = sessions
                     .iter()
                     .filter(|(_, s)| {
-                        opts.timeout > 0.0
-                            && now.duration_since(s.last_active).as_secs_f64() >= opts.timeout
+                        now.duration_since(s.last_active).as_secs_f64() >= opts.timeout
                     })
                     .map(|(k, _)| *k)
                     .collect();
@@ -1071,7 +1127,7 @@ fn run_cat(stream: &mut AudioStream, opts: &Options, start: Instant, packets: &m
                 }
             }
             Ok(None) => {
-                if opts.timeout > 0.0 && last_active.elapsed().as_secs_f64() >= opts.timeout {
+                if last_active.elapsed().as_secs_f64() >= opts.timeout {
                     // C keeps an --exec command runner alive across quiet
                     // periods and restarts the command on the next packet.
                     // Only --stdout is single-shot.
@@ -1296,7 +1352,9 @@ impl CatSink {
                 vars.rate,
                 fmt,
                 vars.freq_hz.round() as i64,
-                ka9q_radio::util::unix_time_ns() as i64,
+                // C's catmode path returns before file_time is set, so the
+                // streaming auxi start time is the Unix epoch.
+                0,
             );
             if writer.write_all(&header).is_err() {
                 return false;
@@ -1305,6 +1363,9 @@ impl CatSink {
         self.out = Some(match format {
             RecordFormat::Ogg => {
                 let mut options = OggOpusOptions::new(ogg_serial(pkt.ssrc, 0), pkt.channels.max(1));
+                options.pre_skip = 312;
+                options.input_rate = 48_000;
+                options.vendor = "KA9Q-radio".into();
                 options.input_rate = vars.rate;
                 if !vars.description.is_empty() {
                     options
@@ -1681,6 +1742,26 @@ mod tests {
             gap_samples: 0,
             marker_gap: if mark { 480 } else { 0 },
         }
+    }
+
+    #[test]
+    fn pcm_writes_split_at_segment_budget() {
+        let path = temp_output("budget.wav");
+        let mut opts = options(path.clone());
+        opts.length = Some(0.01); // 480 frames at 48 kHz
+        opts.pad = true;
+        opts.reset = true;
+        let mut packet = pcm_packet(0, false);
+        packet.samples = vec![0.1; 960];
+        packet.payload = vec![0; 1920];
+        packet.payload_len = 1920;
+        let mut session = Session::new(&packet, &opts, None, 0);
+        session.write(&packet, &opts, 0).unwrap();
+        // One 960-frame packet becomes 480 frames in each of two files.
+        assert_eq!(session.segment, 1);
+        assert_eq!(session.seg_frames, 480);
+        session.close_segment(false, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

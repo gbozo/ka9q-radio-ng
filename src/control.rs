@@ -335,8 +335,11 @@ impl ControlClient {
     }
 
     pub fn set_update(&self, ssrc: u32, frames: i32) -> Result<()> {
+        if frames < 0 {
+            return Ok(());
+        }
         self.send_raw(ssrc, 0, |e| {
-            e.int32(StatusType::STATUS_INTERVAL, frames.unsigned_abs());
+            e.int32(StatusType::STATUS_INTERVAL, frames as u32);
         })
     }
 
@@ -378,7 +381,7 @@ impl ControlClient {
 
     pub fn set_lifetime(&self, ssrc: u32, blocks: i64) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
-            e.int(StatusType::LIFETIME, blocks);
+            e.int(StatusType::LIFETIME, blocks.abs());
         })
     }
 

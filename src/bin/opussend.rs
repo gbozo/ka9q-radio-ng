@@ -79,7 +79,7 @@ fn main() {
     // opussend.c defaults to AF12 TOS (48).
     ka9q_radio::multicast::set_default_tos(48);
     let mut dest: SocketAddr = "239.0.0.1:5004".parse().unwrap();
-    let mut ssrc = 0x4f50_5553;
+    let mut ssrc = (ka9q_radio::util::unix_time_ns() / 1_000_000_000) as u32;
     // C defaults to "32" kb/s, converted below.
     let mut bitrate = 32i32;
     let mut packet_ms = 20.0f64;

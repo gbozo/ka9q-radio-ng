@@ -67,7 +67,24 @@ struct RxSession {
     rtp: RtpReceiver,
     decoder: Option<OpusDecoder>,
     decoder_key: (u8, u32, u8),
+    /// Packets waiting for a missing sequence number (C's pcmrecord keeps a
+    /// bounded resequencing queue; monitor does the same for Opus).
+    reorder: Vec<ReorderPacket>,
+    next_seq: Option<u16>,
 }
+
+struct ReorderPacket {
+    at: Instant,
+    h: RtpHeader,
+    source: SocketAddr,
+    payload: Vec<u8>,
+}
+
+/// How long a gap is allowed to remain before the next queued packet is
+/// released.  C's tools wait for actual arrival; a short clock avoids
+/// indefinite stalls when a packet is truly lost.
+const REORDER_HOLD: Duration = Duration::from_millis(80);
+const REORDER_MAX: usize = 64;
 
 /// A receiver for one RTP audio stream.
 pub struct AudioStream {
@@ -276,6 +293,9 @@ impl AudioStream {
 
     /// Receive one RTP packet and decode it.  Returns `None` on timeout.
     pub fn recv(&mut self) -> Result<Option<AudioPacket>> {
+        if let Some(packet) = self.drain_ready() {
+            return Ok(Some(packet));
+        }
         let mut buf = [0u8; PKTSIZE];
         let (n, src) = match self.recv.recv(&mut buf) {
             Ok(v) => v,
@@ -283,7 +303,7 @@ impl AudioStream {
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                return Ok(None)
+                return Ok(self.drain_ready())
             }
             Err(e) => return Err(Error::Io(e)),
         };
@@ -306,6 +326,74 @@ impl AudioStream {
         self.packets += 1;
         self.bytes += payload.len() as u64;
         self.ssrc = h.ssrc;
+        self.enqueue(h, src, payload.to_vec());
+        Ok(self.drain_ready())
+    }
+
+    fn enqueue(&mut self, h: RtpHeader, source: SocketAddr, payload: Vec<u8>) {
+        let session = self.sessions.entry(h.ssrc).or_default();
+        if session.next_seq.is_none() {
+            session.next_seq = Some(h.seq);
+        }
+        if h.marker {
+            // A marker starts a new talkspurt/stream epoch; do not wait for
+            // packets from before the discontinuity.
+            session.next_seq = Some(h.seq);
+            session.reorder.retain(|p| p.h.seq != h.seq);
+        }
+        session.reorder.push(ReorderPacket {
+            at: Instant::now(),
+            h,
+            source,
+            payload,
+        });
+        session.reorder.sort_by_key(|p| p.h.seq);
+        if session.reorder.len() > REORDER_MAX {
+            // Too many holes: jump to the oldest queued packet.
+            session.next_seq = session.reorder.first().map(|p| p.h.seq);
+        }
+    }
+
+    /// Release any queued packet whose sequence number is next (or whose gap
+    /// has waited too long).  Decoding happens only after reordering so the
+    /// per-SSRC RTP and Opus state sees packets in sender order.
+    fn drain_ready(&mut self) -> Option<AudioPacket> {
+        let mut deliver: Option<(u32, ReorderPacket)> = None;
+        let now = Instant::now();
+        for (&ssrc, session) in self.sessions.iter_mut() {
+            if session.reorder.is_empty() {
+                continue;
+            }
+            let expected = session.next_seq.get_or_insert(session.reorder[0].h.seq);
+            loop {
+                if session.reorder.is_empty() {
+                    break;
+                }
+                let front = &session.reorder[0];
+                if front.h.seq == *expected {
+                    let mut packet = session.reorder.remove(0);
+                    *expected = expected.wrapping_add(1);
+                    packet.h.ssrc = ssrc;
+                    deliver = Some((ssrc, packet));
+                    break;
+                }
+                let stale = now.duration_since(front.at) >= REORDER_HOLD
+                    || session.reorder.len() > REORDER_MAX;
+                if stale {
+                    *expected = front.h.seq;
+                    continue;
+                }
+                break;
+            }
+            if deliver.is_some() {
+                break;
+            }
+        }
+        let (_, packet) = deliver?;
+        self.decode_rtp(packet.h, packet.source, &packet.payload)
+    }
+
+    fn decode_rtp(&mut self, h: RtpHeader, src: SocketAddr, payload: &[u8]) -> Option<AudioPacket> {
         let info = self.map.get(h.payload_type);
         let mut rate = if info.samprate > 0 {
             info.samprate
@@ -369,7 +457,7 @@ impl AudioStream {
                         }
                         Err(e) => {
                             self.last_error = Some(e.to_string());
-                            return Ok(None);
+                            return None;
                         }
                     }
                 }
@@ -378,7 +466,7 @@ impl AudioStream {
                     // returned channel count is authoritative.
                     if let Err(e) = dec.decode(payload, &mut samples, false) {
                         self.last_error = Some(e.to_string());
-                        return Ok(None);
+                        return None;
                     }
                     if dec.channels == 2 && samples.len() % 2 == 0 {
                         channels = 2;
@@ -417,9 +505,9 @@ impl AudioStream {
         // never deliver a duplicate or late/reordered packet: playing it would
         // inject extra audio and corrupt the timestamp bookkeeping.
         if ev.duplicate {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(AudioPacket {
+        Some(AudioPacket {
             source: src,
             ssrc: h.ssrc,
             payload_type: h.payload_type,
@@ -434,7 +522,7 @@ impl AudioStream {
             payload: raw_payload,
             gap_samples: ev.samples_skipped,
             marker_gap: ev.marker_gap,
-        }))
+        })
     }
 
     /// Make the data socket non-blocking (or restore blocking reads with the
@@ -503,9 +591,24 @@ impl AudioStream {
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<AudioPacket>> {
         let end = Instant::now() + timeout;
         loop {
+            if let Some(packet) = self.drain_ready() {
+                return Ok(Some(packet));
+            }
             let remaining = end.saturating_duration_since(Instant::now());
-            if !self.wait_readable(remaining)? {
+            if remaining.is_zero() {
                 return Ok(None);
+            }
+            // Wake periodically so a packet held for a lost predecessor is
+            // released even when no further datagram arrives.
+            let wait = remaining.min(Duration::from_millis(20));
+            if !self.wait_readable(wait)? {
+                if let Some(packet) = self.drain_ready() {
+                    return Ok(Some(packet));
+                }
+                if Instant::now() >= end {
+                    return Ok(None);
+                }
+                continue;
             }
             match self.recv()? {
                 Some(p) => return Ok(Some(p)),
@@ -797,15 +900,52 @@ mod tests {
                     .expect("packet"),
             );
         }
-        assert_eq!(
-            got.iter().map(|p| p.ssrc).collect::<Vec<_>>(),
-            vec![0xaaaa, 0xbbbb, 0xaaaa, 0xbbbb]
-        );
-        assert_eq!(got[2].gap_samples, 24);
-        assert_eq!(got[3].gap_samples, 0);
+        assert_eq!(got.iter().filter(|p| p.ssrc == 0xaaaa).count(), 2);
+        assert_eq!(got.iter().filter(|p| p.ssrc == 0xbbbb).count(), 2);
+        let a_gaps: Vec<u32> = got
+            .iter()
+            .filter(|p| p.ssrc == 0xaaaa)
+            .map(|p| p.gap_samples)
+            .collect();
+        let b_gaps: Vec<u32> = got
+            .iter()
+            .filter(|p| p.ssrc == 0xbbbb)
+            .map(|p| p.gap_samples)
+            .collect();
+        assert_eq!(a_gaps, vec![0, 24]);
+        assert_eq!(b_gaps, vec![0, 0]);
         assert_eq!(stream.sessions[&0xaaaa].rtp.drops, 1);
         assert_eq!(stream.sessions[&0xbbbb].rtp.drops, 0);
         assert_eq!(stream.drops, 1);
+    }
+
+    #[test]
+    fn reordered_packets_are_delivered_in_sequence_order() {
+        let mut stream = loopback_stream();
+        let dest = stream.socket().local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let payload = vec![0u8; 48];
+        let mut sender = crate::rtp::RtpSender::new(0xcccc, 116);
+        sender.prime(0);
+        let mut packet = Vec::new();
+        // 0, 2, 1: packet 2 must be held until 1 arrives.
+        for (seq, ts) in [(0u16, 0u32), (2, 480), (1, 240)] {
+            sender.seq = seq;
+            sender.timestamp = ts;
+            packet.clear();
+            sender.packet(&payload, 24, false, &mut packet);
+            tx.send_to(&packet, dest).unwrap();
+        }
+        let mut seqs = Vec::new();
+        for _ in 0..3 {
+            let p = stream
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .expect("packet");
+            seqs.push(p.sequence);
+        }
+        assert_eq!(seqs, vec![0, 1, 2]);
+        assert_eq!(stream.sessions[&0xcccc].rtp.drops, 0);
     }
 
     #[test]

@@ -450,6 +450,23 @@ fn note_receiver_feedback(
     }
 }
 
+fn parse_base0(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (radix, digits) = if let Some(r) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (16, r)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (8, &t[1..])
+    } else {
+        (10, t)
+    };
+    let v = i64::from_str_radix(digits, radix).ok()?;
+    Some(if neg { -v } else { v })
+}
+
 fn main() {
     let mut inputs = Vec::new();
     let mut status_in = None;
@@ -487,9 +504,13 @@ fn main() {
             "-R" | "--ax25-out" => output = Some(need()),
             "--rate" => rate = need().parse().unwrap_or(rate),
             "-A" | "--iface" => iface = Some(need()),
-            "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
+            "-T" | "--ttl" => {
+                if let Some(v) = parse_base0(&need()) {
+                    ttl = v as u8;
+                }
+            }
             "-p" | "--tos" | "--iptos" | "--ip-tos" => {
-                tos = need().parse::<i32>().ok();
+                tos = parse_base0(&need()).map(|v| v as i32);
             }
             "-N" | "--name" => name = Some(need()),
             "--rtcp" => rtcp = true,
@@ -628,17 +649,23 @@ fn main() {
     let mut streams: Vec<AudioStream> = Vec::new();
     let mut groups: HashSet<SocketAddr> = HashSet::new();
     for g in &inputs {
-        let dest = parse_dest(g, 5004).unwrap_or_else(|e| {
-            eprintln!("packetd: {e}");
-            exit(1)
-        });
+        let dest = match parse_dest(g, 5004) {
+            Ok(dest) => dest,
+            Err(e) => {
+                eprintln!("packetd: {g}: {e}");
+                continue;
+            }
+        };
         if !groups.insert(dest) {
             continue;
         }
-        let stream = AudioStream::join(dest, iface.as_deref(), rate, 1).unwrap_or_else(|e| {
-            eprintln!("packetd: {e}");
-            exit(1)
-        });
+        let stream = match AudioStream::join(dest, iface.as_deref(), rate, 1) {
+            Ok(stream) => stream,
+            Err(e) => {
+                eprintln!("packetd: {dest}: {e}");
+                continue;
+            }
+        };
         // Every input is drained with try_recv() in the main loop; a quiet
         // stream must never block the others.
         if let Err(e) = stream.set_nonblocking(true) {

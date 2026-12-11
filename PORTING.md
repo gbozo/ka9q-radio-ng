@@ -58,16 +58,17 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `ctcss` | `src/bin/ctcss.rs` | Tone generator/detector |
 | `wait-for-lan` | `src/bin/wait_for_lan.rs` | Interface/multicast readiness |
 | `aprs`, `aprsfeed`, `packetd` | `src/ax25.rs`, `src/afsk.rs`, corresponding bins | 1200 baud AFSK, HDLC, AX.25 and APRS position/status parsing |
-| `cwd` | — | CW/Morse decoder not yet ported |
-| `jt-decoded`, `wd-record` | `src/bin/decoderd.rs` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoding from PCM RTP; helper aliases are not needed |
+| `cwd` | `src/bin/cwd.rs` | CW/Morse generator from a FIFO |
+| `jt-decoded` | `src/bin/decoderd.rs` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoding from PCM RTP |
+| `wd-record` | — | Not ported; `pcmrecord` covers the core recording flows but not wd-record's database/metadata workflow |
 | `rdsd`, `stereod` | — | RDS/stereo DSP exists inside `radiod`; standalone daemons are not needed for the native path |
 | `pcmspawn` | covered by `pcmcat --exec` / `pcmrecord --exec` | Functional equivalent |
 
 `pcmrecord --ogg` muxes the exact RTP Opus payloads into Ogg Opus
 (`OpusHead`/`OpusTags`, 48 kHz granule positions, `.opus` names and
 segmentation).  Non-Opus streams still use the decoded-WAV path, which keeps
-the SDR Console `auxi` chunk.  A pre-skip of zero is used because a live
-capture starts mid-stream; some validators warn about a low pre-skip.
+the SDR Console `auxi` chunk.  As in C, Opus files publish a 312-sample
+pre-skip and 48 kHz input rate.
 
 ## Wire compatibility
 

@@ -153,7 +153,7 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 404 lib tests plus all bin/integration targets pass.
+10. Tests: 405 lib tests plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -196,15 +196,17 @@ Remaining accepted gaps:
 3. Hardware settings still supplied only through Soapy vendor modules; no
    native SDRplay/Airspy/HackRF etc. software AGC or `isreal`/bits overrides.
    `elad`/`rx888` have no standard Soapy module at this C HEAD.
-4. Receiver tools still drop late/reordered RTP packets rather than running a
-   full resequencing queue.
-5. pcmrecord segment budgets still overrun WAV by up to one packet and discard
-   the Raw tail; WAV S16 headers lack C's extended `fmt`/`fact` chunks; Ogg
-   OpusHead/tags/EOS differ; retuning does not restart the Ogg logical stream.
-6. monitor CLI names/semantics, PortAudio-style clocked mixing, pcmrecord
-   timeout/length/SSRC edge cases, control/powers/metadump P3 CLI details,
-   and `aprs` (Rust AFSK/APRS vs C rotator/az-el tool).
-7. `cwd` CW generator and `wd-record` are not ported; obsolete `setfilt`,
-   `set_xcvr`, `show-pkt`, `show-sig` are intentionally omitted. `pcmspawn`,
+4. RTP reordering is now bounded per SSRC (80 ms hold, 64-packet window);
+   the remaining receiver gap is stream-specific behaviour that C's monitor
+   derives from its PortAudio clock.
+5. pcmrecord splits WAV/Raw at segment budgets and writes C's extended S16
+   `fmt`/`fact` chunks; Ogg OpusHead pre-skip/vendor are aligned.  Remaining
+   Ogg differences: comment tag text/EOS packet structure and restarting the
+   logical stream on retune.
+6. monitor CLI names/semantics, PortAudio-style clocked mixing, control/powers/
+   metadump P3 CLI details, and `aprs` (Rust AFSK/APRS vs C rotator/az-el
+   tool).  pcmrecord timeout/reacquire/length/SSRC edge cases now match C.
+7. `cwd` is ported (`src/bin/cwd.rs`).  `wd-record` and obsolete `setfilt`,
+   `set_xcvr`, `show-pkt`, `show-sig` are not ported. `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 

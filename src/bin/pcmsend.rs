@@ -19,12 +19,12 @@ fn usage() {
         "pcmsend {}\n\
          usage: pcmsend [options] file.wav\n\
            -d, --dest ADDR       destination (default 239.0.0.1:5004)\n\
-           --ssrc HEX            RTP SSRC (default 0x50434d53)\n\
+           --ssrc HEX            RTP SSRC (default epoch seconds)\n\
            -T, --ttl N           multicast TTL (default 1)\n\
            --encoding NAME       s16le, s16be, f32le, f32be, mulaw, alaw\n\
            --pt N                RTP payload type (default 122 for 12k mono)\n\
            --rate HZ             resample to this rate before sending
-           --packet-ms MS        packet duration (default 20)\n\
+           --packet-ms MS        packet duration (default 5)\n\
            --loop                loop forever\n\
            --iface IFACE         network interface\n",
         ka9q_radio::VERSION
@@ -35,10 +35,10 @@ fn main() {
     // pcmsend.c defaults to AF12 TOS (48).
     ka9q_radio::multicast::set_default_tos(48);
     let mut dest: SocketAddr = "239.0.0.1:5004".parse().unwrap();
-    let mut ssrc = 0x5043_4d53;
+    let mut ssrc = (ka9q_radio::util::unix_time_ns() / 1_000_000_000) as u32;
     let mut encoding = Encoding::S16Be;
     let mut pt: Option<u8> = None;
-    let mut packet_ms = 20u32;
+    let mut packet_ms = 5u32;
     let mut looping = false;
     let mut iface = None;
     // C pcmsend defaults to TTL 1 (local subnet only).

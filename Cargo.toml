@@ -84,6 +84,10 @@ name = "sig_gen"
 path = "src/bin/sig_gen.rs"
 
 [[bin]]
+name = "cwd"
+path = "src/bin/cwd.rs"
+
+[[bin]]
 name = "ctcss"
 path = "src/bin/ctcss.rs"
 

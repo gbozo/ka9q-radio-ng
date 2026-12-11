@@ -21,7 +21,7 @@ use std::process::{exit, Command, Stdio};
 
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::{AudioPacket, AudioStream, MAX_GAP_FRAMES};
+use ka9q_radio::netaudio::{AudioPacket, AudioStream};
 use ka9q_radio::record::payload_frame_bytes;
 
 fn usage() {
@@ -79,7 +79,7 @@ impl CatState {
                 let delta = packet.timestamp.wrapping_sub(self.last_timestamp) as i32;
                 let time_step = delta - self.last_frames as i32;
                 if time_step > 0 {
-                    pad = (time_step as u32).min(MAX_GAP_FRAMES);
+                    pad = (time_step as u32).min(packet.rate.max(1));
                 }
             }
         }
@@ -373,7 +373,7 @@ mod tests {
         let _ = st.padding_frames(&packet(1, false, 0, 1), Some(4));
         assert_eq!(
             st.padding_frames(&packet(3, false, 1_000_000, 1), Some(4)),
-            MAX_GAP_FRAMES
+            48_000
         );
     }
 

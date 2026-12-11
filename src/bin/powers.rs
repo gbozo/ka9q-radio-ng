@@ -158,7 +158,7 @@ fn main() {
             "--csv" => raw.csv = Some(need()),
             "-s" | "--ssrc" => raw.s_value = Some(need()),
             "--status-group" => raw.status_group = Some(need()),
-            "-T" | "--timeout" => raw.timeout = need().parse::<f64>().unwrap_or(1.0).abs(),
+            "-T" | "--timeout" => raw.timeout = need().parse::<f64>().unwrap_or(1.0),
             "-v" | "--verbose" => raw.verbose += 1,
             "-w" | "--bin-width" => raw.rbw = need().parse::<f32>().unwrap_or(0.0).abs(),
             "--duration" => raw.duration = Some(need().parse::<f64>().unwrap_or(0.0)),
@@ -231,6 +231,14 @@ fn main() {
         });
     let ssrc = match raw.s_value.as_deref() {
         Some(v) => match parse_ssrc(v) {
+            Some(0) => {
+                // C treats -s 0 as "pick a random SSRC".
+                let mut s = rand::random::<u32>();
+                if s == 0 || s == u32::MAX {
+                    s = 12_345_678;
+                }
+                s
+            }
             Some(s) => s,
             None => {
                 eprintln!("powers: invalid SSRC {v}");
@@ -263,7 +271,7 @@ fn main() {
         frequency: raw.frequency,
         interval: raw.interval,
         source_ip,
-        timeout: raw.timeout.max(0.05),
+        timeout: raw.timeout.max(0.0),
         verbose: raw.verbose,
         rbw: raw.rbw,
     };
