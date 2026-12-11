@@ -77,7 +77,7 @@ following verified divergences were fixed:
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking
   front-end read prevents the graceful join, as main.c does.
 
-Verification: 420 lib tests, all bin/integration targets, `--all-targets` and
+Verification: 421 lib tests, all bin/integration targets, `--all-targets` and
 `--no-default-features` checks pass.  Remaining items are tracked as P2/P3 in
 `PARITY_LOG.md`.
 

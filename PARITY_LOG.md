@@ -151,4 +151,4 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 420 lib tests plus all bin/integration targets pass.
+10. Tests: 421 lib tests plus all bin/integration targets pass.
