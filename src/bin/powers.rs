@@ -411,9 +411,8 @@ fn acquire_spectrum(
                 if ch.ssrc != args.ssrc {
                     continue;
                 }
-                // Match the command tag when the daemon echoes it; accept a
-                // periodic status packet with tag 0 as a fallback.
-                if ch.tag != tag as u64 && ch.tag != 0 {
+                // powers.c accepts only the reply carrying this poll's tag.
+                if ch.tag != tag as u64 {
                     continue;
                 }
                 if ch.demod_type != DemodType::Spectrum || ch.spectrum.bins.is_empty() {

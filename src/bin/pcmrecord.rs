@@ -1460,7 +1460,8 @@ fn unique_path(path: PathBuf) -> PathBuf {
         return path;
     }
     for n in 1..10_000 {
-        let candidate = add_suffix(&path, &format!("-{n}"));
+        // C appends the collision digit with no separator (pcmrecord.c).
+        let candidate = add_suffix(&path, &n.to_string());
         if !candidate.exists() {
             return candidate;
         }
