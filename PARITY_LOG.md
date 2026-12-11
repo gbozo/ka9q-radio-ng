@@ -203,9 +203,11 @@ Remaining accepted gaps:
    `fmt`/`fact` chunks, uses C's EOS silence packet and restarts the Ogg
    logical stream on retune.  Remaining Ogg difference is exact comment tag
    text/numbering.
-6. monitor CLI names/semantics, PortAudio-style clocked mixing, control/powers/
-   metadump P3 CLI details, and `aprs` (Rust AFSK/APRS vs C rotator/az-el
-   tool).  pcmrecord timeout/reacquire/length/SSRC edge cases now match C.
+6. monitor accepts the C option names for rate/channels/device/playout/gain/
+   config and paces stdout/exec output by wall clock; it still has no
+   PortAudio backend (use `-R` with `aplay` or `--exec`).  control/powers/
+   metadump P3 CLI details and `aprs` (Rust AFSK/APRS vs C rotator/az-el
+   tool) remain.
 7. `cwd` is ported (`src/bin/cwd.rs`).  `wd-record` and obsolete `setfilt`,
    `set_xcvr`, `show-pkt`, `show-sig` are not ported. `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.
