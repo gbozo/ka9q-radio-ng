@@ -163,6 +163,8 @@ type GetGainRangeFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_
 type SetGainElementFn =
     unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char, f64) -> c_int;
 type GetGainElementFn = unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char) -> f64;
+type WriteSettingFn =
+    unsafe extern "C" fn(*mut c_void, c_int, CSizeT, *const c_char, *const c_char) -> c_int;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct Api {
@@ -198,6 +200,7 @@ struct Api {
     list_gains: Option<ListGainsFn>,
     get_gain_range: Option<GetGainRangeFn>,
     set_gain_element: Option<SetGainElementFn>,
+    write_setting: Option<WriteSettingFn>,
     get_gain_element: Option<GetGainElementFn>,
     free: Option<FreeFn>,
 }
@@ -284,6 +287,7 @@ impl Api {
                 list_gains: lib.get(b"SoapySDRDevice_listGains").ok().map(|s| *s),
                 get_gain_range: lib.get(b"SoapySDRDevice_getGainRange").ok().map(|s| *s),
                 set_gain_element: lib.get(b"SoapySDRDevice_setGainElement").ok().map(|s| *s),
+                write_setting: lib.get(b"SoapySDRDevice_writeSetting").ok().map(|s| *s),
                 get_gain_element: lib.get(b"SoapySDRDevice_getGainElement").ok().map(|s| *s),
                 free: lib.get(b"SoapySDR_free").ok().map(|s| *s),
                 _lib: lib,
@@ -506,6 +510,7 @@ pub struct SoapySource {
     gain_mode_supported: bool,
     gain_elements: Vec<GainElement>,
     calibrate: f64,
+    converter: f64,
     ppm: i32,
     bandwidth: Option<f64>,
     raw: Vec<u8>,
@@ -594,6 +599,7 @@ impl SoapySource {
             gain_mode_supported: false,
             gain_elements: Vec::new(),
             calibrate: cfg.calibrate,
+            converter: cfg.converter,
             ppm: 0,
             bandwidth: None,
             raw: Vec::new(),
@@ -778,6 +784,11 @@ impl SoapySource {
         if !cfg.gain_stages.is_empty() {
             s.apply_gain_stages(&cfg.gain_stages)?;
         }
+        if cfg.bias {
+            if let Err(e) = s.set_bias_tee(true) {
+                eprintln!("SoapySDR bias tee: {e}");
+            }
+        }
 
         // Pick the stream format: explicit config first, then CS16, CF32 and
         // CS8 in the same preference order as soapy.c.  If the library has no
@@ -923,23 +934,26 @@ impl SoapySource {
             ));
         };
         for (name, db) in stages {
-            let element = self
+            let element = match self
                 .gain_elements
                 .iter()
                 .find(|e| e.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| {
+            {
+                Some(e) => e.clone(),
+                None => {
                     let available: Vec<&str> =
                         self.gain_elements.iter().map(|e| e.name.as_str()).collect();
-                    Error::config(format!(
-                        "SoapySDR gain stage '{name}' was not reported (available: {})",
+                    eprintln!(
+                        "SoapySDR gain stage '{name}' not reported (available: {}); skipping",
                         if available.is_empty() {
                             "none".to_string()
                         } else {
                             available.join(", ")
                         }
-                    ))
-                })?
-                .clone();
+                    );
+                    continue;
+                }
+            };
             let value = snap_gain_to_element(&element, *db);
             let c_name = CString::new(element.name.as_str()).unwrap_or_default();
             let rc = unsafe { set(self.dev, SOAPY_SDR_RX, self.channel, c_name.as_ptr(), value) };
@@ -997,6 +1011,33 @@ impl SoapySource {
     /// Bandwidth the driver reported after `bandwidth =` was applied, Hz.
     pub fn bandwidth(&self) -> Option<f64> {
         self.bandwidth
+    }
+
+    fn write_setting(&self, key: &str, value: &str) -> Result<()> {
+        let Some(set) = self.api.write_setting else {
+            return Err(Error::Unavailable(
+                "SoapySDR writeSetting is not available".into(),
+            ));
+        };
+        let key = std::ffi::CString::new(key).map_err(|_| Error::config("bad Soapy setting"))?;
+        let value = std::ffi::CString::new(value).map_err(|_| Error::config("bad Soapy value"))?;
+        let rc = unsafe {
+            set(
+                self.dev,
+                SOAPY_SDR_RX,
+                self.channel,
+                key.as_ptr(),
+                value.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(Error::Unavailable(format!(
+                "SoapySDR writeSetting({}): {}",
+                key.to_string_lossy(),
+                self.api.error_text()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1058,7 +1099,7 @@ impl Source for SoapySource {
         if !hz.is_finite() || hz <= 0.0 {
             return Ok(self.frequency);
         }
-        let device_hz = hz / (1.0 + self.calibrate);
+        let device_hz = (hz + self.converter) / (1.0 + self.calibrate);
         let rc = unsafe {
             (self.api.set_frequency)(
                 self.dev,
@@ -1079,7 +1120,7 @@ impl Source for SoapySource {
             .get_frequency
             .map(|get| unsafe { get(self.dev, SOAPY_SDR_RX, self.channel) })
             .unwrap_or(device_hz);
-        self.frequency = actual_device * (1.0 + self.calibrate);
+        self.frequency = actual_device * (1.0 + self.calibrate) - self.converter;
         Ok(self.frequency)
     }
     fn set_calibration(&mut self, cal: f64) -> Result<()> {
@@ -1131,6 +1172,13 @@ impl Source for SoapySource {
         }
         Ok(())
     }
+    fn set_bias_tee(&mut self, on: bool) -> Result<()> {
+        let value = if on { "true" } else { "false" };
+        // Different Soapy vendor modules spell the setting differently.
+        self.write_setting("biastee", value)
+            .or_else(|_| self.write_setting("bias_tee", value))
+    }
+
     fn set_agc(&mut self, on: bool) -> Result<()> {
         self.set_gain_mode(on)
     }

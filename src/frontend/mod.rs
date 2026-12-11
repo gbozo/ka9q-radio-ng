@@ -120,6 +120,9 @@ pub struct FrontendConfig {
     pub samprate: f64,
     pub frequency: f64,
     pub calibrate: f64,
+    /// Upconverter/downconverter offset in Hz (added when tuning, subtracted
+    /// from the reported LO), as in `airspy.c`/`hydrasdr.c`.
+    pub converter: f64,
     /// Crystal correction in ppm, passed to drivers that expose it.
     pub ppm: i32,
     pub iface: Option<String>,
@@ -173,6 +176,7 @@ impl Default for FrontendConfig {
             samprate: 2_400_000.0,
             frequency: 100_000_000.0,
             calibrate: 0.0,
+            converter: 0.0,
             ppm: 0,
             iface: None,
             gain: None,
@@ -264,6 +268,9 @@ impl FrontendConfig {
         if let Some(v) = dict.get(&hardware, "calibrate").and_then(parse_number) {
             cfg.calibrate = v;
         }
+        if let Some(v) = dict.get(&hardware, "converter").and_then(parse_number) {
+            cfg.converter = v;
+        }
         if let Some(v) = dict
             .get(&hardware, "ppm")
             .or_else(|| dict.get(&hardware, "ppm-correction"))
@@ -305,7 +312,10 @@ impl FrontendConfig {
         if let Some(v) = dict.get(&hardware, "agc") {
             cfg.agc = crate::config::parse_bool(v);
         }
-        if let Some(v) = dict.get(&hardware, "bias") {
+        let bias_key = ["bias", "bias-t", "bias_tee", "bias-tee"]
+            .iter()
+            .find(|k| dict.get(&hardware, k).is_some());
+        if let Some(v) = bias_key.and_then(|k| dict.get(&hardware, k)) {
             cfg.bias = crate::config::parse_bool(v);
         }
         if let Some(v) = dict.get(&hardware, "isreal") {
@@ -366,6 +376,14 @@ impl FrontendConfig {
             .or_else(|| dict.get(&hardware, "gainstages"))
         {
             cfg.gain_stages = parse_gain_stages(v)?;
+        }
+        // C names the per-stage controls in the hardware section.  Soapy
+        // modules expose the same stages under vendor names; translate the
+        // common ones so existing configs keep their gain split.
+        for (key, element) in c_gain_stage_keys(&hardware) {
+            if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
+                cfg.gain_stages.push(((*element).to_string(), v));
+            }
         }
         if let Some(v) = dict
             .get(&hardware, "file")
@@ -430,6 +448,32 @@ impl FrontendConfig {
     }
     pub fn max_if_hz(&self) -> f32 {
         self.fe_high_edge_hz()
+    }
+}
+
+/// Map C's per-driver gain keys to SoapySDR gain-element names.
+///
+/// Only the stages whose names are common across the vendor modules are
+/// translated; unknown names are ignored rather than failing the device.
+fn c_gain_stage_keys(hardware: &str) -> &'static [(&'static str, &'static str)] {
+    match hardware {
+        "airspy" => &[
+            ("lna-gain", "LNA"),
+            ("mixer-gain", "MIX"),
+            ("vga-gain", "VGA"),
+        ],
+        "hydrasdr" => &[
+            ("lna-gain", "LNA"),
+            ("mixer-gain", "MIXER"),
+            ("vga-gain", "VGA"),
+        ],
+        "hackrf" => &[
+            ("lna-gain", "AMP"),
+            ("mixer-gain", "LNA"),
+            ("if-gain", "VGA"),
+        ],
+        "fobos" => &[("lna-gain", "LNA"), ("vga-gain", "VGA")],
+        _ => &[],
     }
 }
 
