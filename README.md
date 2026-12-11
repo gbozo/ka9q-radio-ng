@@ -60,13 +60,14 @@ cargo build --release --no-default-features
 ```
 
 The native RTL-SDR path is loaded at run time with `dlopen` (no build-time
-library), and SoapySDR is also opened at run time.  HackRF has a native
-libhackrf path (`hardware = hackrf`) with SoapySDR fallback.  Airspy,
-Airspy HF+, HydraSDR, ELAD, RX-888, Pluto, SDRplay, Lime, Fobos, BladeRF
-and Funcube are supported through SoapySDR when `hardware = soapy` (or one
-of those names) is configured.  `hardware = beam` combines two coherent IQ
-files using the same complex `a-amp`/`a-phase` and `b-amp`/`b-phase` weights
-as C; `spur = 14.074m,...` enables the input-FFT coherent spur notches.
+library), and SoapySDR is also opened at run time.  HackRF (`hardware =
+hackrf`) and Airspy (`hardware = airspy`) have native libhackrf/libairspy
+paths with SoapySDR fallback.  Airspy HF+, HydraSDR, ELAD, RX-888, Pluto,
+SDRplay, Lime, Fobos, BladeRF and Funcube are supported through SoapySDR
+when `hardware = soapy` (or one of those names) is configured.
+`hardware = beam` combines two coherent IQ files using the same complex
+`a-amp`/`a-phase` and `b-amp`/`b-phase` weights as C; `spur = 14.074m,...`
+enables the input-FFT coherent spur notches.
 
 ## Quick start (synthetic front end)
 

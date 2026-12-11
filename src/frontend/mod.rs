@@ -4,6 +4,7 @@
 //! at run time (`libRTL-SDR` and SoapySDR via `dlopen`), so building the port
 //! does not require any SDR SDK.
 
+pub mod airspy;
 pub mod beam;
 pub mod file;
 pub mod hackrf;
@@ -166,6 +167,14 @@ pub struct FrontendConfig {
     pub hackrf_amp: Option<u32>,
     pub hackrf_lna: Option<u32>,
     pub hackrf_vga: Option<u32>,
+    /// Native Airspy gain controls and AGC modes.
+    pub airspy_lna: Option<u8>,
+    pub airspy_mixer: Option<u8>,
+    pub airspy_vga: Option<u8>,
+    pub airspy_gainstep: Option<u32>,
+    pub airspy_linearity: bool,
+    pub airspy_lna_agc: bool,
+    pub airspy_mixer_agc: bool,
     /// Coherent spur frequencies to notch in the input FFT (Hz).
     pub spurs: Vec<f64>,
     /// Two-input coherent file beamformer (`hardware = beam`).
@@ -218,6 +227,13 @@ impl Default for FrontendConfig {
             hackrf_amp: None,
             hackrf_lna: None,
             hackrf_vga: None,
+            airspy_lna: None,
+            airspy_mixer: None,
+            airspy_vga: None,
+            airspy_gainstep: None,
+            airspy_linearity: false,
+            airspy_lna_agc: false,
+            airspy_mixer_agc: false,
             spurs: Vec::new(),
             beam_a: None,
             beam_b: None,
@@ -432,6 +448,32 @@ impl FrontendConfig {
             cfg.hackrf_vga = dict
                 .get(&hardware, "if-gain")
                 .and_then(|s| s.parse::<u32>().ok());
+        }
+        if hardware == "airspy" {
+            cfg.airspy_lna = dict
+                .get(&hardware, "lna-gain")
+                .and_then(|s| s.parse::<u8>().ok());
+            cfg.airspy_mixer = dict
+                .get(&hardware, "mixer-gain")
+                .and_then(|s| s.parse::<u8>().ok());
+            cfg.airspy_vga = dict
+                .get(&hardware, "vga-gain")
+                .and_then(|s| s.parse::<u8>().ok());
+            cfg.airspy_gainstep = dict
+                .get(&hardware, "gainstep")
+                .and_then(|s| s.parse::<u32>().ok());
+            cfg.airspy_linearity = dict
+                .get(&hardware, "linearity")
+                .map(crate::config::parse_bool)
+                .unwrap_or(false);
+            cfg.airspy_lna_agc = dict
+                .get(&hardware, "lna-agc")
+                .map(crate::config::parse_bool)
+                .unwrap_or(false);
+            cfg.airspy_mixer_agc = dict
+                .get(&hardware, "mixer-agc")
+                .map(crate::config::parse_bool)
+                .unwrap_or(false);
         }
         if let Some(list) = dict
             .get(&hardware, "spurs")
@@ -702,6 +744,13 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
         )?)),
         "rtlsdr" | "rtl-sdr" | "rtl" => Ok(Box::new(open_rtlsdr(cfg)?)),
         "beam" => Ok(Box::new(beam::BeamSource::open(cfg)?)),
+        "airspy" => match airspy::AirspySource::open(cfg) {
+            Ok(source) => Ok(Box::new(source)),
+            Err(e) => {
+                eprintln!("airspy: native driver unavailable ({e}); falling back to SoapySDR");
+                Ok(Box::new(soapy::SoapySource::open(cfg)?))
+            }
+        },
         "hackrf" => match hackrf::HackRfSource::open(cfg) {
             Ok(source) => Ok(Box::new(source)),
             Err(e) => {
@@ -709,8 +758,8 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
-        "soapy" | "bladerf" | "funcube" | "airspy" | "airspyhf" | "hydrasdr" | "elad" | "rx888"
-        | "pluto" | "sdrplay" | "lime" | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
+        "soapy" | "bladerf" | "funcube" | "airspyhf" | "hydrasdr" | "elad" | "rx888" | "pluto"
+        | "sdrplay" | "lime" | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
         other => Err(Error::config(format!(
             "unknown hardware '{other}' (use sig_gen, file, rtl_tcp, rtlsdr or soapy)"
         ))),
