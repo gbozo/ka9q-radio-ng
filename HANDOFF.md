@@ -33,11 +33,14 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **418 passed**
+- `cargo test --lib`: **420 passed**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
-- Last convergence audit found **no remaining P0/P1** issues.
+- A fresh five-way convergence audit (demods, DSP, config/modes,
+  daemon/pipeline, CLI tools) was applied in five local commits on
+  2026-12-11; see the latest entries in `PARITY_LOG.md` and `tasks.md`.
+  No remaining P0/P1 issues are known.
 
 Release build:
 
