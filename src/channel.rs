@@ -1470,6 +1470,7 @@ impl ChannelRuntime {
             pll_bw: self.cfg.pll_bw,
             pll_wraps: stats.pll_rotations,
             pll_snr: stats.pll_snr,
+            tp1: stats.tp1,
             envelope: self.cfg.envelope,
             agc: self.cfg.agc,
             hangtime: self.cfg.hangtime,
@@ -1591,12 +1592,22 @@ impl ChannelRuntime {
                 return true;
             }
             ChannelCommand::SetChannels(c) => {
+                // radio_status.c flushes and changes the field in place; the
+                // linear demodulator reads it live, and the per-frame stats
+                // check reallocates the payload type on the next block.
                 self.cfg.channels = c.clamp(1, 2);
-                return true;
+                self.demod.apply_config(&self.cfg);
+                return false;
             }
             ChannelCommand::SetEncoding(e) => {
+                // Keep the runtime running: rebuild only the encoder/PT chain.
                 self.cfg.encoding = e;
-                return true;
+                let channels = self.output_channels.max(1);
+                if let Err(err) = self.rebuild_output_encoder(channels) {
+                    self.errors += 1;
+                    eprintln!("channel {:08x} encoding rebuild: {err}", self.ssrc);
+                }
+                return false;
             }
             ChannelCommand::SetDemod(d) => {
                 if d != DemodType::Invalid && d != self.cfg.demod {
@@ -2411,14 +2422,16 @@ mod stream_tests {
         assert!((out.samples[0] - 0.05).abs() < 1e-3);
     }
 
-    /// Structural changes still require the caller to restart the channel.
+    /// Structural changes request a restart, while live field changes do not.
     #[test]
     fn structural_commands_request_a_restart() {
         let mut rt = linear_runtime();
         assert!(rt.apply(ChannelCommand::SetSamprate(6000), 0.02));
         assert!(rt.apply(ChannelCommand::SetDemod(DemodType::Fm), 0.02));
-        assert!(rt.apply(ChannelCommand::SetEncoding(Encoding::S16Le), 0.02));
-        assert!(rt.apply(ChannelCommand::SetChannels(2), 0.02));
+        // Channels/encoding are applied in place (radio_status.c does not
+        // restart the demodulator thread for them).
+        assert!(!rt.apply(ChannelCommand::SetEncoding(Encoding::S16Le), 0.02));
+        assert!(!rt.apply(ChannelCommand::SetChannels(2), 0.02));
         assert!(rt.apply(ChannelCommand::SetFilter2(2), 0.02));
         // The same demodulator is kept because the worker rebuilds it.
         assert!(matches!(rt.demod, Demod::Linear(_)));

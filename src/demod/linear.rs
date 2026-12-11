@@ -115,6 +115,7 @@ impl LinearDemod {
         // already resets the lock latch on every block.
         self.envelope = cfg.envelope;
         self.agc = cfg.agc;
+        self.channels = cfg.channels.max(1);
         self.pll_enabled = cfg.pll;
         self.square = cfg.square;
         self.bw = (cfg.high - cfg.low).abs().max(1.0);

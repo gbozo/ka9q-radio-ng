@@ -30,6 +30,8 @@ pub struct DemodStats {
     /// Current audio channel count when the demodulator can change it
     /// (WFM stereo/mono); 0 means "unchanged".
     pub output_channels: u8,
+    /// WFM pilot-filter power (C `chan->tp1`); NaN when not measured.
+    pub tp1: f32,
     pub squelch_open: bool,
     pub output_samples: u64,
 }
@@ -50,6 +52,7 @@ impl Default for DemodStats {
             output_power: f32::NAN,
             gain: f32::NAN,
             output_channels: 0,
+            tp1: f32::NAN,
             squelch_open: true,
             output_samples: 0,
         }

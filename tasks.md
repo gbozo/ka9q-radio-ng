@@ -87,6 +87,11 @@ following verified divergences were fixed:
   `,iface` suffix; per-tool TOS defaults and `control` command TOS match C;
   `pcmrecord` writes `<name>.tmp` and renames on close; and monitor's
   `--exec` uses a shell.
+- **Live channel updates and TP1 (eighth wave).** `OUTPUT_CHANNELS` and
+  `OUTPUT_ENCODING` are applied in place (only the encoder/PT chain is
+  rebuilt), the linear demodulator reads its channel count live like C, WFM
+  publishes the pilot-filter power as `TP1`, and `pcmrecord` writes through
+  `<name>.tmp` with an atomic rename on close.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking
