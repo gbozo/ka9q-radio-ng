@@ -898,9 +898,7 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                         || s.source != pkt.source
                 }) {
                     if let Some(mut old) = sessions.remove(&pkt.ssrc) {
-                        if let Some(sink) = old.sink.take() {
-                            let _ = sink.finish();
-                        }
+                        let _ = old.close_segment(true, opts);
                     }
                 }
                 let session = sessions.entry(pkt.ssrc).or_insert_with(|| {
@@ -920,7 +918,9 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                 session.set_center(center);
                 if let Err(e) = session.write(&pkt, opts, sender_ns) {
                     eprintln!("pcmrecord: ssrc {:08x}: {e}", pkt.ssrc);
-                    sessions.remove(&pkt.ssrc);
+                    if let Some(mut s) = sessions.remove(&pkt.ssrc) {
+                        let _ = s.close_segment(true, opts);
+                    }
                     continue;
                 }
                 *packets += 1;

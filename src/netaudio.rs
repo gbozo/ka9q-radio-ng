@@ -55,6 +55,16 @@ pub struct AudioPacket {
     pub gap_samples: u32,
 }
 
+/// Per-SSRC receive state.  A multicast group can carry several channels;
+/// each has its own RTP sequence/timestamp tracking and, for Opus, its own
+/// stateful decoder (C's tools do the same).
+#[derive(Default)]
+struct RxSession {
+    rtp: RtpReceiver,
+    decoder: Option<OpusDecoder>,
+    decoder_key: (u8, u32, u8),
+}
+
 /// A receiver for one RTP audio stream.
 pub struct AudioStream {
     recv: UdpReceiver,
@@ -62,9 +72,7 @@ pub struct AudioStream {
     /// group and, optionally, an explicitly configured status group.
     status: Option<UdpReceiver>,
     pub map: PayloadMap,
-    pub rtp: RtpReceiver,
-    decoder: Option<OpusDecoder>,
-    decoder_key: (u8, u32, u8),
+    sessions: HashMap<u32, RxSession>,
     pub rate: u32,
     pub channels: u8,
     pub encoding: Encoding,
@@ -159,9 +167,7 @@ impl AudioStream {
             recv,
             status,
             map: PayloadMap::new(),
-            rtp: RtpReceiver::new(),
-            decoder: None,
-            decoder_key: (0, 0, 0),
+            sessions: HashMap::new(),
             rate,
             channels,
             encoding: Encoding::S16Be,
@@ -335,6 +341,13 @@ impl AudioStream {
         }
         let mut samples = Vec::new();
         let mut raw_payload = Vec::new();
+        // Bound per-receiver state if a group carries an unexpected number of
+        // SSRCs.  C's tools have a finite session table as well.
+        if !self.sessions.contains_key(&h.ssrc) && self.sessions.len() >= 256 {
+            if let Some(victim) = self.sessions.keys().copied().find(|&ssrc| ssrc != h.ssrc) {
+                self.sessions.remove(&victim);
+            }
+        }
         let spp: u32;
         match encoding {
             Encoding::Opus | Encoding::OpusVoip if self.raw_payload && !self.decode_opus_in_raw => {
@@ -343,11 +356,12 @@ impl AudioStream {
                 spp = crate::oggopus::opus_packet_samples(payload).unwrap_or(0);
             }
             Encoding::Opus | Encoding::OpusVoip => {
-                if self.decoder_key != (h.payload_type, rate, channels) {
+                let session = self.sessions.entry(h.ssrc).or_default();
+                if session.decoder_key != (h.payload_type, rate, channels) {
                     match OpusDecoder::new(rate, channels) {
                         Ok(d) => {
-                            self.decoder = Some(d);
-                            self.decoder_key = (h.payload_type, rate, channels);
+                            session.decoder = Some(d);
+                            session.decoder_key = (h.payload_type, rate, channels);
                         }
                         Err(e) => {
                             self.last_error = Some(e.to_string());
@@ -355,7 +369,7 @@ impl AudioStream {
                         }
                     }
                 }
-                if let Some(dec) = &mut self.decoder {
+                if let Some(dec) = &mut session.decoder {
                     // Opus can carry a mono stream in a stereo decoder; the
                     // returned channel count is authoritative.
                     if let Err(e) = dec.decode(payload, &mut samples, false) {
@@ -387,9 +401,14 @@ impl AudioStream {
         self.rate = rate;
         self.channels = channels;
         self.encoding = encoding;
-        let ev = self.rtp.process(&h, payload.len(), spp);
-        // `rtp.drops` is cumulative, not a per-packet delta.
-        self.drops = self.rtp.drops;
+        let ev = self
+            .sessions
+            .entry(h.ssrc)
+            .or_default()
+            .rtp
+            .process(&h, payload.len(), spp);
+        // Sum across the group's SSRCs, not just the most recent stream.
+        self.drops = self.sessions.values().map(|s| s.rtp.drops).sum();
         // Like the C tools (`pcmcat.c`, `pcmrecord.c`, `monitor-data.c`),
         // never deliver a duplicate or late/reordered packet: playing it would
         // inject extra audio and corrupt the timestamp bookkeeping.
@@ -732,6 +751,56 @@ mod tests {
             elapsed < Duration::from_millis(50),
             "try_recv blocked for {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn interleaved_ssrcs_keep_independent_rtp_state() {
+        let mut stream = loopback_stream();
+        let dest = stream.socket().local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let payload = vec![0u8; 48];
+
+        let mut a = crate::rtp::RtpSender::new(0xaaaa, 116);
+        a.prime(100);
+        let mut pkt = Vec::new();
+        a.packet(&payload, 24, false, &mut pkt);
+        tx.send_to(&pkt, dest).unwrap();
+
+        let mut b = crate::rtp::RtpSender::new(0xbbbb, 116);
+        b.prime(500);
+        pkt.clear();
+        b.packet(&payload, 24, false, &mut pkt);
+        tx.send_to(&pkt, dest).unwrap();
+
+        // A loses one packet; B stays contiguous.  A shared receiver would
+        // reset on the SSRC change and miss A's gap.
+        a.seq = 2;
+        a.timestamp = 148;
+        pkt.clear();
+        a.packet(&payload, 24, false, &mut pkt);
+        tx.send_to(&pkt, dest).unwrap();
+        pkt.clear();
+        b.packet(&payload, 24, false, &mut pkt);
+        tx.send_to(&pkt, dest).unwrap();
+
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(
+                stream
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap()
+                    .expect("packet"),
+            );
+        }
+        assert_eq!(
+            got.iter().map(|p| p.ssrc).collect::<Vec<_>>(),
+            vec![0xaaaa, 0xbbbb, 0xaaaa, 0xbbbb]
+        );
+        assert_eq!(got[2].gap_samples, 24);
+        assert_eq!(got[3].gap_samples, 0);
+        assert_eq!(stream.sessions[&0xaaaa].rtp.drops, 1);
+        assert_eq!(stream.sessions[&0xbbbb].rtp.drops, 0);
+        assert_eq!(stream.drops, 1);
     }
 
     #[test]
