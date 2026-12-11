@@ -930,7 +930,8 @@ mod tests {
 
     /// Fine tuning is applied by the output NCO, so a tone offset by a few Hz
     /// inside the passband lands at that offset in the output, with no sign
-    /// inversion or 2x frequency error.    #[test]
+    /// inversion or 2x frequency error.
+    #[test]
     fn fine_tuning_sign_and_frequency() {
         let fs = 480_000.0;
         let l = 9600;
