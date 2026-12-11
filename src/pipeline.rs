@@ -561,6 +561,13 @@ pub fn spawn_channel(
                                     if presets.section(p).is_some() {
                                         runtime.cfg.preset = p.to_string();
                                         runtime.cfg.apply_section(&presets, p, blocktime);
+                                        // modes.c quantises every applied
+                                        // `samprate` key.
+                                        runtime.cfg.samprate = crate::modes::round_samprate(
+                                            runtime.cfg.samprate,
+                                            blocktime,
+                                            spec.overlap,
+                                        );
                                         runtime.cfg.apply_demod_defaults();
                                         restart = true;
                                         continue;

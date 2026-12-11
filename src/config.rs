@@ -524,26 +524,75 @@ pub fn parse_number(s: &str) -> Option<f64> {
     s.parse::<f64>().ok()
 }
 
-/// Parse a frequency like C `parse_frequency(s, heuristics)`.  A bare number
-/// below 500 is treated as MHz and below 100000 as kHz; a decimal point, comma
-/// or SI suffix disables the heuristic.
+/// Parse a frequency like C `parse_frequency(s, heuristics)`.
+///
+/// This is a direct port of `parse_frequency_rational()`: letters `k`/`m`/`g`
+/// set the multiplier (and count as a radix marker), `.` and `,` both act as
+/// the radix, unknown characters are ignored, and `heuristics` treats a bare
+/// small integer as MHz/kHz.  `None` means C's zero-denominator failure.
 pub fn parse_frequency(s: &str, heuristics: bool) -> Option<f64> {
-    let v = parse_number(s)?;
-    if !heuristics {
-        return Some(v);
+    let lower = s.to_ascii_lowercase();
+    let mut radix_seen = false;
+    let mut sign = false;
+    let mut mult: i32 = 0;
+    let mut num: u64 = 0;
+    let mut den: u64 = 1;
+    let cutoff = u64::MAX / 10;
+    for c in lower.bytes() {
+        if c == b'-' {
+            sign = true;
+        } else if c.is_ascii_digit() {
+            let d = (c - b'0') as u64;
+            if num < cutoff || (num == cutoff && d <= u64::MAX % 10) {
+                num = num * 10 + d;
+                if radix_seen {
+                    mult -= 1;
+                }
+            } else {
+                return None;
+            }
+        } else if c == b'g' {
+            mult += 9;
+            radix_seen = true;
+        } else if c == b'm' {
+            mult += 6;
+            radix_seen = true;
+        } else if c == b'k' {
+            mult += 3;
+            radix_seen = true;
+        } else if c == b'.' || c == b',' {
+            radix_seen = true;
+        }
+        // unknown characters are ignored, as in parse.c
     }
-    let t = s.trim().to_ascii_lowercase();
-    let explicit =
-        t.contains('.') || t.contains(',') || t.contains('k') || t.contains('m') || t.contains('g');
-    if explicit {
-        Some(v)
-    } else if v < 500.0 {
-        Some(v * 1e6)
-    } else if v < 100_000.0 {
-        Some(v * 1e3)
-    } else {
-        Some(v)
+    if radix_seen {
+        for _ in 0..mult.max(0) {
+            if num > cutoff {
+                return None;
+            }
+            num *= 10;
+        }
+        for _ in 0..(-mult).max(0) {
+            if den > cutoff {
+                return None;
+            }
+            den *= 10;
+        }
+    } else if heuristics {
+        if num < 500 {
+            num *= 1_000_000;
+        } else if num < 100_000 {
+            num *= 1_000;
+        }
     }
+    if num > i64::MAX as u64 {
+        return None;
+    }
+    let mut v = num as f64 / den as f64;
+    if sign {
+        v = -v;
+    }
+    Some(v)
 }
 
 fn nearest<'a>(input: &str, choices: &'a [&str]) -> Option<&'a str> {
@@ -651,9 +700,27 @@ mod tests {
     }
 
     #[test]
-    fn frequency_thousands_separators() {
+    fn frequency_parsing_matches_parse_c() {
+        // parse_frequency: ',' and '.' are both radix markers.
+        assert_eq!(parse_frequency("14,074", false), Some(14.074));
+        assert_eq!(parse_frequency("14.074", false), Some(14.074));
+        // Units are multipliers; unknown characters (including spaces) are
+        // ignored, so "14.074 MHz" works.
+        assert_eq!(parse_frequency("14.074 MHz", false), Some(14_074_000.0));
+        assert_eq!(parse_frequency("3 kHz", false), Some(3_000.0));
+        assert_eq!(parse_frequency("1k5", false), Some(1_500.0));
+        assert_eq!(parse_frequency("29m7", false), Some(29_700_000.0));
+        // Heuristics: bare small integers are MHz/kHz.
+        assert_eq!(parse_frequency("14.074", true), Some(14.074));
+        assert_eq!(parse_frequency("14074", true), Some(14_074_000.0));
+        assert_eq!(parse_frequency("145", true), Some(145_000_000.0));
+        // Scientific notation is not special to parse.c: the digits are
+        // concatenated and the 'e' is ignored.
+        assert_eq!(parse_frequency("1e3", true), Some(13_000_000.0));
+        assert_eq!(parse_frequency("1e3", false), Some(13.0));
+        // parse_number stays the lenient atof-like helper for non-frequency
+        // keys; it keeps thousands separators as the port historically did.
         assert_eq!(parse_number("14,074,000"), Some(14_074_000.0));
-        // parse_frequency treats ',' as a radix marker, not a decimal point.
         assert_eq!(parse_number("14,074"), Some(14_074.0));
     }
 

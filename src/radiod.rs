@@ -234,12 +234,17 @@ impl Radiod {
         let mut blocktime = dict
             .get("global", "blocktime")
             .and_then(parse_number)
+            .map(f64::abs)
             .unwrap_or(cfg.blocktime);
+        if !blocktime.is_finite() || blocktime <= 0.0 {
+            eprintln!("radiod: invalid blocktime, keeping {blocktime}");
+            blocktime = cfg.blocktime;
+        }
         let overlap = dict
             .get("global", "overlap")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(cfg.overlap)
-            .clamp(2, 16);
+            .max(2);
         let mut cfg = cfg;
         cfg.blocktime = blocktime;
         cfg.overlap = overlap;
@@ -538,8 +543,8 @@ impl Radiod {
 
     fn alloc_ssrc(&mut self, freq: f64) -> u32 {
         // radio.c: default static-channel SSRC is the frequency in kHz,
-        // incrementing on collision.
-        let mut ssrc = (freq / 1000.0).round() as i64;
+        // incrementing on collision.  `lrint` rounds ties to even.
+        let mut ssrc = (freq / 1000.0).round_ties_even() as i64;
         if ssrc <= 0 {
             ssrc = self.next_ssrc as i64;
         }
@@ -900,6 +905,16 @@ impl Radiod {
                 }
             }
         }
+        // modes.c quantises every preset `samprate`; re-check the front-end
+        // ceiling afterwards in case the preset raised it.
+        cfg.samprate = crate::modes::round_samprate(
+            cfg.samprate,
+            self.cfg.blocktime,
+            self.cfg.overlap,
+        );
+        if cfg.samprate as f64 > fe_rate {
+            cfg.samprate = template.samprate;
+        }
         cfg.apply_demod_defaults();
         // Dynamic channels inherit the `[global] data` group verbatim.  If no
         // data target was configured at all, C's template has none; fall back
@@ -1226,14 +1241,20 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
     let mut freqs: Vec<(f64, f32)> = Vec::new();
     let tone = |i: i32| -> f32 {
         let suffix = if i < 0 { String::new() } else { i.to_string() };
+        // radio.c `get_tone()`: tone, then pl overrides, then ctcss wins.
+        let mut value = 0.0f32;
         for base in ["tone", "pl", "ctcss"] {
             if let Some(v) = sec.get(&format!("{base}{suffix}")) {
                 if let Some(x) = parse_number(v) {
-                    return x.abs() as f32;
+                    value = x.abs() as f32;
                 }
             }
         }
-        0.0
+        if value > 3000.0 {
+            0.0
+        } else {
+            value
+        }
     };
     // raster/raster0..9 = "start stop step"
     for i in -1..10 {

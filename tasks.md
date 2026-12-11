@@ -40,6 +40,14 @@ following verified divergences were fixed:
   enable bit).
 - **Windows.** `kaiser-beta = 0` is rectangular (C uses beta verbatim), and
   Kaiser endpoints are `1/I0(beta)` rather than zero.
+- **Config/preset parity (second audit wave).** `squelch-tail` now defaults to
+  C's effective 0; the preset file is looked up via `/etc/radio` and the
+  package data directory as `dist_path()` does; runtime PRESET and dynamic
+  channel creation quantise `samprate`; `parse_frequency()` is a direct port
+  of `parse_frequency_rational()` (unit suffixes, space-tolerant, comma as the
+  radix, C's heuristics); section `tone`/`pl`/`ctcss` precedence and the
+  3000 Hz limit match `get_tone()`; static SSRCs round ties to even; and
+  `blocktime`/`overlap` validation follows radio.c.
 - **Opus status/SDP.** `OUTPUT_SAMPRATE` and the SDP `rtpmap` rate report the
   native legal Opus rate (e.g. 12 kHz), not always 48 kHz.
 

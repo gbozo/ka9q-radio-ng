@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use num_complex::Complex32;
 
-use crate::config::{parse_bool_opt, parse_number, Dictionary};
+use crate::config::{parse_bool_opt, parse_frequency, parse_number, Dictionary};
 use crate::rtp::Encoding;
 use crate::status::DemodType;
 use crate::util::{dB2power, dB2voltage};
@@ -31,7 +31,10 @@ pub const DEFAULT_HANGTIME: f32 = 1.1;
 pub const DEFAULT_PLL_BW: f32 = 10.0;
 pub const DEFAULT_SQUELCH_OPEN_DB: f32 = 8.0;
 pub const DEFAULT_SQUELCH_CLOSE_DB: f32 = 7.0;
-pub const DEFAULT_SQUELCH_TAIL: i32 = 1;
+/// Default squelch tail (blocks).  C's `Template` is zero-initialised and
+/// `DEFAULT_SQUELCH_TAIL` in defaults.h is never referenced, so the effective
+/// default is 0.
+pub const DEFAULT_SQUELCH_TAIL: i32 = 0;
 pub const DEFAULT_UPDATE: i32 = 25;
 pub const DEFAULT_TTL: i32 = 0;
 pub const DEFAULT_PRIO: i32 = 1;
@@ -487,7 +490,7 @@ impl ChannelConfig {
             }
         }
         if let Some(v) = sec.get("samprate") {
-            if let Some(x) = parse_number(v) {
+            if let Some(x) = parse_frequency(v, false) {
                 let x = x.abs();
                 if x.is_finite() && x > 0.0 && x <= u32::MAX as f64 {
                     // modes.c uses lrint(), so round before the later
@@ -514,13 +517,13 @@ impl ChannelConfig {
         {
             self.freq = v;
         }
-        if let Some(v) = sec.get("shift").and_then(parse_number) {
+        if let Some(v) = sec.get("shift").and_then(|s| parse_frequency(s, false)) {
             self.shift = v;
         }
-        if let Some(v) = sec.get("low").and_then(parse_number) {
+        if let Some(v) = sec.get("low").and_then(|s| parse_frequency(s, false)) {
             self.low = v as f32;
         }
-        if let Some(v) = sec.get("high").and_then(parse_number) {
+        if let Some(v) = sec.get("high").and_then(|s| parse_frequency(s, false)) {
             self.high = v as f32;
         }
         if let Some(v) = sec.get("kaiser-beta").and_then(parse_number) {
@@ -936,10 +939,27 @@ pub fn load_presets_from_dict(dict: &Dictionary) -> Dictionary {
     load_presets(path.as_deref())
 }
 
+/// Resolve a preset path like C's `dist_path()`: absolute paths are used as
+/// written; a relative name is first taken relative to the working directory
+/// (the port's historical behaviour), then from `/etc/radio` and the package
+/// data directory.
+fn resolve_preset_path(path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.to_path_buf();
+    }
+    for base in ["/etc/radio", "/usr/local/share/ka9q-radio"] {
+        let candidate = std::path::Path::new(base).join(path);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Load a preset table from a file, falling back to the built-ins.
 pub fn load_presets(path: Option<&std::path::Path>) -> Dictionary {
     if let Some(p) = path {
-        if let Ok(d) = Dictionary::load(p) {
+        if let Ok(d) = Dictionary::load(resolve_preset_path(p)) {
             return d;
         }
     }
@@ -953,7 +973,7 @@ pub fn load_presets(path: Option<&std::path::Path>) -> Dictionary {
 /// compiled-in table, while this variant lets a caller mirror the C exit.
 pub fn load_presets_checked(path: Option<&Path>) -> Result<Dictionary> {
     match path {
-        Some(p) => Dictionary::load(p),
+        Some(p) => Dictionary::load(resolve_preset_path(p)),
         None => Ok(builtin_presets()),
     }
 }
