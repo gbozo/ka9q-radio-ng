@@ -22,8 +22,8 @@ use ka9q_radio::multicast::{set_multicast_all, UdpReceiver};
 use ka9q_radio::status::{
     decode_status, ChannelStatus, DemodType, FrontendStatus, PacketType, StatusType,
 };
-use ka9q_radio::util::{gps_time_ns, power2dB};
-use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, GPS_EPOCH_UNIX, PKTSIZE};
+use ka9q_radio::util::{gps_ns_to_unix_ns, gps_time_ns, power2dB};
+use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
 
 struct SpectrumArgs {
     target: String,
@@ -525,24 +525,27 @@ fn print_spectrum(gps_ns: i64, freq: f64, rbw: f32, bins: &[f32], details: bool)
     println!();
 }
 
-/// Format GPS nanoseconds as `YYYY-MM-DD, HH:MM:SS` in UTC.
+/// Format GPS nanoseconds as `YYYY-MM-DDTHH:MM:SS.uuuuuuZ` in UTC, matching
+/// `format_gpstime_iso8601()` in `timing.c`.
 fn format_gps_iso8601(gps_ns: i64) -> String {
-    let unix_secs =
-        gps_ns.saturating_sub(GPS_EPOCH_UNIX.saturating_mul(1_000_000_000)) / 1_000_000_000;
-    let t = unix_secs as libc::time_t;
+    let unix_ns = gps_ns_to_unix_ns(gps_ns);
+    let secs = unix_ns.div_euclid(1_000_000_000);
+    let usec = unix_ns.rem_euclid(1_000_000_000) / 1000;
+    let t = secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::gmtime_r(&t as *const libc::time_t, &mut tm) };
     if ok.is_null() {
-        return format!("{unix_secs}");
+        return format!("{unix_ns}");
     }
     format!(
-        "{:04}-{:02}-{:02}, {:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
         tm.tm_year + 1900,
         tm.tm_mon + 1,
         tm.tm_mday,
         tm.tm_hour,
         tm.tm_min,
-        tm.tm_sec
+        tm.tm_sec,
+        usec
     )
 }
 
@@ -707,5 +710,20 @@ mod tests {
         // C takes the magnitude, so a negative argument is accepted.
         assert_eq!(parse_freq_arg("-14.074m"), Some(14_074_000.0));
         assert_eq!(parse_freq_arg("bogus"), None);
+    }
+
+    #[test]
+    fn gps_timestamp_is_formatted_like_timing_c() {
+        // GPS nanoseconds for 2020-01-01T00:00:00Z: unix - epoch + 18 s.
+        let unix = 1_577_836_800i64;
+        let gps = unix - ka9q_radio::GPS_EPOCH_UNIX + ka9q_radio::GPS_UTC_OFFSET as i64;
+        assert_eq!(
+            format_gps_iso8601(gps * 1_000_000_000),
+            "2020-01-01T00:00:00.000000Z"
+        );
+        assert_eq!(
+            format_gps_iso8601(gps * 1_000_000_000 + 123_456_000),
+            "2020-01-01T00:00:00.123456Z"
+        );
     }
 }

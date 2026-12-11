@@ -2,9 +2,36 @@
 
 use num_complex::Complex32;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{GPS_EPOCH_UNIX, GPS_UTC_OFFSET, NTP_EPOCH};
+
+/// Set by [`install_shutdown_handlers`] when SIGINT/SIGTERM (or SIGQUIT/SIGHUP)
+/// arrives.  Long-running tools poll [`shutdown_requested`] from their receive
+/// loop so they can finalize WAV headers, Ogg EOS pages and child processes
+/// instead of dying mid-file like the C tools' `closedown()` path.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+/// Catch the signals that should trigger a clean shutdown.  Safe to call once
+/// per process; later calls simply reinstall the same handler.
+pub fn install_shutdown_handlers() {
+    let handler = on_shutdown_signal as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+    unsafe {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP] {
+            libc::signal(sig, handler);
+        }
+    }
+}
+
+/// True once a shutdown signal has been caught.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed)
+}
 
 /// Power ratio → dB.
 #[inline]
@@ -99,10 +126,21 @@ pub fn unix_time_ns() -> u64 {
 
 /// Current time in nanoseconds since the GPS epoch (1980-01-06), ignoring
 /// leap seconds as the original code does.
+///
+/// This is the C `gps_time_ns()` convention: the GPS epoch is *after* the Unix
+/// epoch, so its offset is subtracted, then the fixed GPS-UTC offset is added.
 pub fn gps_time_ns() -> u64 {
     unix_time_ns()
-        .saturating_add((GPS_EPOCH_UNIX as u64) * 1_000_000_000)
+        .saturating_sub((GPS_EPOCH_UNIX as u64) * 1_000_000_000)
         .saturating_add(GPS_UTC_OFFSET * 1_000_000_000)
+}
+
+/// Convert nanoseconds since the GPS epoch back to Unix nanoseconds, matching
+/// `format_gpstime()` in `timing.c`.
+pub fn gps_ns_to_unix_ns(gps_ns: i64) -> i64 {
+    gps_ns.saturating_add(
+        (GPS_EPOCH_UNIX - GPS_UTC_OFFSET as i64).saturating_mul(1_000_000_000),
+    )
 }
 
 /// NTP timestamp (seconds since 1900, 32.32 fixed point) for an instant
@@ -183,5 +221,19 @@ mod tests {
     fn rates() {
         assert_eq!(round_samprate(11_500), 12_000);
         assert_eq!(round_samprate(44_000), 44_100);
+    }
+
+    #[test]
+    fn gps_time_uses_the_c_epoch_convention() {
+        // GPS time is Unix time minus the GPS epoch plus the GPS-UTC offset.
+        let gps = gps_time_ns() as i64;
+        let unix = unix_time_ns() as i64;
+        let delta = (gps - (unix - GPS_EPOCH_UNIX * 1_000_000_000 + GPS_UTC_OFFSET as i64 * 1_000_000_000)).abs();
+        assert!(delta < 2_000_000_000, "delta {delta}");
+        // And the inverse conversion matches timing.c's format_gpstime().
+        assert_eq!(
+            gps_ns_to_unix_ns(0),
+            (GPS_EPOCH_UNIX - GPS_UTC_OFFSET as i64) * 1_000_000_000
+        );
     }
 }

@@ -112,6 +112,9 @@ impl UdpSender {
         };
         socket.bind(&bind_addr.into())?;
         set_tos(&socket, default_tos())?;
+        // C makes every output socket non-blocking: "Better to drop a packet
+        // than to block real-time processing" (multicast.c).
+        socket.set_nonblocking(true)?;
         let socket: UdpSocket = socket.into();
         if dest.ip().is_multicast() {
             set_multicast_interface(&socket, dest, egress)?;

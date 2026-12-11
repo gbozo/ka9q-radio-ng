@@ -255,6 +255,13 @@ fn main() {
         eprintln!("opusd: {e}");
         exit(1)
     });
+    // C copies every input status beacon to the output group's status port,
+    // so consumers of the transcoded stream learn its SSRC/metadata.
+    let status_dest = SocketAddr::new(
+        out_dest.ip(),
+        ka9q_radio::DEFAULT_STAT_PORT,
+    );
+    let status_sender = UdpSender::new(status_dest, ttl, true, iface.as_deref()).ok();
     let mut sessions: HashMap<(SocketAddr, u32), Session> = HashMap::new();
     let mut packet = Vec::new();
     let mut encoded = Vec::new();
@@ -298,6 +305,11 @@ fn main() {
         }
         let now = Instant::now();
         sessions.retain(|_, s| now.duration_since(s.last_seen) < IDLE_TIMEOUT);
+        if let Some(status) = &status_sender {
+            for packet in stream.take_pending_status() {
+                let _ = status.send(&packet);
+            }
+        }
     }
     eprintln!("opusd: {count} packets from {} session(s)", sessions.len());
 }

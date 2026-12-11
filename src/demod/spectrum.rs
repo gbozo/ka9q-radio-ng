@@ -138,8 +138,11 @@ impl SpectrumDemod {
             && cfg.spectrum_rbw <= cfg.spectrum_crossover
             && cfg.spectrum_bin_count > 0;
         let fft_n = if narrowband {
-            ((fs / cfg.spectrum_rbw as f64).round() as usize)
-                .max(cfg.spectrum_bin_count as usize + 16)
+            // `narrowband_setup` already chose `rate = round(fft_n * rbw)`, so
+            // this recovers exactly that FFT size.  Do not add slack here: the
+            // C bin spacing is `rbw` and the reported RESOLUTION_BW would lie
+            // if the analysis size were bumped.
+            ((fs / cfg.spectrum_rbw as f64).round() as usize).max(1)
         } else {
             // Aim for a few hundred Hz per bin, but keep the FFT comfortable.
             let target_n = ((fs * blocktime * 8.0) as usize).clamp(256, 16384);
@@ -649,6 +652,9 @@ mod tests {
         assert!(rate > 0);
         let mut d = SpectrumDemod::new(&cfg, 0.02, rate);
         assert!(d.is_narrowband());
+        // The analysis FFT must be exactly the size `narrowband_setup` chose;
+        // otherwise the bins are not `rbw` apart.
+        assert_eq!(d.fft_n(), fft_n);
         let frames = (rate as f64 * 0.02).round() as usize;
         let block: Vec<Complex32> = (0..frames)
             .map(|i| {

@@ -44,7 +44,8 @@ enum Command {
     RfAtten(f32),
     Headroom(f32),
     Agc(bool),
-    Pll(bool, bool),
+    Pll(bool),
+    PllSquare(bool),
     Encoding(Encoding),
     Channels(u8),
     Ttl(u8),
@@ -197,13 +198,17 @@ fn main() {
             "--rf-atten" => args.command = Some(Command::RfAtten(need().parse().unwrap_or(0.0))),
             "--headroom" => args.command = Some(Command::Headroom(need().parse().unwrap_or(-15.0))),
             "--agc" => args.command = Some(Command::Agc(parse_bool_arg(&need()))),
-            "--pll" => args.command = Some(Command::Pll(parse_bool_arg(&need()), false)),
-            "--square" => args.command = Some(Command::Pll(true, parse_bool_arg(&need()))),
+            "--pll" => args.command = Some(Command::Pll(parse_bool_arg(&need()))),
+            "--square" => args.command = Some(Command::PllSquare(parse_bool_arg(&need()))),
             "--encoding" => {
                 let v = need();
-                args.command = Some(Command::Encoding(
-                    Encoding::parse(&v).unwrap_or(Encoding::S16Be),
-                ));
+                match Encoding::parse(&v) {
+                    Some(e) => args.command = Some(Command::Encoding(e)),
+                    None => {
+                        eprintln!("control: unknown encoding '{v}'");
+                        exit(2);
+                    }
+                }
             }
             "--channels" => args.command = Some(Command::Channels(need().parse().unwrap_or(1))),
             "--ttl" => args.command = Some(Command::Ttl(need().parse().unwrap_or(0))),
@@ -506,7 +511,8 @@ fn run(
                     Command::RfAtten(a) => client.set_rf_attenuation(ssrc, *a)?,
                     Command::Headroom(h) => client.set_headroom(ssrc, *h)?,
                     Command::Agc(on) => client.set_agc(ssrc, *on)?,
-                    Command::Pll(on, sq) => client.set_pll(ssrc, *on, *sq)?,
+                    Command::Pll(on) => client.set_pll(ssrc, *on)?,
+                    Command::PllSquare(on) => client.set_pll_square(ssrc, *on)?,
                     Command::Encoding(e) => client.set_encoding(ssrc, *e)?,
                     Command::Channels(n) => client.set_channels(ssrc, *n)?,
                     Command::Ttl(t) => client.set_ttl(ssrc, *t)?,
@@ -689,7 +695,12 @@ fn interactive_loop(client: &mut ControlClient, mut ssrc: Option<u32>, args: &Ar
             }
             "pll" => {
                 if let Some(v) = parts.get(1) {
-                    client.set_pll(id, parse_bool_arg(v), false)?;
+                    client.set_pll(id, parse_bool_arg(v))?;
+                }
+            }
+            "square" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_pll_square(id, parse_bool_arg(v))?;
                 }
             }
             "rbw" => {

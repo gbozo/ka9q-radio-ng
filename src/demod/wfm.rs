@@ -94,6 +94,9 @@ pub struct WfmDemod {
     deemph_gain: f32,
     deemph_l: f32,
     deemph_r: f32,
+    /// Separate mono de-emphasis state, as C's `mono_deemph` (the stereo path
+    /// keeps its own `stereo_deemph` state across pilot dropouts).
+    deemph_mono: f32,
     previous: Complex32,
     composite: FilterInput,
     mono: WfmFilter,
@@ -162,6 +165,7 @@ impl WfmDemod {
             deemph_gain: cfg.deemph_gain,
             deemph_l: 0.0,
             deemph_r: 0.0,
+            deemph_mono: 0.0,
             previous: Complex32::new(0.0, 0.0),
             composite,
             mono,
@@ -179,6 +183,7 @@ impl WfmDemod {
         self.previous = Complex32::new(0.0, 0.0);
         self.deemph_l = 0.0;
         self.deemph_r = 0.0;
+        self.deemph_mono = 0.0;
         self.squelch_state = 0;
         self.composite.reset();
         if let Some(r) = &mut self.rds {
@@ -237,6 +242,9 @@ impl WfmDemod {
             self.stats.gain = self.output_gain;
             self.stats.squelch_open = false;
             self.stats.output_channels = self.squelch_channels;
+            // wfm.c sets `phase_memory = 0` on close, i.e. the next block's
+            // first sample is measured against zero phase.
+            self.previous = Complex32::new(1.0, 0.0);
             return DemodBlock::silence(self.audio_len, self.squelch_channels);
         }
         self.stats.squelch_open = true;
@@ -257,13 +265,16 @@ impl WfmDemod {
             // converts to full-scale audio.
             mpx.push(Complex32::new(phase, 0.0));
         }
-        // Average frequency offset: half-cycles/sample * fs / 2.
-        let foffset = foffset_sum / n as f32 * self.fs_in as f32 * 0.5;
-        self.stats.foffset += self.foffset_alpha * (foffset - self.stats.foffset);
-        let hz_per_unit = self.fs_in as f32 * 0.5;
-        let peak_pos = peak_pos * hz_per_unit - self.stats.foffset;
-        let peak_neg = peak_neg * hz_per_unit - self.stats.foffset;
-        self.stats.peak_deviation = peak_pos.max(-peak_neg);
+        // C only updates the smoothed offset and peak deviation while the
+        // squelch is fully open; in the tail they keep their last values.
+        if self.squelch_state == max_state {
+            let foffset = foffset_sum / n as f32 * self.fs_in as f32 * 0.5;
+            self.stats.foffset += self.foffset_alpha * (foffset - self.stats.foffset);
+            let hz_per_unit = self.fs_in as f32 * 0.5;
+            let peak_pos = peak_pos * hz_per_unit - self.stats.foffset;
+            let peak_neg = peak_neg * hz_per_unit - self.stats.foffset;
+            self.stats.peak_deviation = peak_pos.max(-peak_neg);
+        }
         let frames = self.composite.push(&mpx);
 
         let mut out = Vec::with_capacity(frames.len() * self.audio_rate as usize / 50 * 2);
@@ -312,16 +323,26 @@ impl WfmDemod {
                 if self.deemph_rate != 1.0 {
                     let r = self.deemph_rate;
                     let g = self.deemph_gain;
-                    self.deemph_l += r * (g * left - self.deemph_l);
-                    self.deemph_r += r * (g * right - self.deemph_r);
-                    left = self.deemph_l;
-                    right = self.deemph_r;
+                    if stereo {
+                        // C filters the complex stereo matrix with a separate
+                        // state and the mono fallback with `mono_deemph`.
+                        self.deemph_l += r * (g * left - self.deemph_l);
+                        self.deemph_r += r * (g * right - self.deemph_r);
+                        left = self.deemph_l;
+                        right = self.deemph_r;
+                    } else {
+                        self.deemph_mono += r * (g * left - self.deemph_mono);
+                        left = self.deemph_mono;
+                        right = self.deemph_mono;
+                    }
                 }
                 let lg = left * self.output_gain;
                 let rg = right * self.output_gain;
-                out.push(lg.clamp(-1.0, 1.0));
+                // C sends unclamped floats; S16/F16 export clips at the
+                // packetiser, exactly as import.h does.
+                out.push(lg);
                 if stereo {
-                    out.push(rg.clamp(-1.0, 1.0));
+                    out.push(rg);
                     energy += lg * lg + rg * rg;
                 } else {
                     energy += lg * lg;

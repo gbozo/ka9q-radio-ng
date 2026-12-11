@@ -15,6 +15,10 @@ use crate::status::{
 use crate::util::power2dB;
 use crate::{Result, DEFAULT_RTP_PORT, DEFAULT_STAT_PORT, PKTSIZE};
 
+/// libopus application codes carried by `OPUS_APPLICATION` (`opus_defines.h`).
+const OPUS_APPLICATION_VOIP: i64 = 2048;
+const OPUS_APPLICATION_AUDIO: i64 = 2049;
+
 /// A client session connected to one radiod status group.
 ///
 /// `radiod` publishes status beacons and accepts commands on the same
@@ -154,6 +158,8 @@ impl ControlClient {
     }
 
     pub fn set_samprate(&self, ssrc: u32, rate: u32) -> Result<()> {
+        // C's control parser treats values below 100 as kHz.
+        let rate = if rate < 100 { rate * 1000 } else { rate };
         self.send_raw(ssrc, 0, |e| {
             e.int32(StatusType::OUTPUT_SAMPRATE, rate);
         })
@@ -188,10 +194,20 @@ impl ControlClient {
         })
     }
 
-    pub fn set_pll(&self, ssrc: u32, on: bool, square: bool) -> Result<()> {
+    pub fn set_pll(&self, ssrc: u32, on: bool) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
-            e.boolean(StatusType::PLL_ENABLE, on || square);
-            e.boolean(StatusType::PLL_SQUARE, square);
+            e.boolean(StatusType::PLL_ENABLE, on);
+        })
+    }
+
+    /// Square-law PLL selection.  Turning it on also enables the PLL, but
+    /// turning it off leaves PLL enable unchanged (control.c `'s'`).
+    pub fn set_pll_square(&self, ssrc: u32, on: bool) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.boolean(StatusType::PLL_SQUARE, on);
+            if on {
+                e.boolean(StatusType::PLL_ENABLE, true);
+            }
         })
     }
 
@@ -222,12 +238,27 @@ impl ControlClient {
 
     pub fn set_headroom(&self, ssrc: u32, db: f32) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
-            e.float(StatusType::HEADROOM, db);
+            // C always sends a negative headroom (`-fabsf(value)`).
+            e.float(StatusType::HEADROOM, -db.abs());
         })
     }
 
     pub fn set_encoding(&self, ssrc: u32, enc: Encoding) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
+            // OPUS_VOIP is OPUS with the VOIP application setting, exactly as
+            // control.c does; plain OPUS restores the AUDIO application.
+            let enc = match enc {
+                Encoding::OpusVoip => {
+                    e.int(StatusType::OPUS_APPLICATION, OPUS_APPLICATION_VOIP);
+                    Encoding::Opus
+                }
+                Encoding::Opus => {
+                    e.int(StatusType::OPUS_APPLICATION, OPUS_APPLICATION_AUDIO);
+                    Encoding::Opus
+                }
+                Encoding::NoEncoding => return,
+                other => other,
+            };
             e.int(StatusType::OUTPUT_ENCODING, enc as i32 as i64);
         })
     }

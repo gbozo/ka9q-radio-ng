@@ -27,6 +27,14 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-11` fresh convergence audit fixes: C `GPS_TIME` epoch convention
+  (status/pcmrecord/powers/metadump), pcmrecord/monitor signal finalization,
+  pcmrecord `--stdout`/`--exec` WAV streams and `--raw` S16BE byte order,
+  duplicate-RTP dropping, opusd status republishing, control command parity,
+  daemon control-socket multicast isolation, non-blocking output sockets,
+  narrowband spectrum FFT size, FM/WFM squelch-tail offset handling, PL
+  phase-jump mute, linear AGC/PLL live-update semantics, `kaiser-beta = 0`,
+  Kaiser endpoints, and Opus status/SDP sample rate.
 - `b6d0f3b` threaded front end, FFT workers, channel demods.
 - `151de32` DSP/config/status alignment with C.
 - `5955e3b` RF gain commands, WFM squelch/stereo, C multicast hash.
@@ -136,6 +144,9 @@ Working rules for this pass:
    A dedicated metadata socket for split data/status interfaces is still absent.
 9. Convergence audit found no remaining P0/P1 issues.  Residual P2s:
    per-sender receiver payload maps, full RDS databases/rdsd, beam combining,
-   SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting, and
-   packet-arrival-driven monitor mixing.
-10. Tests: 418 lib tests plus all bin/integration targets pass.
+   SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting,
+   packet-arrival-driven monitor mixing, full in-place command updates, extra
+   status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
+   (monitor option names, pcmrecord short-option meanings, opusd option
+   subset).
+10. Tests: 420 lib tests plus all bin/integration targets pass.

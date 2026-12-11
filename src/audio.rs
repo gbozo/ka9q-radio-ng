@@ -423,6 +423,45 @@ struct AuxiInfo {
 /// Payload size of the SDR Console `auxi` chunk used by pcmrecord.c.
 const AUXI_SIZE: usize = 164;
 
+/// Build the WAV header used for a non-seekable stream (`pcmrecord --stdout`
+/// or `--exec`).  This mirrors `start_wav_stream()` in `pcmrecord.c`: the
+/// extended `fmt ` chunk and `fact` chunk are always present, and the
+/// unknown-size fields carry `0xffffffff` because a pipe cannot be rewound.
+pub fn stream_wav_header(
+    channels: u16,
+    sample_rate: u32,
+    format: WavSampleFormat,
+    center_hz: i64,
+    start_unix_ns: i64,
+) -> Vec<u8> {
+    let mut h = Vec::with_capacity(51 + AUXI_SIZE + 8);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    h.extend_from_slice(b"WAVE");
+    h.extend_from_slice(b"fmt ");
+    h.extend_from_slice(&40u32.to_le_bytes());
+    h.extend_from_slice(&format.audio_format().to_le_bytes());
+    h.extend_from_slice(&channels.to_le_bytes());
+    h.extend_from_slice(&sample_rate.to_le_bytes());
+    let block_align = channels * format.sample_bytes();
+    h.extend_from_slice(&(sample_rate * block_align as u32).to_le_bytes());
+    h.extend_from_slice(&block_align.to_le_bytes());
+    h.extend_from_slice(&format.bits().to_le_bytes());
+    h.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+    h.extend_from_slice(&0u16.to_le_bytes()); // valid bits
+    h.extend_from_slice(&0u32.to_le_bytes()); // channel mask
+    h.extend_from_slice(&[0u8; 16]); // sub-format GUID (zeroed by C)
+    h.extend_from_slice(b"fact");
+    h.extend_from_slice(&4u32.to_le_bytes());
+    h.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    h.extend_from_slice(b"auxi");
+    h.extend_from_slice(&(AUXI_SIZE as u32).to_le_bytes());
+    h.extend_from_slice(&auxi_payload(center_hz as i32, start_unix_ns, None));
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    h
+}
+
 impl WavWriter {
     pub fn create(path: impl AsRef<Path>, channels: u16, sample_rate: u32) -> io::Result<Self> {
         Self::create_inner(path, channels, sample_rate, None, WavSampleFormat::S16)
@@ -1196,5 +1235,24 @@ mod tests {
         assert!((samples[1] + 0.25).abs() < 1e-3);
         // The C tool uses AudioFormat 0 for f16.
         assert_eq!(u16::from_le_bytes([data[20], data[21]]), 0);
+    }
+
+    #[test]
+    fn stream_wav_header_matches_c_start_wav_stream() {
+        let h = stream_wav_header(2, 48_000, WavSampleFormat::F32, 100_000_000, 0);
+        // 12 RIFF + 48 fmt + 12 fact + 172 auxi + 8 data.
+        assert_eq!(h.len(), 252);
+        assert_eq!(&h[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()), 0xffff_ffff);
+        assert_eq!(&h[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(h[16..20].try_into().unwrap()), 40);
+        assert_eq!(u16::from_le_bytes(h[20..22].try_into().unwrap()), 3);
+        assert_eq!(u16::from_le_bytes(h[22..24].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(h[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(&h[h.len() - 8..h.len() - 4], b"data");
+        assert_eq!(
+            u32::from_le_bytes(h[h.len() - 4..].try_into().unwrap()),
+            0xffff_ffff
+        );
     }
 }

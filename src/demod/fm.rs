@@ -34,6 +34,8 @@ pub struct FmDemod {
     tone_detect: Goertzel,
     tone_lpf: Iir,
     tone_mute: bool,
+    /// Previous PL tone phase, for C's phase-jump test (`fm.c` `old_pl_phase`).
+    old_pl_phase: f32,
     tone_count: usize,
     tone_lpf_energy: f32,
     tone_integrate: usize,
@@ -83,6 +85,7 @@ impl FmDemod {
             tone_detect: Goertzel::new(cfg.tone_freq / fs as f32),
             tone_lpf: Iir::lowpass(300.0 / fs as f32),
             tone_mute: cfg.tone_freq != 0.0,
+            old_pl_phase: 0.0,
             tone_count: 0,
             tone_lpf_energy: 0.0,
             tone_integrate,
@@ -103,6 +106,7 @@ impl FmDemod {
         self.tone_mute = self.tone_freq != 0.0;
         self.tone_detect.reset();
         self.tone_lpf.reset();
+        self.old_pl_phase = 0.0;
         self.tone_count = 0;
         self.tone_lpf_energy = 0.0;
     }
@@ -242,7 +246,9 @@ impl FmDemod {
                 out.push(2.0 * self.pll.run(phase));
                 self.phase_memory = s;
             }
-            self.stats.foffset = self.pll.freq() as f32 * self.fs as f32;
+            // C never derives `sig.foffset` from the PLL VCO: it is the
+            // block-averaged discriminator output below, only updated while
+            // the squelch is fully open.
         } else {
             self.pll_was_on = false;
             let mut p0 = self.phase_memory.norm_sqr();
@@ -308,14 +314,21 @@ impl FmDemod {
                     let c = self.tone_detect.output();
                     let g = c.norm() / self.tone_count as f32;
                     self.stats.pl_deviation = self.fs as f32 * g;
-                    // NOTE: `fm.c` also mutes on a phase-jump test
-                    // (`fabsf(np) > .10f`) between integration periods.  Its
-                    // units don't line up (the tone-cycle advance is compared
-                    // against a half-cycle phase), so any PL tone whose
-                    // `tone_freq * 0.24` is not close to an integer is muted
-                    // even when perfectly on frequency.  Deliberately not
-                    // ported; the deviation test below is the usable part.
-                    self.tone_mute = self.stats.pl_deviation < 250.0;
+                    // C's fine frequency-error test: compare this interval's
+                    // tone phase against the previous one, advanced by the
+                    // expected number of tone cycles, and mute on a jump of
+                    // more than 0.1 half-cycle.
+                    let p = cargpif(c) / 2.0;
+                    self.old_pl_phase +=
+                        self.tone_freq * self.tone_count as f32 / self.fs as f32;
+                    let mut np = 2.0 * (p - self.old_pl_phase).fract();
+                    self.old_pl_phase = p;
+                    if np < -1.0 {
+                        np += 2.0;
+                    } else if np > 1.0 {
+                        np -= 2.0;
+                    }
+                    self.tone_mute = self.stats.pl_deviation < 250.0 || np.abs() > 0.10;
                     self.tone_detect.reset();
                     self.tone_lpf_energy = 0.0;
                     self.tone_count = 0;
@@ -557,7 +570,7 @@ mod tests {
         for _ in 0..40 {
             d.process(&block, 0.0);
         }
-        let f = d.stats().foffset;
+        let f = d.pll.freq() as f32 * fs;
         assert!(f.abs() <= 5001.0, "foffset={f}");
         assert!(f.abs() > 4000.0, "PLL never reached the clamp: {f}");
     }
@@ -573,8 +586,10 @@ mod tests {
             let mut d = FmDemod::new(&c, 0.02);
             let f_pl = 100.0f32;
             // PM with peak deviation `dev` at 100 Hz; the discriminator
-            // output is then a 100 Hz tone.
-            let block: Vec<Complex32> = (0..5760)
+            // output is then a 100 Hz tone.  Run several 240 ms integration
+            // windows: the first interval has no previous phase to compare
+            // with, exactly as in fm.c.
+            let block: Vec<Complex32> = (0..5760 * 3)
                 .map(|i| {
                     let t = i as f32 / fs;
                     let phi = -(dev / f_pl) * (std::f32::consts::TAU * f_pl * t).cos();

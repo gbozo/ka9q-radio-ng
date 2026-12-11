@@ -24,7 +24,7 @@ use ka9q_radio::audio::{LinearResampler, WavWriter};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
-use ka9q_radio::util::f32_to_i16_sat;
+use ka9q_radio::util::{f32_to_i16_sat, install_shutdown_handlers, shutdown_requested};
 
 enum Sink {
     /// A WAV file opened on the first audio packet, once the stream's real
@@ -405,6 +405,7 @@ fn main() {
         }
     };
 
+    install_shutdown_handlers();
     let start = Instant::now();
     let mut packets = 0u64;
     let mut bytes = 0u64;
@@ -418,6 +419,9 @@ fn main() {
     };
     let mut last_report = Instant::now();
     loop {
+        if shutdown_requested() {
+            break;
+        }
         if let Some(d) = duration {
             if d > 0.0 && start.elapsed().as_secs_f64() >= d {
                 break;

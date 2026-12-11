@@ -118,7 +118,12 @@ pub fn window_value(kind: WindowType, n: usize, n_total: usize, shape: f32) -> f
             let t = (n as f32 - c) / c;
             (-0.5 * (alpha * t) * (alpha * t)).exp()
         }
-        WindowType::Kaiser => kaiser_value(n, n_total, if shape > 0.0 { shape } else { 11.0 }),
+        // C's make_kaiserf() uses beta verbatim: 0 is a rectangular window.
+        // Only a non-finite value falls back to the default.
+        WindowType::Kaiser => {
+            let beta = if shape.is_finite() { shape } else { 11.0 };
+            kaiser_value(n, n_total, beta)
+        }
         WindowType::Invalid => 1.0,
     }
 }
@@ -173,9 +178,8 @@ fn kaiser_value(n: usize, m: usize, beta: f32) -> f32 {
     }
     let p = 2.0 * n as f64 / (m - 1) as f64 - 1.0;
     let v = 1.0 - p * p;
-    if v <= 0.0 && p.abs() >= 1.0 {
-        return 0.0;
-    }
+    // C evaluates i0(beta*sqrt(1-p^2))/i0(beta) at the endpoints too, where
+    // the numerator is i0(0) = 1, not zero.
     (i0(beta as f64 * v.max(0.0).sqrt()) / i0(beta as f64)) as f32
 }
 

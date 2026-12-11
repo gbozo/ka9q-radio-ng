@@ -1,5 +1,52 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-11 — fresh convergence audit fixes
+
+A new five-way audit compared the port against upstream C `d6fde79d`.  The
+following verified divergences were fixed:
+
+- **GPS time epoch convention.** `util::gps_time_ns()` added the GPS epoch
+  instead of subtracting it, so `GPS_TIME` beacons were ~10 years in the
+  future; C tools threw them ~20 years off and Rust `pcmrecord`/`powers`
+  compensated in different ways.  It now matches `timing.c` exactly, and a
+  shared `gps_ns_to_unix_ns()` is used by `metadump`/`powers`.
+- **pcmrecord clean shutdown.** SIGINT/SIGTERM/SIGQUIT/SIGHUP set a shared
+  flag; the receive loops finalize WAV sizes, Ogg EOS pages and child pipes
+  instead of leaving corrupt files on Ctrl-C.  `monitor` uses the same helper.
+- **pcmrecord stream output.** `--stdout`/`--exec` now emit the C extended WAV
+  header with `0xffffffff` sizes and the native sample format, instead of
+  headerless S16LE.  `--raw` still skips the header, and now byte-swaps S16BE
+  to little-endian like `pcmrecord.c`.
+- **pcmrecord semantics.** `-S 0` means "no SSRC filter"; `-j/--jt` enables
+  padding/reset; duplicate and late RTP packets are dropped by the shared
+  receiver (pcmcat/pcmrecord/monitor/packetd).
+- **opusd status.** Raw input status beacons are republished on the output
+  group's `:5006` port, as `opusd.c` does.
+- **control commands.** headroom is always negative, `--samprate < 100` is
+  kHz, `--pll` and `--square` carry the C semantics (square-off no longer
+  disables PLL), `OPUS_VOIP` maps to OPUS + `OPUS_APPLICATION_VOIP`, an
+  unknown `--encoding` is rejected instead of switching to S16BE.
+- **Daemon isolation/sockets.** The control socket disables
+  `IP_MULTICAST_ALL` so a second radiod's commands cannot leak in; output
+  sockets are non-blocking, as C's `output_mcast()`.
+- **Narrowband spectrum FFT size.** `SpectrumDemod::new` no longer bumps the
+  FFT past the `narrowband_setup` size, restoring exact `rbw` bin spacing.
+- **FM/WFM status and audio.** PLL FM no longer overwrites `foffset` with the
+  VCO; FM PL squelch includes C's phase-jump mute; WFM resets phase memory on
+  close, freezes offset/peak deviation in the tail, keeps separate mono
+  de-emphasis state, and sends unclamped floats.
+- **Linear live updates.** Disabling AGC keeps the last AGC gain, and
+  enabling/disabling PLL no longer resets the loop state (C only flips the
+  enable bit).
+- **Windows.** `kaiser-beta = 0` is rectangular (C uses beta verbatim), and
+  Kaiser endpoints are `1/I0(beta)` rather than zero.
+- **Opus status/SDP.** `OUTPUT_SAMPRATE` and the SDP `rtpmap` rate report the
+  native legal Opus rate (e.g. 12 kHz), not always 48 kHz.
+
+Verification: 420 lib tests, all bin/integration targets, `--all-targets` and
+`--no-default-features` checks pass.  Remaining items are tracked as P2/P3 in
+`PARITY_LOG.md`.
+
 ## 2026-12-09 — parity audit fixes
 
 ### Found and fixed

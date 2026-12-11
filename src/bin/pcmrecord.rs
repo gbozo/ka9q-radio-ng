@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Child, Command, Stdio};
 use std::time::Instant;
 
-use ka9q_radio::audio::{WavSampleFormat, WavWriter};
+use ka9q_radio::audio::{
+    encode_pcm, stream_wav_header, WavSampleFormat, WavWriter,
+};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
@@ -37,7 +39,7 @@ use ka9q_radio::record::{
     sender_time_ns, ExecVars, RecordFormat,
 };
 use ka9q_radio::rtp::Encoding;
-use ka9q_radio::util::{f32_to_i16_sat, format_socket};
+use ka9q_radio::util::{f32_to_i16_sat, format_socket, install_shutdown_handlers, shutdown_requested};
 
 struct Options {
     data: Option<String>,
@@ -215,6 +217,8 @@ fn main() {
             "-S" | "--ssrc" => {
                 let v = take_arg(&mut it, &a);
                 match parse_ssrc(&v) {
+                    // C treats `-S 0` as "no filter", not SSRC zero.
+                    Some(0) => opts.ssrc_filter = None,
                     Some(s) => opts.ssrc_filter = Some(s),
                     None => {
                         eprintln!("pcmrecord: invalid SSRC {v}");
@@ -311,6 +315,11 @@ fn main() {
             }
         }
     }
+    // C's -j/--jt also enables period padding and reset (pcmrecord.c).
+    if opts.jt {
+        opts.pad = true;
+        opts.reset = true;
+    }
     if opts.jt && opts.subdirs {
         eprintln!("pcmrecord: --jt supersedes --subdirs");
         opts.subdirs = false;
@@ -358,6 +367,7 @@ fn main() {
             exit(1);
         }
     };
+    install_shutdown_handlers();
     let start = Instant::now();
     let mut packets = 0u64;
     // Exact RTP payloads are needed for Ogg muxing and for `--raw`; PCM
@@ -718,7 +728,17 @@ impl Session {
             let bytes = (allowed * fb as u64) as usize;
             if bytes > 0 {
                 if let Some(sink) = &mut self.sink {
-                    sink.write_payload(&pkt.payload[..bytes])?;
+                    if pkt.encoding == Encoding::S16Be {
+                        // The C tool always converts S16BE to little-endian on
+                        // receive, even in raw mode (pcmrecord.c `bswap_16`).
+                        let mut le = pkt.payload[..bytes].to_vec();
+                        for pair in le.chunks_exact_mut(2) {
+                            pair.swap(0, 1);
+                        }
+                        sink.write_payload(&le)?;
+                    } else {
+                        sink.write_payload(&pkt.payload[..bytes])?;
+                    }
                 }
                 frames += allowed;
                 data_frames = allowed;
@@ -806,6 +826,9 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
     let mut sessions: HashMap<u32, Session> = HashMap::new();
     let mut latched: Option<u32> = opts.ssrc_filter;
     loop {
+        if shutdown_requested() {
+            break;
+        }
         if let Some(d) = opts.duration {
             if d > 0.0 && start.elapsed().as_secs_f64() >= d {
                 break;
@@ -914,6 +937,9 @@ fn run_cat(stream: &mut AudioStream, opts: &Options, start: Instant, packets: &m
     let mut latched = opts.ssrc_filter;
     let mut last_active = Instant::now();
     loop {
+        if shutdown_requested() {
+            break;
+        }
         if let Some(d) = opts.duration {
             if d > 0.0 && start.elapsed().as_secs_f64() >= d {
                 break;
@@ -1091,6 +1117,8 @@ struct CatSink {
     child: Option<Child>,
     out: Option<CatOut>,
     format: Option<RecordFormat>,
+    /// Sample format for a streamed WAV (`--stdout`/`--exec` without --raw).
+    wav_format: Option<WavSampleFormat>,
     started: bool,
     rtp_end_timestamp: Option<u32>,
 }
@@ -1102,6 +1130,7 @@ impl CatSink {
             child: None,
             out: None,
             format: None,
+            wav_format: None,
             started: false,
             rtp_end_timestamp: None,
         }
@@ -1115,7 +1144,13 @@ impl CatSink {
             eprintln!("pcmrecord: --raw ignored on Ogg Opus streams");
         }
         self.format = Some(format);
-        let writer: Box<dyn Write> = if let Some(command) = &self.exec {
+        let wav_format = if format == RecordFormat::Wav {
+            Some(WavSampleFormat::for_encoding(pkt.encoding).unwrap_or(WavSampleFormat::S16))
+        } else {
+            None
+        };
+        self.wav_format = wav_format;
+        let mut writer: Box<dyn Write> = if let Some(command) = &self.exec {
             let command = exec_substitute(command, vars);
             if opts.verbose > 0 {
                 eprintln!("pcmrecord: ssrc {}: executing {command}", pkt.ssrc);
@@ -1142,6 +1177,21 @@ impl CatSink {
         } else {
             Box::new(io::stdout())
         };
+        // C `start_wav_stream()`: a pipe gets a WAV header with unknown
+        // sizes, not headerless samples.  `--raw` still selects
+        // `RecordFormat::Raw` and skips this.
+        if let Some(fmt) = wav_format {
+            let header = stream_wav_header(
+                pkt.channels.max(1) as u16,
+                vars.rate,
+                fmt,
+                vars.freq_hz.round() as i64,
+                ka9q_radio::util::unix_time_ns() as i64,
+            );
+            if writer.write_all(&header).is_err() {
+                return false;
+            }
+        }
         self.out = Some(match format {
             RecordFormat::Ogg => {
                 let mut options = OggOpusOptions::new(ogg_serial(pkt.ssrc, 0), pkt.channels.max(1));
@@ -1233,9 +1283,27 @@ impl CatSink {
                     samples.extend(gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES));
                 }
                 samples.extend_from_slice(&pkt.samples);
-                self.write_s16le(&samples)
+                self.write_pcm_native(&samples)
             }
         }
+    }
+
+    /// Write samples in the WAV sample format selected at stream start.
+    fn write_pcm_native(&mut self, samples: &[f32]) -> bool {
+        let encoding = self
+            .wav_format
+            .map(WavSampleFormat::encoding)
+            .unwrap_or(Encoding::S16Le);
+        let Some(CatOut::Raw(w)) = &mut self.out else {
+            return false;
+        };
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        encode_pcm(samples, encoding, &mut bytes);
+        if w.write_all(&bytes).is_err() {
+            return false;
+        }
+        // Pipes and stdout are consumed in real time; always flush.
+        w.flush().is_ok()
     }
 
     fn write_s16le(&mut self, samples: &[f32]) -> bool {

@@ -1414,7 +1414,13 @@ impl ChannelRuntime {
             filter_high: self.cfg.high,
             kaiser_beta: self.cfg.kaiser_beta,
             output_samprate: if self.opus.is_some() {
-                self.opus_rate as i32
+                // C keeps the native (legal) rate in status; it only forces
+                // 48 kHz when Opus cannot operate at the channel rate.
+                if crate::rtp::legal_opus_samprate(self.audio_rate) {
+                    self.audio_rate as i32
+                } else {
+                    crate::rtp::OPUS_SAMPRATE as i32
+                }
             } else {
                 self.audio_rate as i32
             },

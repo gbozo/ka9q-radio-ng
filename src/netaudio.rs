@@ -87,6 +87,9 @@ pub struct AudioStream {
     /// Most recent status per channel SSRC (status beacons may cover other
     /// channels on the same host/group).
     pub status_channels: HashMap<u32, ChannelStatus>,
+    /// Raw status datagrams received since the last `take_pending_status()`,
+    /// for tools that republish metadata (`opusd`).
+    pending_status: Vec<Vec<u8>>,
     pub last_error: Option<String>,
 }
 
@@ -172,6 +175,7 @@ impl AudioStream {
             frontend: FrontendStatus::default(),
             channel: ChannelStatus::default(),
             status_channels: HashMap::new(),
+            pending_status: Vec::new(),
             last_error: None,
         }
     }
@@ -219,7 +223,20 @@ impl AudioStream {
                 self.channel = ch;
             }
         }
+        // Keep a bounded copy for tools that forward status to their own
+        // output group (`opusd`).  Oldest beacons are dropped first.
+        if self.pending_status.len() >= 64 {
+            self.pending_status.remove(0);
+        }
+        self.pending_status.push(packet.to_vec());
         true
+    }
+
+    /// Drain raw status datagrams received since the last call.  Used by
+    /// `opusd` to republish the input metadata on its own status port, as
+    /// `opusd.c` does.
+    pub fn take_pending_status(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_status)
     }
 
     /// Drain pending status beacons without blocking the data path.
@@ -373,6 +390,12 @@ impl AudioStream {
         let ev = self.rtp.process(&h, payload.len(), spp);
         // `rtp.drops` is cumulative, not a per-packet delta.
         self.drops = self.rtp.drops;
+        // Like the C tools (`pcmcat.c`, `pcmrecord.c`, `monitor-data.c`),
+        // never deliver a duplicate or late/reordered packet: playing it would
+        // inject extra audio and corrupt the timestamp bookkeeping.
+        if ev.duplicate {
+            return Ok(None);
+        }
         Ok(Some(AudioPacket {
             source: src,
             ssrc: h.ssrc,

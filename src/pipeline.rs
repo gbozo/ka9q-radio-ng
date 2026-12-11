@@ -792,7 +792,11 @@ fn send_sap(
         .unwrap();
     let user = std::env::var("USER").unwrap_or_else(|_| "-".into());
     let rate = if runtime.opus.is_some() {
-        runtime.opus_rate
+        if crate::rtp::legal_opus_samprate(runtime.audio_rate) {
+            runtime.audio_rate
+        } else {
+            runtime.opus_rate
+        }
     } else {
         runtime.audio_rate
     };

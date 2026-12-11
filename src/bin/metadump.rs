@@ -18,7 +18,7 @@ use ka9q_radio::status::{
     decode_status, get_ssrc, ChannelStatus, Encoder, FrontendStatus, PacketType, StatusType,
 };
 use ka9q_radio::util::unix_time_ns;
-use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
+use ka9q_radio::{DEFAULT_STAT_PORT, PKTSIZE};
 
 fn usage() {
     eprintln!(
@@ -155,7 +155,7 @@ fn main() {
     let spec = status.unwrap_or_else(|| "radiod.local".into());
     let mut resolved = None;
     for attempt in 0..=retries {
-        match parse_dest(&spec, DEFAULT_MCAST_PORT) {
+        match parse_dest(&spec, DEFAULT_STAT_PORT) {
             Ok(g) => {
                 resolved = Some(g);
                 break;
@@ -169,7 +169,7 @@ fn main() {
     let group = resolved.unwrap_or_else(|| {
         SocketAddr::new(
             std::net::Ipv4Addr::from(make_maddr(&spec)).into(),
-            DEFAULT_MCAST_PORT,
+            DEFAULT_STAT_PORT,
         )
     });
     let source_addr = source

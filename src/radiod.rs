@@ -21,7 +21,7 @@ use crate::decoders::DecoderPersistence;
 use crate::dsp::filter::{FilterInput, InputSpec};
 use crate::frontend::{create_source, FrontendConfig, Source};
 use crate::modes::{builtin_presets, load_presets, make_maddr, ChannelConfig, CHANNEL_KEYS};
-use crate::multicast::{parse_dest, split_iface_suffix, UdpReceiver, UdpSender};
+use crate::multicast::{parse_dest, set_multicast_all, split_iface_suffix, UdpReceiver, UdpSender};
 use crate::pipeline::{
     spawn_channel, spawn_fft_worker, spawn_raw_decoder, spawn_reader, tune_source, ChannelEvent,
     ChannelRequest, SharedInput, SourceCommand,
@@ -614,6 +614,11 @@ impl Radiod {
                 iface,
             )?,
         };
+        // C binds the group address; binding the wildcard and joining the
+        // group only isolates us if IP_MULTICAST_ALL is off.  Otherwise this
+        // socket also receives commands addressed to *other* groups on the
+        // same port (e.g. a second radiod instance).
+        let _ = set_multicast_all(recv.socket(), false);
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
         let (tx, rx): (Sender<CommandPacket>, Receiver<CommandPacket>) = unbounded();
         let running = self.running.clone();

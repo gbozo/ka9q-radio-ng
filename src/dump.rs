@@ -12,7 +12,6 @@ use crate::record::c_encoding_string;
 use crate::rtp::{opus_bandwidth_name, Encoding};
 use crate::status::{DemodType, StatusType, Tlv, TlvIter};
 use crate::util::power2dB;
-use crate::{GPS_EPOCH_UNIX, GPS_UTC_OFFSET};
 
 /// Digit grouping and decimal separator for `%'`-style conversions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,20 +596,9 @@ pub fn format_metadata(data: &[u8], newline: bool, nf: &NumberFormat) -> String 
 }
 
 /// Convert a packet GPS time (nanoseconds since the GPS epoch) to Unix
-/// nanoseconds, tolerating both the Rust convention (Unix + GPS epoch) and
-/// C radiod's raw GPS epoch offset.
+/// nanoseconds using the `timing.c` convention.
 pub fn normalize_packet_time(gps_ns: i64) -> i64 {
-    let epoch = GPS_EPOCH_UNIX.saturating_mul(1_000_000_000);
-    let now = crate::util::unix_time_ns() as i64;
-    let rust = gps_ns.saturating_sub(epoch);
-    let c = gps_ns
-        .saturating_add(epoch)
-        .saturating_sub(GPS_UTC_OFFSET as i64 * 1_000_000_000);
-    if (rust - now).abs() <= (c - now).abs() {
-        rust
-    } else {
-        c
-    }
+    crate::util::gps_ns_to_unix_ns(gps_ns)
 }
 
 /// `GPS_TIME` TLV value: nanoseconds since the GPS epoch.
