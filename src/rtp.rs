@@ -510,6 +510,9 @@ pub struct RtpReceiver {
     pub init: bool,
     last_seq: Option<u16>,
     last_timestamp: u32,
+    /// Candidate sequence number for a sender restart (C's `odd_seq`): set
+    /// after dropping a late packet and matched by the next contiguous one.
+    odd_seq: Option<u16>,
     /// Next RTP timestamp expected if packets are contiguous.
     expected_timestamp: u32,
     /// Samples per packet observed for this stream (0 until known).
@@ -565,6 +568,28 @@ impl RtpReceiver {
             };
             return ev;
         }
+        // Sender restart after a drop: C's pcmrecord records `odd_seq = seq+1`
+        // on an old packet and treats a following contiguous packet as a new
+        // stream.  Without this, a same-SSRC restart would be dropped forever.
+        if let Some(odd) = self.odd_seq.take() {
+            if h.seq == odd {
+                *self = Self {
+                    init: true,
+                    ssrc: h.ssrc,
+                    payload_type: h.payload_type,
+                    seq: h.seq,
+                    timestamp: h.timestamp,
+                    last_seq: Some(h.seq),
+                    last_timestamp: h.timestamp,
+                    expected_timestamp: h.timestamp.wrapping_add(spp),
+                    samples_per_packet: spp,
+                    packets: 1,
+                    bytes: payload_len as u64,
+                    ..Self::default()
+                };
+                return ev;
+            }
+        }
         self.bytes += payload_len as u64;
         if samples_per_packet > 0 {
             self.samples_per_packet = samples_per_packet;
@@ -577,9 +602,11 @@ impl RtpReceiver {
             return ev;
         }
         if diff < 0 {
-            // Late/reordered packet.
+            // Late/reordered packet.  Remember the next sequence in case the
+            // sender restarted (pcmrecord.c `odd_seq`).
             self.dupes += 1;
             ev.duplicate = true;
+            self.odd_seq = Some(h.seq.wrapping_add(1));
             return ev;
         }
         let lost = diff as u64 - 1;
@@ -1217,6 +1244,23 @@ mod tests {
         assert_eq!(r.dupes, 0);
         assert_eq!(r.bytes, 64);
         assert!(!ev.timestamp_jump);
+    }
+
+    #[test]
+    fn receiver_detects_same_ssrc_restart_after_late_packet() {
+        let mut r = RtpReceiver::new();
+        r.process(&header(10, 1000), 100, 100);
+        r.process(&header(12, 1300), 100, 100); // seq 11 lost
+        // A late 11 is dropped but arms the restart check for 12.
+        let ev = r.process(&header(11, 1200), 100, 100);
+        assert!(ev.duplicate);
+        // The next contiguous packet is treated as a new stream, as
+        // pcmrecord.c's `odd_seq` logic does.
+        let ev = r.process(&header(12, 500), 80, 100);
+        assert!(!ev.duplicate);
+        assert_eq!(r.seq, 12);
+        assert_eq!(r.packets, 1);
+        assert_eq!(r.timestamp, 500);
     }
 
     #[test]
