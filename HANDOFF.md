@@ -1,0 +1,131 @@
+# ka9q-radio-ng handoff
+
+This repository is the Rust port of **ka9q-radio**. A new session should treat
+this repo as the only working tree.
+
+## Repository layout
+
+- Rust project: `/usr/local/src/no-sdr/ka9q_radio_rust`
+- Remote: `https://github.com/gbozo/ka9q-radio-ng.git`
+- Branch: `main`
+- It is also a submodule of `/usr/local/src/no-sdr`:
+  - parent remote: `https://github.com/gbozo/no-sdr.git`
+  - submodule path: `ka9q_radio_rust`
+- Official C reference: `/usr/local/src/ka9q-radio`
+  - upstream: `https://github.com/ka9q/ka9q-radio.git`
+  - current reference HEAD when this was written: `d6fde79d`
+  - `/tmp/opencode/ka9q-radio` is a symlink to the official clone.
+
+Do not edit the parent `no-sdr` repository from the new session unless the
+parent submodule pointer is being intentionally updated.
+
+## Build and test
+
+Use the Cargo installation available in this environment:
+
+```bash
+cd /usr/local/src/no-sdr/ka9q_radio_rust
+PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo test --lib
+PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo test --all-targets
+PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --all-targets
+PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-default-features
+```
+
+Current baseline at handoff:
+
+- `cargo test --lib`: **418 passed**
+- `cargo test --all-targets`: all suites pass
+- `cargo check --all-targets`: clean
+- `cargo check --no-default-features`: clean
+- Last convergence audit found **no remaining P0/P1** issues.
+
+Release build:
+
+```bash
+PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo \
+  cargo build --release --bin radiod --bin control --bin monitor \
+  --bin powers --bin metadump --bin pcmrecord --bin pcmcat --bin packetd
+```
+
+## Start by reading
+
+1. `PARITY_LOG.md` — checkpoints, rules, remaining accepted gaps.
+2. `README.md` and `PORTING.md` — architecture and porting notes.
+3. `tasks.md` — backlog/design notes (long; search rather than read whole).
+4. Upstream C under `/usr/local/src/ka9q-radio/src`.
+
+## Architecture map
+
+```
+src/radiod.rs        daemon/controller: static + dynamic channels, polls, status,
+                     Avahi, DNS/status port handling, lifecycle generations
+src/pipeline.rs      front-end reader, FFT worker pool, shared ring, channel
+                     workers, RTP/RTCP/SAP send scheduling, poll staggering
+src/channel.rs       per-channel runtime: filter/filter2, demod, output queue,
+                     Opus encoder rebuilds, status, commands, ISB, persistence
+src/dsp/filter.rs    fast-convolution filter, real/complex input and real output
+src/dsp/noise.rs     C n0.c estimator
+src/demod/           linear, FM, WFM, spectrum, RDS/TMC
+src/status.rs        TLV wire protocol plus RDS extension TLVs 122-132
+src/rtp.rs           RTP/RTCP/G.711, process-global payload map
+src/multicast.rs     sockets, TTL 0 loopback, interface joins, TTL/iface semantics
+src/frontend/        sig_gen, file, rtl_tcp, native serverrs drivers, Soapy
+src/decoders.rs      WSJT-family decoder slots and SQLite persistence
+src/rawdecoders.rs   raw-IQ decoder bridge
+src/oggopus.rs       Ogg Opus muxer
+src/record.rs        pcmrecord naming/segmentation/exec helpers
+src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
+                     pcmcat, packetd, opusd, opussend, pcmsend, decoderd, ...
+```
+
+## Recent parity work to preserve
+
+- Front-end reader, FFT workers, shared ring and one worker per channel.
+- C-compatible control/status port **5006**, data groups on **5004**, per-channel
+  status on `data-group:5006`.
+- TTL 0 means loopback/IGMP semantics; TTL > 0 joins output groups.
+- Process-global dynamic RTP payload map; status `RTP_PT` and packets agree.
+- Real-output WFM `(L+R)` filter; complex DC quadrature preserved (19 kHz pilot).
+- Squelch-tail flush/status cadence and four-channel staggered global polls.
+- AFSK Gardner clock recovery + 900-2500 Hz analytic bandpass.
+- Packetd nonblocking per-SSRC sessions, RTCP SR/RR/BYE, SAP/Avahi.
+- Ogg Opus recording with standard silence packet gap padding.
+- RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
+  status extension TLVs.
+- Decoder results persisted to `decoders.sqlite`.
+- Optional Avahi publication via `avahi-publish-*` or static `/etc/avahi`.
+
+## Known accepted gaps
+
+See `PARITY_LOG.md` open items. Highlights:
+
+- Full RDS ISO event/location databases, TMC decryption, RDS2/UCS-2 and a
+  standalone `rdsd` are not implemented.
+- Beam weights are parsed but not used by the single-input filter.
+- SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
+- F16 WAV uses C's nonstandard format; locale grouping is approximate.
+- Monitor pipe mixing is packet-arrival driven rather than PortAudio-clocked.
+- Spectrum wideband reconstructs history from overlap-save blocks, not a raw
+  A/D ring.
+- Receiver payload map is per tool, not per sender.
+- `if_power_max` has no C status TLV.
+
+## External-tooling caveat
+
+Some automation outside this repo has occasionally deleted root files in the
+parent `no-sdr` tree (TODO/WORK/rustport/tasks/plan/.graphifyignore). That is
+outside this repository. If working only in `ka9q-radio-ng`, ignore it; if the
+parent files disappear, restore them with `git checkout HEAD -- <file>`.
+
+## Commit/push rules
+
+- This repo is the new working home: commit here.
+- Push to `origin main` when instructed.
+- If the parent should pick up a new submodule commit:
+  ```bash
+  cd /usr/local/src/no-sdr
+  git add ka9q_radio_rust
+  git commit -m "chore: update ka9q_radio_rust submodule"
+  git push origin main   # only when asked
+  ```
+- Keep parent `config/config.yaml` untouched.
