@@ -25,9 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Child, Command, Stdio};
 use std::time::Instant;
 
-use ka9q_radio::audio::{
-    encode_pcm, stream_wav_header, WavSampleFormat, WavWriter,
-};
+use ka9q_radio::audio::{encode_pcm, stream_wav_header, WavSampleFormat, WavWriter};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
@@ -39,7 +37,9 @@ use ka9q_radio::record::{
     sender_time_ns, ExecVars, RecordFormat,
 };
 use ka9q_radio::rtp::Encoding;
-use ka9q_radio::util::{f32_to_i16_sat, format_socket, install_shutdown_handlers, shutdown_requested};
+use ka9q_radio::util::{
+    f32_to_i16_sat, format_socket, install_shutdown_handlers, shutdown_requested,
+};
 
 struct Options {
     data: Option<String>,

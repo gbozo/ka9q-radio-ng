@@ -30,7 +30,6 @@ pub mod netaudio;
 pub mod oggopus;
 pub mod pipeline;
 pub mod radiod;
-pub mod rawdecoders;
 pub mod record;
 pub mod report;
 pub mod rtp;

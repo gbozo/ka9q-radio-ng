@@ -20,7 +20,8 @@ extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
 /// Catch the signals that should trigger a clean shutdown.  Safe to call once
 /// per process; later calls simply reinstall the same handler.
 pub fn install_shutdown_handlers() {
-    let handler = on_shutdown_signal as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+    let handler =
+        on_shutdown_signal as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
     unsafe {
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP] {
             libc::signal(sig, handler);
@@ -138,9 +139,7 @@ pub fn gps_time_ns() -> u64 {
 /// Convert nanoseconds since the GPS epoch back to Unix nanoseconds, matching
 /// `format_gpstime()` in `timing.c`.
 pub fn gps_ns_to_unix_ns(gps_ns: i64) -> i64 {
-    gps_ns.saturating_add(
-        (GPS_EPOCH_UNIX - GPS_UTC_OFFSET as i64).saturating_mul(1_000_000_000),
-    )
+    gps_ns.saturating_add((GPS_EPOCH_UNIX - GPS_UTC_OFFSET as i64).saturating_mul(1_000_000_000))
 }
 
 /// NTP timestamp (seconds since 1900, 32.32 fixed point) for an instant
@@ -228,7 +227,9 @@ mod tests {
         // GPS time is Unix time minus the GPS epoch plus the GPS-UTC offset.
         let gps = gps_time_ns() as i64;
         let unix = unix_time_ns() as i64;
-        let delta = (gps - (unix - GPS_EPOCH_UNIX * 1_000_000_000 + GPS_UTC_OFFSET as i64 * 1_000_000_000)).abs();
+        let delta = (gps
+            - (unix - GPS_EPOCH_UNIX * 1_000_000_000 + GPS_UTC_OFFSET as i64 * 1_000_000_000))
+            .abs();
         assert!(delta < 2_000_000_000, "delta {delta}");
         // And the inverse conversion matches timing.c's format_gpstime().
         assert_eq!(

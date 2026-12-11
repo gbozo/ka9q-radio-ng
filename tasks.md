@@ -99,26 +99,23 @@ following verified divergences were fixed:
   sdroxide and ka9q decoder stacks, the unused serverrs `aprs`/`packet`
   features were dropped: the local ka9q-derived AFSK/AX.25/APRS path is the
   one used by `packetd`/`aprs`/`aprsfeed`, and `sdroxide-aprs` was compiled
-  but unreachable. `sdroxide-ax25` remains as a transitive dependency of
+  but unreachable. `sdroxide-ax25` remained as a transitive dependency of
   AIS/VDL2. Cargo now builds through sccache via
   `scripts/sccache-wrapper.sh` (plain `rustc` fallback) with incremental
-  compilation disabled.
-- **serverrs web stack gated (tenth wave).** The vendored `serverrs` is now a
-  library subset: a new `webserver` feature (in serverrs's defaults but not in
-  this port's dependency) gates the HTTP API, streaming codecs, edge service,
-  FFT history, full WebSocket client stack, dongle manager/recorder/scan/
-  rtltcp/demo/RADE, and the standalone binary. With it off, Cargo no longer
-  compiles `axum`, `reqwest`, `tower`, `tower-http`, `tokio-tungstenite`,
-  `csv`, `hmac`, `sha1`/`sha2`, `futures-util`, `uuid`, `chrono`, `flate2` or
-  `tracing-subscriber`; the root lockfile shrank by ~1,380 lines. Native
-  drivers, raw decoders and persistence are unchanged, and `serverrs`'s own
-  default/`--bin serverrs` build still compiles with `webserver` enabled.
+  compilation disabled.  The whole vendored tree was subsequently removed.
+- **serverrs removed completely (final).** `vendor/serverrs`, all sdroxide
+  dependencies, the native RTL-SDR/Airspy/HackRF/RX-888/SDRplay/Lime/Pluto/
+  Fobos drivers, the raw-IQ ADS-B/AIS/VDL2/HFDL/ISM/NAVTEX/SSTV/WEFAX workers
+  and SQLite decoder persistence were deleted.  Hardware now comes from
+  `librtlsdr` (`dlopen`), SoapySDR (`dlopen`), rtl_tcp, IQ files or the
+  synthetic generator.  AFSK/AX.25/APRS, RDS and the mfsk-core foreground
+  decoders remain; `Cargo.lock` lost the entire serverrs/sdroxide graph.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking
   front-end read prevents the graceful join, as main.c does.
 
-Verification: 421 lib tests, all bin/integration targets, `--all-targets` and
+Verification: 399 lib tests, all bin/integration targets, `--all-targets` and
 `--no-default-features` checks pass.  Remaining items are tracked as P2/P3 in
 `PARITY_LOG.md`.
 

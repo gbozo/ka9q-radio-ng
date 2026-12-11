@@ -33,16 +33,16 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **421 passed**
+- `cargo test --lib`: **399 passed**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
 - Builds use sccache automatically via `.cargo/config.toml` +
   `scripts/sccache-wrapper.sh` when it is installed; incremental compilation
   is disabled so sccache can cache artifacts.
-- The vendored `serverrs` is built without its `webserver` feature; only the
-  native drivers, decoder workers and SQLite store are compiled. Its full web
-  stack remains available if that feature is enabled.
+- `serverrs` and its sdroxide native-driver/raw-decoder stack have been
+  removed. Hardware is librtlsdr (RTL-SDR), SoapySDR (all other drivers),
+  rtl_tcp, IQ files and the synthetic generator.
 - A fresh five-way convergence audit (demods, DSP, config/modes,
   daemon/pipeline, CLI tools) was applied in five local commits on
   2026-12-11; see the latest entries in `PARITY_LOG.md` and `tasks.md`.
@@ -71,16 +71,15 @@ src/radiod.rs        daemon/controller: static + dynamic channels, polls, status
 src/pipeline.rs      front-end reader, FFT worker pool, shared ring, channel
                      workers, RTP/RTCP/SAP send scheduling, poll staggering
 src/channel.rs       per-channel runtime: filter/filter2, demod, output queue,
-                     Opus encoder rebuilds, status, commands, ISB, persistence
+                     Opus encoder rebuilds, status, commands, ISB
 src/dsp/filter.rs    fast-convolution filter, real/complex input and real output
 src/dsp/noise.rs     C n0.c estimator
 src/demod/           linear, FM, WFM, spectrum, RDS/TMC
 src/status.rs        TLV wire protocol plus RDS extension TLVs 122-132
 src/rtp.rs           RTP/RTCP/G.711, process-global payload map
 src/multicast.rs     sockets, TTL 0 loopback, interface joins, TTL/iface semantics
-src/frontend/        sig_gen, file, rtl_tcp, native serverrs drivers, Soapy
-src/decoders.rs      WSJT-family decoder slots and SQLite persistence
-src/rawdecoders.rs   raw-IQ decoder bridge
+src/frontend/        sig_gen, file, rtl_tcp, librtlsdr, SoapySDR
+src/decoders.rs      WSJT-family decoder slots
 src/oggopus.rs       Ogg Opus muxer
 src/record.rs        pcmrecord naming/segmentation/exec helpers
 src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
@@ -101,7 +100,7 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - Ogg Opus recording with standard silence packet gap padding.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   status extension TLVs.
-- Decoder results persisted to `decoders.sqlite`.
+- WSJT-family foreground decoding remains available through `decoders.rs`.
 - Optional Avahi publication via `avahi-publish-*` or static `/etc/avahi`.
 
 ## Known accepted gaps

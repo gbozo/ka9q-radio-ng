@@ -22,20 +22,14 @@ socket2 = "0.6"
 rustfft = "6.4"
 num-complex = "0.4"
 crossbeam-channel = "0.5"
-rayon = "1.10"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-serde_json = "1"
 mfsk-core = { version = "0.14.0", default-features = false, features = ["std", "ft8", "ft4", "fst4", "q65", "jt65", "jt9", "wspr", "msk144", "parallel", "fft-rustfft"] }
-serverrs = { path = "vendor/serverrs", default-features = false, features = ["rtlsdr", "airspy", "airspyhf", "hackrf", "hydrasdr", "elad", "rx888", "pluto", "sdrplay", "lime", "fobos", "decoders", "adsb", "ais", "vdl2", "hfdl", "ism", "navtex", "sstv", "wefax"] }
 rand = "0.8"
 libloading = "0.8"
 opus = { version = "0.3", optional = true }
-serde = { version = "1", features = ["derive"] }
 
 [features]
 default = ["opus"]
 opus = ["dep:opus"]
-json = []
 
 [dev-dependencies]
 approx = "0.5"
@@ -127,5 +121,3 @@ path = "src/bin/aprsfeed.rs"
 name = "decoderd"
 path = "src/bin/decoderd.rs"
 
-[patch."https://github.com/dividebysandwich/sdroxide"]
-sdroxide-dsp = { path = "vendor/serverrs/vendor/sdroxide-dsp" }

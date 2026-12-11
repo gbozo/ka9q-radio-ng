@@ -28,7 +28,6 @@ programs:
 | `aprs` | Decode APRS from PCM and optionally feed APRS-IS |
 | `aprsfeed` | Forward AX.25/APRS RTP frames to APRS-IS |
 | `decoderd` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoder |
-| raw decoders | Native ADS-B, AIS, VDL2, HFDL, ISM, NAVTEX, SSTV and WEFAX workers inside `radiod` |
 | `wait-for-lan` | Block until an interface and multicast group are ready |
 
 ## Build
@@ -45,11 +44,10 @@ without sccache. Incremental compilation is disabled there because sccache
 cannot cache incremental artifacts. Override the cache location with
 `SCCACHE_DIR`, or point `RUSTC_WRAPPER` at a different wrapper if needed.
 
-The vendored `serverrs` is built as a library subset. Its `webserver` feature
-(the HTTP API, WebSocket clients, streaming codecs, FFT history and dongle
-manager) is in serverrs's own defaults but is **not** enabled by this crate,
-so `radiod` only compiles the native drivers, decoder workers and SQLite
-persistence it actually uses.
+The vendored `serverrs` and its `sdroxide` dependencies are gone. The port
+now depends only on ka9q-radio functionality plus `librtlsdr` and SoapySDR for
+hardware; there are no raw-IQ ADS-B/AIS/VDL2/HFDL/ISM/NAVTEX/SSTV/WEFAX
+workers and no SQLite decoder persistence.
 
 The default features include Opus (`libopus` must be present).  A
 dependency-free build is:
@@ -58,16 +56,11 @@ dependency-free build is:
 cargo build --release --no-default-features
 ```
 
-Optional features not requiring C libraries:
-
-* `json` — serde-based status output (reserved for tooling).
-
-The native drivers for RTL-SDR, Airspy, Airspy HF+, HackRF, HydraSDR, ELAD,
-RX-888, Pluto, SDRplay, Lime and Fobos live under `vendor/serverrs` together
-with the raw-IQ decoder workers.  This folder is therefore self-contained: it
-has no dependency on a sibling `serverrs` checkout.  BladeRF and Funcube use
-SoapySDR; that library is opened at run time with `dlopen`, so **no SDR SDK is
-required to compile**.
+The native RTL-SDR path is loaded at run time with `dlopen` (no build-time
+library), and SoapySDR is also opened at run time.  Airspy, Airspy HF+,
+HackRF, HydraSDR, ELAD, RX-888, Pluto, SDRplay, Lime, Fobos, BladeRF and
+Funcube are supported through SoapySDR when `hardware = soapy` (or one of
+those names) is configured.
 
 ## Quick start (synthetic front end)
 
@@ -109,7 +102,6 @@ SharedInput: jobnum + per-slot completion counter + condvar
         │     ├─ Demod: linear/AM/SSB/CW, NBFM, WFM stereo+RDS, spectrum
         │     └─ RTP packetiser (PCM, μ-law/A-law, float, Opus)
         ├─► channel worker thread #2 ...
-        ├─► raw-IQ decoder thread (ADS-B/AIS/...)
         └─► status beacons (TLV) + command channel (multicast UDP)
 ```
 
@@ -161,8 +153,7 @@ format as the C tools.
 | IQ file (WAV/raw) | Built in |
 | `rtl_tcp` | Built in TCP client |
 | RTL-SDR | `dlopen("librtlsdr.so.0")` |
-| RTL-SDR, Airspy, Airspy HF+, HackRF, HydraSDR, ELAD, RX-888, PlutoSDR, SDRplay, LimeSDR, Fobos | Native pure-Rust drivers from `serverrs` |
-| BladeRF, Funcube | `dlopen("libSoapySDR.so")` |
+| Airspy, Airspy HF+, HackRF, HydraSDR, ELAD, RX-888, PlutoSDR, SDRplay, LimeSDR, Fobos, BladeRF, Funcube | `dlopen("libSoapySDR.so")` |
 
 Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
 `device = driver=airspy,serial=...`.

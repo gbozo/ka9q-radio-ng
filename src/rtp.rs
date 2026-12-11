@@ -1251,7 +1251,7 @@ mod tests {
         let mut r = RtpReceiver::new();
         r.process(&header(10, 1000), 100, 100);
         r.process(&header(12, 1300), 100, 100); // seq 11 lost
-        // A late 11 is dropped but arms the restart check for 12.
+                                                // A late 11 is dropped but arms the restart check for 12.
         let ev = r.process(&header(11, 1200), 100, 100);
         assert!(ev.duplicate);
         // The next contiguous packet is treated as a new stream, as

@@ -38,13 +38,6 @@ use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
 use crate::util::{gps_time_ns, unix_time_ns};
 use crate::{Error, Result, DEFAULT_RTCP_PORT};
 
-/// A raw interleaved uint8 IQ chunk for the background decoders.
-pub struct RawChunk {
-    pub center_hz: f64,
-    pub sample_rate: u32,
-    pub iq: Vec<u8>,
-}
-
 /// Completed frames shared by the reader and every channel worker.
 struct RingInner {
     slots: Vec<Option<Arc<InputFrame>>>,
@@ -249,7 +242,6 @@ pub fn spawn_reader(
     frontend: Arc<Mutex<FrontendStatus>>,
     running: Arc<AtomicBool>,
     cmd_rx: Receiver<SourceCommand>,
-    raw_tx: Option<Sender<RawChunk>>,
     fft_tx: Option<Sender<TimeBlock>>,
     pace: bool,
     prio: i32,
@@ -338,22 +330,6 @@ pub fn spawn_reader(
                     for z in readbuf[..n].iter_mut() {
                         *z *= scale;
                     }
-                }
-                if let Some(tx) = &raw_tx {
-                    let mut raw_iq = Vec::with_capacity(n * 2);
-                    for z in &readbuf[..n] {
-                        raw_iq.push(((z.re.clamp(-1.0, 1.0) * 127.5) + 127.5) as u8);
-                        raw_iq.push(((z.im.clamp(-1.0, 1.0) * 127.5) + 127.5) as u8);
-                    }
-                    let (center, rate) = {
-                        let fe = frontend.lock().unwrap();
-                        (fe.frequency, fe.samprate as u32)
-                    };
-                    let _ = tx.send(RawChunk {
-                        center_hz: center,
-                        sample_rate: rate,
-                        iq: raw_iq,
-                    });
                 }
                 paced_samples += n as u64;
                 if pace {
@@ -958,44 +934,6 @@ fn send_status(
     }
 }
 
-/// Background raw-IQ decoder worker (ADS-B/AIS/...).
-pub fn spawn_raw_decoder(
-    mut decoders: crate::rawdecoders::RawDecoders,
-    rx: Receiver<RawChunk>,
-    running: Arc<AtomicBool>,
-    verbose: u8,
-) -> JoinHandle<()> {
-    thread::Builder::new()
-        .name("radio decoders".into())
-        .spawn(move || {
-            let mut last_poll = Instant::now();
-            while running.load(Ordering::Relaxed) {
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(chunk) => decoders.push(chunk.center_hz, chunk.sample_rate, &chunk.iq),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-                if last_poll.elapsed() >= Duration::from_secs(1) {
-                    last_poll = Instant::now();
-                    for value in decoders.poll() {
-                        let mode = value.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
-                        let text = value
-                            .get("text")
-                            .or_else(|| value.get("callsign"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if !text.is_empty() {
-                            eprintln!("decoder {mode}: {text}");
-                        } else if verbose > 0 {
-                            eprintln!("decoder {mode}: {value}");
-                        }
-                    }
-                }
-            }
-        })
-        .expect("spawn raw decoder thread")
-}
-
 /// Convenience wrapper used by the controller to tune the front end.
 pub fn tune_source(tx: &Sender<SourceCommand>, hz: f64) -> Result<f64> {
     let (reply, rx) = crossbeam_channel::bounded(1);
@@ -1019,7 +957,6 @@ fn _assert_send<T: Send>() {}
 #[allow(dead_code)]
 fn _assertions() {
     _assert_send::<ChannelRuntime>();
-    _assert_send::<crate::rawdecoders::RawDecoders>();
     _assert_send::<FilterInput>();
     let _ = unbounded::<u8>();
 }

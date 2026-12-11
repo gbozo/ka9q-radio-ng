@@ -23,10 +23,12 @@ Working rules for this pass:
 | Config parser / presets / band plans | audit needed | `src/config.rs`, `src/modes.rs` |
 | Front-end drivers | audit needed | `src/frontend/` |
 | control / monitor / pcm tools | audit needed | `src/bin/`, `src/control.rs` |
-| Raw decoders bridge | audit needed | `src/rawdecoders.rs` |
 
 ## Checkpoints
 
+- `2026-12-11` removed the vendored `serverrs`/sdroxide stack: native
+  serverrs drivers, raw-IQ decoders and SQLite persistence are gone. Hardware
+  is now librtlsdr, SoapySDR, rtl_tcp, IQ files and the synthetic generator.
 - `2026-12-11` fresh convergence audit fixes: C `GPS_TIME` epoch convention
   (status/pcmrecord/powers/metadump), pcmrecord/monitor signal finalization,
   pcmrecord `--stdout`/`--exec` WAV streams and `--raw` S16BE byte order,
@@ -127,16 +129,16 @@ Working rules for this pass:
    mixing, exact payloads and deterministic control selection. Remaining:
    F16 WAV uses C's nonstandard format, locale grouping is approximate, and
    monitor pipe mixing is packet-arrival driven rather than PortAudio-clocked.
-4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
-   in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
-   absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
+4. Front-end backends: librtlsdr and SoapySDR only; the per-device native
+   drivers and their calibrated gain tables were removed with `serverrs`.
+   SoapySDR gain/attenuation now depends on the vendor module, and
+   `if_power_max` has no C TLV.
 5. Packetd now follows per-SSRC sessions, status-driven input joins/rate
    changes, RTCP SR/RR/SDES/BYE, SAP and Avahi; only unicast RTCP feedback
    needs a source-port model upstream does not provide.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
    full reorder/resequence queues are not.  AFSK now uses Gardner-style clock
-   recovery and a 900-2500 Hz analytic filter; native decoder results persist
-   to SQLite.
+   recovery and a 900-2500 Hz analytic filter.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
@@ -151,4 +153,4 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 421 lib tests plus all bin/integration targets pass.
+10. Tests: 399 lib tests plus all bin/integration targets pass.

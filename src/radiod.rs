@@ -17,16 +17,14 @@ use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 
 use crate::channel::{dynamic_config, ChannelCommand, ChannelRuntime, CommandPacket};
 use crate::config::{parse_number, Dictionary};
-use crate::decoders::DecoderPersistence;
 use crate::dsp::filter::{FilterInput, InputSpec};
 use crate::frontend::{create_source, FrontendConfig, Source};
 use crate::modes::{builtin_presets, load_presets, make_maddr, ChannelConfig, CHANNEL_KEYS};
 use crate::multicast::{parse_dest, set_multicast_all, split_iface_suffix, UdpReceiver, UdpSender};
 use crate::pipeline::{
-    spawn_channel, spawn_fft_worker, spawn_raw_decoder, spawn_reader, tune_source, ChannelEvent,
-    ChannelRequest, SharedInput, SourceCommand,
+    spawn_channel, spawn_fft_worker, spawn_reader, tune_source, ChannelEvent, ChannelRequest,
+    SharedInput, SourceCommand,
 };
-use crate::rawdecoders::RawDecoders;
 use crate::status::{encode_frontend_status, ChannelStatus, DemodType, FrontendStatus};
 use crate::util::power2dB;
 use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
@@ -203,8 +201,6 @@ pub struct Radiod {
     /// Next channel generation; see [`ChannelHandle::generation`].
     next_generation: u64,
     last_frontend_status: Instant,
-    raw_decoders: Option<RawDecoders>,
-    decoder_persistence: Option<Arc<DecoderPersistence>>,
     iface: Option<String>,
     fft_threads: usize,
     source_rate: f64,
@@ -247,7 +243,9 @@ impl Radiod {
         let mut cfg = cfg;
         // radio.c adds `[global] verbose` to the command-line count.
         cfg.verbose = cfg.verbose.saturating_add(
-            dict.get_int("global", "verbose", 0).max(0).min(u8::MAX as i64) as u8,
+            dict.get_int("global", "verbose", 0)
+                .max(0)
+                .min(u8::MAX as i64) as u8,
         );
         cfg.blocktime = blocktime;
         cfg.overlap = overlap;
@@ -413,8 +411,6 @@ impl Radiod {
             next_ssrc: 1,
             next_generation: 0,
             last_frontend_status: Instant::now(),
-            raw_decoders: None,
-            decoder_persistence: None,
             iface: None,
             fft_threads,
             source_rate: 0.0,
@@ -431,7 +427,6 @@ impl Radiod {
         };
         radiod.iface = radiod.frontend_cfg.iface.clone();
         radiod.source_rate = radiod.frontend.lock().unwrap().samprate;
-        radiod.raw_decoders = RawDecoders::new(&radiod.dict, "radiod")?;
         radiod.load_static_channels()?;
         // Pre-warm FFT plans for the shared input and every channel output.
         let mut sizes = vec![radiod.spec.points];
@@ -485,13 +480,6 @@ impl Radiod {
                 || sec.contains("preset")
                 || sec.contains("data");
             if !is_channel {
-                continue;
-            }
-            if sec
-                .get("decoder")
-                .map(crate::decoders::is_raw_mode)
-                .unwrap_or(false)
-            {
                 continue;
             }
             let presets = self.preset_table.clone();
@@ -582,15 +570,6 @@ impl Radiod {
         allocate_generation(&mut self.next_generation)
     }
 
-    fn ensure_decoder_persistence(&mut self) -> Arc<DecoderPersistence> {
-        if self.decoder_persistence.is_none() {
-            self.decoder_persistence = Some(Arc::new(DecoderPersistence::from_dictionary(
-                &self.dict, "radiod",
-            )));
-        }
-        self.decoder_persistence.clone().unwrap()
-    }
-
     fn add_channel(&mut self, cfg: ChannelConfig, ssrc: u32) -> Result<()> {
         let fe = self.frontend.lock().unwrap().clone();
         let mut rt = ChannelRuntime::new(
@@ -601,10 +580,6 @@ impl Radiod {
             &fe,
             self.iface.as_deref(),
         )?;
-        if rt.decoder.is_some() {
-            let persistence = self.ensure_decoder_persistence();
-            rt.set_decoder_persistence(persistence);
-        }
         let status = Arc::new(Mutex::new(rt.status(&fe)));
         let cfg = Arc::new(Mutex::new(rt.cfg.clone()));
         let generation = self.alloc_generation();
@@ -928,11 +903,8 @@ impl Radiod {
         }
         // modes.c quantises every preset `samprate`; re-check the front-end
         // ceiling afterwards in case the preset raised it.
-        cfg.samprate = crate::modes::round_samprate(
-            cfg.samprate,
-            self.cfg.blocktime,
-            self.cfg.overlap,
-        );
+        cfg.samprate =
+            crate::modes::round_samprate(cfg.samprate, self.cfg.blocktime, self.cfg.overlap);
         if cfg.samprate as f64 > fe_rate {
             cfg.samprate = template.samprate;
         }
@@ -955,10 +927,6 @@ impl Radiod {
             &fe,
             self.iface.as_deref(),
         )?;
-        if runtime.decoder.is_some() {
-            let persistence = self.ensure_decoder_persistence();
-            runtime.set_decoder_persistence(persistence);
-        }
         let status = Arc::new(Mutex::new(runtime.status(&fe)));
         let cfg = Arc::new(Mutex::new(runtime.cfg.clone()));
         let generation = self.alloc_generation();
@@ -1111,12 +1079,6 @@ impl Radiod {
             .ok_or_else(|| Error::other("input filter already started"))?;
         let (cmd_tx, cmd_rx) = unbounded();
         self.source_cmd_tx = Some(cmd_tx.clone());
-        let (raw_tx, raw_rx) = if self.raw_decoders.is_some() {
-            let (t, r) = unbounded();
-            (Some(t), Some(r))
-        } else {
-            (None, None)
-        };
         let (fft_tx, fft_rx) = if self.fft_threads > 0 {
             // Bound the number of in-flight jobs so a fast worker can never
             // lap a slow one and overwrite a ring slot still in use.
@@ -1135,7 +1097,6 @@ impl Radiod {
             self.frontend.clone(),
             self.running.clone(),
             cmd_rx,
-            raw_tx,
             fft_tx,
             pace,
             self.prio,
@@ -1154,17 +1115,6 @@ impl Radiod {
                 ));
             }
         }
-        let decoder_worker = if let (Some(rx), Some(decoders)) = (raw_rx, self.raw_decoders.take())
-        {
-            Some(spawn_raw_decoder(
-                decoders,
-                rx,
-                self.running.clone(),
-                self.cfg.verbose,
-            ))
-        } else {
-            None
-        };
         for i in 0..self.channels.len() {
             self.start_channel(i);
         }
@@ -1206,9 +1156,6 @@ impl Radiod {
             if self.last_frontend_status.elapsed() >= Duration::from_secs(1) {
                 self.last_frontend_status = Instant::now();
                 self.send_frontend_status(None);
-                if let Some(persistence) = &self.decoder_persistence {
-                    persistence.maybe_purge();
-                }
             }
         }
 
@@ -1220,9 +1167,6 @@ impl Radiod {
         }
         let _ = reader.join();
         for h in fft_workers {
-            let _ = h.join();
-        }
-        if let Some(h) = decoder_worker {
             let _ = h.join();
         }
         for ch in &mut self.channels {

@@ -9,7 +9,7 @@ use num_complex::Complex32;
 
 use crate::audio::{encode_pcm, LinearResampler, OpusEncoder};
 use crate::config::Dictionary;
-use crate::decoders::{channel_audio, Decode, DecoderPersistence, NativeDecoder};
+use crate::decoders::{channel_audio, Decode, NativeDecoder};
 use crate::demod::{Demod, DemodStats};
 use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::dsp::noise::estimate_noise_density_shifted;
@@ -634,8 +634,6 @@ pub struct ChannelRuntime {
     pub spectrum: SpectrumStatus,
     pub bin_bytes: Vec<u8>,
     pub decoder: Option<NativeDecoder>,
-    /// Shared SQLite persistence for this channel's native decoder results.
-    pub decoder_persistence: Option<Arc<DecoderPersistence>>,
     /// Tuning the foreground decoder's current slot belongs to.  A change in
     /// `freq`/`shift` (or a non-sweep retune) resets it so a slot never
     /// straddles two frequencies.
@@ -810,10 +808,8 @@ impl ChannelRuntime {
         // Build the decoder before taking over reused sockets: nothing after
         // the socket hand-off may fail, so the caller can always restore them.
         let decoder = match &cfg.decoder {
-            Some(mode) if !crate::decoders::is_raw_mode(mode) => {
-                Some(NativeDecoder::new(mode, audio_rate)?)
-            }
-            _ => None,
+            Some(mode) => Some(NativeDecoder::new(mode, audio_rate)?),
+            None => None,
         };
         let dest = cfg.dest;
         // `data = group,iface` overrides the global output interface for this
@@ -896,7 +892,6 @@ impl ChannelRuntime {
             bin_bytes: Vec::new(),
             decoder,
             last_decodes: Vec::new(),
-            decoder_persistence: None,
             decoder_freq: f64::NAN,
             decoder_shift: f64::NAN,
             decoder_tuned: f64::NAN,
@@ -904,12 +899,6 @@ impl ChannelRuntime {
             frontend_description: frontend.description.clone(),
             cfg,
         })
-    }
-
-    /// Attach the shared foreground-decoder store.  Called by `radiod` after
-    /// construction so `ChannelRuntime::new` stays usable in tests/tools.
-    pub fn set_decoder_persistence(&mut self, persistence: Arc<DecoderPersistence>) {
-        self.decoder_persistence = Some(persistence);
     }
 
     /// Drop the foreground decoder's partially accumulated slot and re-align
@@ -1094,9 +1083,6 @@ impl ChannelRuntime {
                     "{} {} {:7.1} Hz {:5.1} dB dt {:+.2} {}",
                     self.cfg.name, d.mode, d.freq_hz, d.snr_db, d.dt_sec, d.text
                 );
-                if let Some(persistence) = &self.decoder_persistence {
-                    persistence.persist(&self.cfg.name, self.cfg.freq, &d);
-                }
                 self.last_decodes.push(d);
             }
             if self.last_decodes.len() > 64 {
@@ -1290,8 +1276,7 @@ impl ChannelRuntime {
             if self.opus.is_some() {
                 // Opus packets must use a legal frame size (rtp.c includes
                 // the 80/100 ms sizes used by newer libopus releases).
-                const OPUS_FRAMES: [usize; 9] =
-                    [120, 240, 480, 960, 1920, 2880, 3840, 4800, 5760];
+                const OPUS_FRAMES: [usize; 9] = [120, 240, 480, 960, 1920, 2880, 3840, 4800, 5760];
                 chunk = OPUS_FRAMES
                     .iter()
                     .rev()
@@ -1986,9 +1971,6 @@ impl ChannelRuntime {
             }
         };
         let mut fresh = fresh;
-        // The foreground decoder is rebuilt for the new demodulator/rate, but
-        // the SQLite persistence handle is shared and must survive a restart.
-        fresh.decoder_persistence = self.decoder_persistence.clone();
         // Keep RTP sequence/timestamp continuous across a demod restart.
         fresh.rtp.seq = self.rtp.seq;
         fresh.rtp.timestamp = self.rtp.timestamp;
@@ -2016,7 +1998,6 @@ impl ChannelRuntime {
         self.opus_channels = fresh.opus_channels;
         self.rtp = fresh.rtp;
         self.payload_type = fresh.payload_type;
-        self.decoder_persistence = fresh.decoder_persistence;
         self.source_socket = fresh.source_socket;
         // Adopt the normalized configuration (sample-rate clamp, spectrum
         // band, forced ISB stereo/filter2, absolute status interval).
@@ -2552,42 +2533,6 @@ mod stream_tests {
         // again instead of allocating another PT for the same format.
         let third = runtime_with(f32_cfg);
         assert_eq!(third.payload_type, pt);
-    }
-
-    /// Attach a foreground decoder and prove a restart keeps its shared
-    /// SQLite handle (the decoder itself is rebuilt with the runtime).
-    #[test]
-    fn rebuild_preserves_decoder_persistence() {
-        use serverrs::decoders::store::DecoderStore;
-        let path = std::env::temp_dir().join(format!(
-            "ka9q-channel-persistence-{}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let store = DecoderStore::open(&path);
-        let persistence = Arc::new(DecoderPersistence::new(store, "test", 0, Vec::new()));
-
-        let mut cfg = ChannelConfig::default();
-        cfg.demod = DemodType::Linear;
-        cfg.decoder = Some("ft8".into());
-        let mut rt = runtime_with(cfg);
-        assert!(rt.decoder.is_some());
-        rt.set_decoder_persistence(persistence.clone());
-        assert!(Arc::ptr_eq(
-            rt.decoder_persistence.as_ref().unwrap(),
-            &persistence
-        ));
-
-        rt.rebuild(&test_spec(), 0.02, &test_frontend(), None)
-            .unwrap();
-
-        assert!(rt.decoder.is_some(), "decoder rebuilt with the channel");
-        let kept = rt.decoder_persistence.as_ref().expect("persistence kept");
-        assert!(Arc::ptr_eq(kept, &persistence));
-        let _ = std::fs::remove_file(&path);
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 
     fn decoder_runtime() -> ChannelRuntime {

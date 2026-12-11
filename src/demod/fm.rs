@@ -319,8 +319,7 @@ impl FmDemod {
                     // expected number of tone cycles, and mute on a jump of
                     // more than 0.1 half-cycle.
                     let p = cargpif(c) / 2.0;
-                    self.old_pl_phase +=
-                        self.tone_freq * self.tone_count as f32 / self.fs as f32;
+                    self.old_pl_phase += self.tone_freq * self.tone_count as f32 / self.fs as f32;
                     let mut np = 2.0 * (p - self.old_pl_phase).fract();
                     self.old_pl_phase = p;
                     if np < -1.0 {

@@ -92,12 +92,7 @@ struct Encoded {
 }
 
 impl Session {
-    fn new(
-        ssrc: u32,
-        rate: u32,
-        channels: u8,
-        params: EncoderParams,
-    ) -> Result<Self, String> {
+    fn new(ssrc: u32, rate: u32, channels: u8, params: EncoderParams) -> Result<Self, String> {
         let channels = opus_channels(channels);
         let encoder = OpusEncoder::new(
             OPUS_RATE,
@@ -271,14 +266,10 @@ fn main() {
                 params.bitrate = need().parse().unwrap_or(params.bitrate)
             }
             "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
-            "-p" | "--tos" | "--iptos" | "--ip-tos" => {
-                tos = need().parse().unwrap_or(tos)
-            }
+            "-p" | "--tos" | "--iptos" | "--ip-tos" => tos = need().parse().unwrap_or(tos),
             "-f" | "--fec" => params.fec = true,
             "-x" | "--discontinuous" => params.dtx = true,
-            "-l" | "--lowdelay" | "--low-delay" => {
-                params.application = opus::Application::LowDelay
-            }
+            "-l" | "--lowdelay" | "--low-delay" => params.application = opus::Application::LowDelay,
             "-s" | "--voice" | "--speech" => params.application = opus::Application::Voip,
             "-B" | "--blocktime" | "--block-time" => {
                 params.block_ms = need().parse().unwrap_or(params.block_ms)
@@ -320,10 +311,7 @@ fn main() {
     });
     // C copies every input status beacon to the output group's status port,
     // so consumers of the transcoded stream learn its SSRC/metadata.
-    let status_dest = SocketAddr::new(
-        out_dest.ip(),
-        ka9q_radio::DEFAULT_STAT_PORT,
-    );
+    let status_dest = SocketAddr::new(out_dest.ip(), ka9q_radio::DEFAULT_STAT_PORT);
     let status_sender = UdpSender::new(status_dest, ttl, true, iface.as_deref()).ok();
     // `opusd.c` advertises the output as `_opus._udp` when `--name` is given.
     let _avahi = name.as_deref().and_then(|n| {

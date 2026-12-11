@@ -293,8 +293,7 @@ impl WfmDemod {
             let count = self.mono.filter.block_len.min(mono_buf.len());
             // wfm.c uses the average pilot power to decide mono vs stereo.
             let pilot_power = if self.stereo_enable && count > 0 {
-                let p =
-                    pilot_buf[..count].iter().map(|z| z.norm_sqr()).sum::<f32>() / count as f32;
+                let p = pilot_buf[..count].iter().map(|z| z.norm_sqr()).sum::<f32>() / count as f32;
                 // wfm.c publishes the pilot-filter power as test point TP1.
                 self.stats.tp1 = p;
                 p

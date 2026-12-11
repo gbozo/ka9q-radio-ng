@@ -2,4 +2,3 @@
 *.wav
 *.raw
 fft.log
-decoders.sqlite

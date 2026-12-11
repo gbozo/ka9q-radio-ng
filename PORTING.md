@@ -38,7 +38,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `rtl_tcp` (not upstream) | `src/frontend/rtl_tcp.rs` |
 | `rtlsdr.c` | `src/frontend/librtlsdr.rs` (runtime `dlopen`) |
 | `soapy.c` | `src/frontend/soapy.rs` (runtime `dlopen`) |
-| `airspy*.c`, `hackrf.c`, `hydrasdr.c`, `bladerf.c`, `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | Native drivers reused from `serverrs` via `frontend/native.rs`; BladeRF/Funcube still fall back to SoapySDR |
+| `airspy*.c`, `hackrf.c`, `hydrasdr.c`, `bladerf.c`, `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
 
 ## User programs
 
@@ -93,17 +93,16 @@ Everything on the wire is intentionally compatible:
 2. **Wideband spectrum algorithm.**  Implemented: `SPECT_DEMOD`/
    `SPECT2_DEMOD` read the shared front-end FFT directly (`SpectrumDemod::
    process_input`) and report a full-span bin vector.
-3. **Native vendor drivers.**  Implemented for RTL-SDR, Airspy, Airspy HF+,
-   HackRF, HydraSDR, ELAD, RX-888, Pluto, SDRplay, Lime and Fobos by reusing
-   the pure-Rust drivers from the `serverrs` crate (`frontend/native.rs`).
-   BladeRF and Funcube still use the SoapySDR path.
+3. **Vendor drivers.**  RTL-SDR uses `librtlsdr` via `dlopen`; Airspy,
+   Airspy HF+, HackRF, HydraSDR, ELAD, RX-888, Pluto, SDRplay, Lime, Fobos,
+   BladeRF and Funcube use SoapySDR via `dlopen`.  The vendored `serverrs`
+   native drivers have been removed.
 4. **Aux decoders.**  APRS/AX.25 and Bell 202 AFSK are native (`ax25.rs`,
    `afsk.rs`, `packetd`, `aprs`, `aprsfeed`).  The WSJT family is native via
    `decoderd` and `mfsk-core`, and `radiod` can run a decoder on any channel
-   with `decoder = ft8` (etc.).  ADS-B/AIS/VDL2/HFDL/ISM/NAVTEX/SSTV/WEFAX
-   are native workers (`rawdecoders.rs`) fed from the raw front-end stream;
-   results are persisted in `decoder-db` and published as JSON on
-   `decoder-data`.
+   with `decoder = ft8` (etc.).  There are no ADS-B/AIS/VDL2/HFDL/ISM/NAVTEX/
+   SSTV/WEFAX workers and no SQLite decoder persistence; those came from the
+   removed `serverrs` tree.
 5. **FFTW wisdom parity.**  Implemented as a rustfft plan cache keyed by FFT
    size, with `prewarm()` and `prewarm_from_file()` reading `cfN` lines from a
    wisdom file.  `radiod` pre-warms the shared input and every channel output
