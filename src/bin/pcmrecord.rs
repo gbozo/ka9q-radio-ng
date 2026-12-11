@@ -496,6 +496,8 @@ impl Session {
         let ext = match self.format {
             RecordFormat::Raw => "raw",
             RecordFormat::Ogg => "opus",
+            // C uses ".f16" for its nonstandard binary16 WAV.
+            RecordFormat::Wav if self.wav_format == WavSampleFormat::F16 => "f16",
             RecordFormat::Wav => "wav",
         };
         let path = build_path(

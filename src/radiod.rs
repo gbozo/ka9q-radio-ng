@@ -206,7 +206,6 @@ pub struct Radiod {
     raw_decoders: Option<RawDecoders>,
     decoder_persistence: Option<Arc<DecoderPersistence>>,
     iface: Option<String>,
-    dns: bool,
     fft_threads: usize,
     source_rate: f64,
     source_cmd_tx: Option<Sender<SourceCommand>>,
@@ -246,6 +245,10 @@ impl Radiod {
             .unwrap_or(cfg.overlap)
             .max(2);
         let mut cfg = cfg;
+        // radio.c adds `[global] verbose` to the command-line count.
+        cfg.verbose = cfg.verbose.saturating_add(
+            dict.get_int("global", "verbose", 0).max(0).min(u8::MAX as i64) as u8,
+        );
         cfg.blocktime = blocktime;
         cfg.overlap = overlap;
 
@@ -324,6 +327,7 @@ impl Radiod {
             template.apply_section(&preset_table, mode, blocktime);
         }
         template.apply_section(&dict, "global", blocktime);
+        template.use_dns = dns;
         template.freq = frontend.frequency;
 
         let fft_threads = dict
@@ -370,7 +374,6 @@ impl Radiod {
             cfg,
             dict,
             preset_table,
-            dns,
             source: Some(source),
             input: Some(input),
             spec,
@@ -519,7 +522,7 @@ impl Radiod {
                 if c.data.is_none() {
                     c.data = section_data.clone();
                 }
-                c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
+                c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, c.use_dns);
                 let ssrc = self.alloc_ssrc(c.freq);
                 self.add_channel(c, ssrc)?;
                 count += 1;
@@ -534,7 +537,7 @@ impl Radiod {
             c.high = 5000.0;
             c.samprate = 12_000;
             c.data = Some("default.local".into());
-            c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
+            c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, c.use_dns);
             let ssrc = self.alloc_ssrc(c.freq);
             self.add_channel(c, ssrc)?;
         }
@@ -923,7 +926,7 @@ impl Radiod {
             if cfg.data.is_none() {
                 cfg.data = Some(format!("ssrc-{ssrc:08x}.local"));
             }
-            cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
+            cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, cfg.use_dns);
         }
         let fe = self.frontend.lock().unwrap().clone();
         let mut runtime = ChannelRuntime::new(

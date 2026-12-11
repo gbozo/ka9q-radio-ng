@@ -145,13 +145,20 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                 cmds.push(ChannelCommand::SetSamprate(t.as_u32()));
             }
             StatusType::OUTPUT_CHANNELS => {
-                poll_only = false;
-                cmds.push(ChannelCommand::SetChannels(t.as_u8().clamp(1, 2)));
+                // C ignores anything other than 1 or 2.
+                let n = t.as_u8();
+                if n == 1 || n == 2 {
+                    poll_only = false;
+                    cmds.push(ChannelCommand::SetChannels(n));
+                }
             }
             StatusType::OUTPUT_ENCODING => {
                 poll_only = false;
+                // radio_status.c rejects AX25 and the reserved/unused codes.
                 if let Some(e) = Encoding::from_wire(t.as_i32()) {
-                    cmds.push(ChannelCommand::SetEncoding(e));
+                    if !matches!(e, Encoding::Ax25 | Encoding::Unused) {
+                        cmds.push(ChannelCommand::SetEncoding(e));
+                    }
                 }
             }
             StatusType::DEMOD_TYPE => {
@@ -168,7 +175,7 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::KAISER_BETA => {
                 poll_only = false;
-                let k = t.as_f32();
+                let k = t.as_f32().abs();
                 cmds.push(ChannelCommand::SetFilter {
                     low: 0.0,
                     high: 0.0,
@@ -1786,10 +1793,14 @@ impl ChannelRuntime {
                 }
             }
             ChannelCommand::SetMaxDelay(v) => {
-                self.cfg.buffer = v.clamp(0, 12);
+                // radio_status.c takes the absolute value and rejects >12.
+                let v = v.abs();
+                if v <= 12 {
+                    self.cfg.buffer = v;
+                }
             }
             ChannelCommand::SetFilter2(v) => {
-                self.cfg.filter2 = v.clamp(0, 10);
+                self.cfg.filter2 = v.abs();
                 return true;
             }
             ChannelCommand::SetFilter2Kaiser(v) => {
@@ -1837,12 +1848,30 @@ impl ChannelRuntime {
                 if let Some(x) = dtx {
                     self.cfg.opus_dtx = x;
                 }
-                // setup_opus() re-reads the encoder settings; rebuilding just
-                // the encoder chain keeps the filters and sockets intact.
                 if matches!(self.cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
-                    if let Err(e) = self.rebuild_output_encoder(self.output_channels) {
-                        self.errors += 1;
-                        eprintln!("channel {:08x} encoder rebuild: {e}", self.ssrc);
+                    if application.is_some() {
+                        // Only OPUS_APPLICATION destroys the encoder in C;
+                        // the other fields are re-applied in place.
+                        if let Err(e) = self.rebuild_output_encoder(self.output_channels) {
+                            self.errors += 1;
+                            eprintln!("channel {:08x} encoder rebuild: {e}", self.ssrc);
+                        }
+                    } else if let Some(enc) = &mut self.opus {
+                        let result = if let Some(x) = bitrate {
+                            enc.set_bitrate(x)
+                        } else if let Some(x) = bandwidth {
+                            enc.set_bandwidth_code(x)
+                        } else if let Some(x) = fec {
+                            enc.set_fec(x != 0)
+                        } else if let Some(x) = dtx {
+                            enc.set_dtx(x)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(e) = result {
+                            self.errors += 1;
+                            eprintln!("channel {:08x} opus update: {e}", self.ssrc);
+                        }
                     }
                 }
             }

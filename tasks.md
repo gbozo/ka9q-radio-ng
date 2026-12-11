@@ -65,6 +65,13 @@ following verified divergences were fixed:
   the first-tune phase adjustment uses C's deliberate initial `bin_shift`
   instead of skipping it; Opus may emit 80/100 ms packets; and `pacing` now
   sleeps 1 ms between packets as `audio.c` does.
+- **Command/live-update parity (fifth wave).** Per-section `dns` now overrides
+  the global setting and per-section `prio` is honoured; `[global] verbose`
+  adds to the CLI count; command decoders take absolute values/reject bad
+  `maxdelay`, `filter2`, `kaiser-beta` and `output_channels` values like C;
+  Opus bitrate/bandwidth/FEC/DTX changes update the encoder in place (only an
+  application change rebuilds it); `control --list` sorts by destination,
+  frequency and SSRC; F16 recordings use the `.f16` extension.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking

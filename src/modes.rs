@@ -450,6 +450,9 @@ impl ChannelConfig {
     ) -> Self {
         let mut cfg = base.clone();
         cfg.name = section.to_string();
+        // Section `dns` overrides the global setting (modes.c stores
+        // `chan->use_dns` from the section with the global value as default).
+        cfg.use_dns = dict.get_bool("global", "dns", cfg.use_dns);
         // `process_section()` in radio.c only looks for a preset in *this*
         // section.  If there is none, the caller's template already carries
         // the global preset and any [global] overrides, so re-applying the

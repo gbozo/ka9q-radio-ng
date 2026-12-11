@@ -491,6 +491,13 @@ pub fn spawn_channel(
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
+    // A section may opt into a specific real-time priority; otherwise the
+    // global `[global] prio` applies (C calls `realtime(chan->prio)`).
+    let prio = if runtime.cfg.prio != 0 {
+        runtime.cfg.prio
+    } else {
+        prio
+    };
     // `[global] status` keeps whatever port the configuration named: C sends
     // front-end and poll-reply metadata to `Frontend.metadata_dest_socket`
     // verbatim.  Only per-channel beacons use `data-group:5006`, which the

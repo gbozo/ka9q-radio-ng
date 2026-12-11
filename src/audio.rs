@@ -885,6 +885,40 @@ impl OpusEncoder {
             .map_err(|e| Error::other(format!("opus reset: {e}")))
     }
 
+    /// Live encoder updates (no state reset), matching the fields C changes
+    /// without rebuilding `setup_opus()`.
+    pub fn set_bitrate(&mut self, bits_per_sec: i32) -> Result<()> {
+        self.inner
+            .set_bitrate(opus::Bitrate::Bits(bits_per_sec.max(0)))
+            .map_err(|e| Error::other(format!("opus bitrate: {e}")))
+    }
+
+    pub fn set_fec(&mut self, on: bool) -> Result<()> {
+        self.inner
+            .set_inband_fec(on)
+            .map_err(|e| Error::other(format!("opus fec: {e}")))
+    }
+
+    pub fn set_dtx(&mut self, on: bool) -> Result<()> {
+        self.inner
+            .set_dtx(on)
+            .map_err(|e| Error::other(format!("opus dtx: {e}")))
+    }
+
+    /// Set the bandwidth from ka9q's `OPUS_BANDWIDTH` code.
+    pub fn set_bandwidth_code(&mut self, code: i32) -> Result<()> {
+        let bw = match code {
+            1101 => opus::Bandwidth::Narrowband,
+            1102 => opus::Bandwidth::Mediumband,
+            1103 => opus::Bandwidth::Wideband,
+            1104 => opus::Bandwidth::Superwideband,
+            _ => opus::Bandwidth::Fullband,
+        };
+        self.inner
+            .set_bandwidth(bw)
+            .map_err(|e| Error::other(format!("opus bandwidth: {e}")))
+    }
+
     pub fn encode(&mut self, samples: &[f32], out: &mut Vec<u8>) -> Result<()> {
         out.resize(4000, 0);
         let n = self

@@ -306,20 +306,28 @@ impl ControlClient {
     }
 
     pub fn set_spectrum_overlap(&self, ssrc: u32, overlap: f32) -> Result<()> {
+        // control.c only rejects values >= 1; it does not clamp to 0.95.
+        if !overlap.is_finite() || !(0.0..1.0).contains(&overlap) {
+            return Ok(());
+        }
         self.send_raw(ssrc, 0, |e| {
-            e.float(StatusType::SPECTRUM_OVERLAP, overlap.clamp(0.0, 0.95));
+            e.float(StatusType::SPECTRUM_OVERLAP, overlap);
         })
     }
 
     pub fn set_filter2(&self, ssrc: u32, blocks: i32) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
-            e.int(StatusType::FILTER2, blocks.abs().min(10) as i64);
+            e.int(StatusType::FILTER2, blocks.abs() as i64);
         })
     }
 
     pub fn set_maxdelay(&self, ssrc: u32, frames: i32) -> Result<()> {
+        // C rejects delays above 12 rather than clamping them.
+        if frames.unsigned_abs() > 12 {
+            return Ok(());
+        }
         self.send_raw(ssrc, 0, |e| {
-            e.int32(StatusType::MAXDELAY, frames.unsigned_abs().min(12));
+            e.int32(StatusType::MAXDELAY, frames.unsigned_abs());
         })
     }
 

@@ -445,7 +445,15 @@ fn run(
         client.poll_all(args.tag)?;
         let _ = client.wait(Duration::from_millis(800));
         print_frontend(&client.frontend);
-        for c in client.channels.values() {
+        // control.c `chan_compare()`: destination, then frequency, then SSRC.
+        let mut channels: Vec<_> = client.channels.values().collect();
+        channels.sort_by(|a, b| {
+            a.output_dest
+                .cmp(&b.output_dest)
+                .then(a.tune_freq.total_cmp(&b.tune_freq))
+                .then(a.ssrc.cmp(&b.ssrc))
+        });
+        for c in channels {
             print_channel(c);
         }
         return Ok(());
