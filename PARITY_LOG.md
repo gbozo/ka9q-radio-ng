@@ -199,10 +199,10 @@ Remaining accepted gaps:
 4. RTP reordering is now bounded per SSRC (80 ms hold, 64-packet window);
    the remaining receiver gap is stream-specific behaviour that C's monitor
    derives from its PortAudio clock.
-5. pcmrecord splits WAV/Raw at segment budgets and writes C's extended S16
-   `fmt`/`fact` chunks; Ogg OpusHead pre-skip/vendor are aligned.  Remaining
-   Ogg differences: comment tag text/EOS packet structure and restarting the
-   logical stream on retune.
+5. pcmrecord splits WAV/Raw at segment budgets, writes C's extended S16
+   `fmt`/`fact` chunks, uses C's EOS silence packet and restarts the Ogg
+   logical stream on retune.  Remaining Ogg difference is exact comment tag
+   text/numbering.
 6. monitor CLI names/semantics, PortAudio-style clocked mixing, control/powers/
    metadump P3 CLI details, and `aprs` (Rust AFSK/APRS vs C rotator/az-el
    tool).  pcmrecord timeout/reacquire/length/SSRC edge cases now match C.

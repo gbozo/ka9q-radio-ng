@@ -132,6 +132,8 @@ struct MixSession {
 struct RawMixer {
     rate: u32,
     channels: usize,
+    /// Minimum frames buffered before mixing, from C `-p/--playout`.
+    playout_frames: usize,
     sessions: HashMap<u32, MixSession>,
 }
 
@@ -140,8 +142,17 @@ impl RawMixer {
         Self {
             rate: rate.max(1),
             channels: channels.max(1) as usize,
+            playout_frames: 0,
             sessions: HashMap::new(),
         }
+    }
+
+    fn set_playout_ms(&mut self, ms: f64) {
+        self.playout_frames = if ms > 0.0 {
+            (ms / 1000.0 * self.rate as f64).round() as usize * self.channels
+        } else {
+            0
+        };
     }
 
     /// Convert one packet to the output format, add any lost-frame silence
@@ -199,10 +210,11 @@ impl RawMixer {
             .map(|s| s.pending.len() / out_ch)
             .min()
             .unwrap_or(0);
-        let samples = frames * out_ch;
-        if samples == 0 {
+        let need = (self.playout_frames / out_ch).max(1);
+        if frames < need {
             return Vec::new();
         }
+        let samples = frames * out_ch;
         let mut mixed = vec![0.0f32; samples];
         for session in self.sessions.values_mut() {
             let take = samples.min(session.pending.len());
@@ -285,6 +297,9 @@ fn main() {
     let mut config: Option<PathBuf> = None;
     let mut show_status = false;
     let mut ssrc_filter: Option<u32> = None;
+    let mut gain = 1.0f32;
+    let mut playout_ms = 0.0f64;
+    let mut audio_device: Option<String> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -332,6 +347,31 @@ fn main() {
             "--duration" => duration = Some(need(&mut it).parse::<f64>().unwrap_or(0.0)),
             "--packets" => max_packets = need(&mut it).parse().ok(),
             "--show-status" => show_status = true,
+            "-f" | "--config" => config = Some(PathBuf::from(need(&mut it))),
+            "-g" | "--gain" => {
+                let db = need(&mut it).parse::<f32>().unwrap_or(0.0);
+                gain = 10f32.powf(db / 20.0);
+            }
+            "-p" | "--playout" => playout_ms = need(&mut it).parse::<f64>().unwrap_or(0.0),
+            "-r" | "--samprate" => rate = need(&mut it).parse().unwrap_or(rate),
+            "-u" | "--update" => show_status = true,
+            "-q" | "--quiet" => show_status = false,
+            "-v" | "--verbose" => show_status = true,
+            "-R" | "--device" => audio_device = Some(need(&mut it)),
+            "-L" | "--list-audio" => {
+                eprintln!("monitor: no built-in audio backend; use -R DEVICE (aplay) or --exec");
+                exit(0);
+            }
+            // Accepted for C compatibility; raw playback has no analog gain
+            // stage or block-size control in this port.
+            "-S" | "--autosort" | "-n" | "--notch" => {}
+            "-b" | "--blocksize" => {
+                let _ = need(&mut it);
+            }
+            "-C" | "--center" => {}
+            "-P" | "--pipe" => {
+                let _ = need(&mut it);
+            }
             _ if a.starts_with('-') => {
                 eprintln!("unknown option {a}");
                 usage();
@@ -354,6 +394,18 @@ fn main() {
                     data = Some(v.to_string());
                 }
             }
+        }
+    }
+    if exec.is_none() && !stdout {
+        if let Some(device) = &audio_device {
+            let dev = if device.is_empty() {
+                String::new()
+            } else {
+                format!("-D {device}")
+            };
+            exec = Some(format!(
+                "aplay -q {dev} -f S16_LE -r {rate} -c {channels} -t raw"
+            ));
         }
     }
     let status_dest = status
@@ -426,11 +478,15 @@ fn main() {
     let mut announced = false;
     let raw_sink = stdout || exec.is_some();
     let mut mixer = if raw_sink {
-        Some(RawMixer::new(rate, channels))
+        let mut m = RawMixer::new(rate, channels);
+        m.set_playout_ms(playout_ms);
+        Some(m)
     } else {
         None
     };
     let mut last_report = Instant::now();
+    let mut paced_frames = 0u64;
+    let paced_start = Instant::now();
     loop {
         if shutdown_requested() {
             break;
@@ -461,9 +517,27 @@ fn main() {
                     }
                     packets += 1;
                     bytes += pkt.payload_len as u64;
-                    let mixed = mixer.as_mut().unwrap().push(&pkt);
-                    if !mixed.is_empty() && sink.write(&mixed, rate, channels).is_err() {
-                        break;
+                    let mut mixed = mixer.as_mut().unwrap().push(&pkt);
+                    if gain != 1.0 {
+                        for s in &mut mixed {
+                            *s *= gain;
+                        }
+                    }
+                    if !mixed.is_empty() {
+                        // Clock the raw/exec output like C's PortAudio
+                        // callback instead of dumping bursts as packets
+                        // arrive.
+                        paced_frames += (mixed.len() / channels.max(1) as usize) as u64;
+                        let due = paced_start
+                            + Duration::from_nanos(
+                                paced_frames * 1_000_000_000 / rate.max(1) as u64,
+                            );
+                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                        if sink.write(&mixed, rate, channels).is_err() {
+                            break;
+                        }
                     }
                 } else {
                     // A data group can carry several channels; latch one SSRC

@@ -23,6 +23,7 @@ programs:
 | `tune` | One-shot frequency change |
 | `fft-gen` | Plan/benchmark FFT sizes used by the filters |
 | `sig_gen` | Standalone synthetic IQ generator |
+| `cwd` | FIFO-driven CW/Morse generator |
 | `ctcss` | CTCSS tone generator/detector and tone table |
 | `packetd` | Decode 1200 baud AFSK AX.25 from PCM and re-multicast frames |
 | `aprs` | Decode APRS from PCM and optionally feed APRS-IS |

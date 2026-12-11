@@ -556,6 +556,68 @@ impl Session {
         }
     }
 
+    fn ogg_options(&self, start_ns: i64) -> OggOpusOptions {
+        let mut options = OggOpusOptions::new(ogg_serial(self.ssrc, self.segment), self.channels);
+        // C pcmrecord always publishes 48 kHz input with 312 samples of
+        // encoder pre-skip, regardless of the channel rate.
+        options.pre_skip = 312;
+        options.input_rate = 48_000;
+        options.vendor = "KA9Q-radio".into();
+        options
+            .comments
+            .push(format!("KA9Q_SSRC={:08x}", self.ssrc));
+        if self.center_hz > 0 {
+            options
+                .comments
+                .push(format!("KA9Q_CENTER_HZ={}", self.center_hz));
+        }
+        if !self.demod.is_empty() {
+            options.comments.push(format!("KA9Q_DEMOD={}", self.demod));
+        }
+        // C pcmrecord emits human-readable Ogg tags in addition to the SDR
+        // Console `auxi` chunk used by WAV recordings.
+        if let Some(utc) = utc_parts(start_ns, false) {
+            let millis = (start_ns.rem_euclid(1_000_000_000) / 1_000_000) as u32;
+            let date = format!("{:04}-{:02}-{:02}", utc.year, utc.mon, utc.day);
+            let time = format!(
+                "{:02}:{:02}:{:02}.{:03} UTC",
+                utc.hour, utc.min, utc.sec, millis
+            );
+            options.comments.push(format!(
+                "TITLE={} ssrc {}: {:.3} Hz {}, {} {}",
+                self.description, self.ssrc, self.freq_hz, self.demod, date, time
+            ));
+            options.comments.push(format!("TIME={time}"));
+            options.comments.push(format!("DATE={date}"));
+            options
+                .comments
+                .push(format!("DESCRIPTION={}", self.description));
+            options.comments.push(format!("SSRC={}", self.ssrc));
+            options
+                .comments
+                .push(format!("FREQUENCY={:.3}", self.freq_hz));
+            options.comments.push(format!("DEMOD={}", self.demod));
+        }
+        options
+    }
+
+    /// C ends the current Ogg logical stream and starts a new one with fresh
+    /// tags when the channel retunes.
+    fn restart_ogg(&mut self) -> io::Result<()> {
+        if self.format != RecordFormat::Ogg {
+            return Ok(());
+        }
+        if let Some(FileSink::Ogg { writer }) = self.sink.take() {
+            let file = writer.finish()?;
+            let options = self.ogg_options(ka9q_radio::util::unix_time_ns() as i64);
+            self.sink = Some(FileSink::Ogg {
+                writer: OggOpusWriter::new(file, options)?,
+            });
+            self.rtp_end_timestamp = None;
+        }
+        Ok(())
+    }
+
     fn is_opus(&self) -> bool {
         matches!(self.encoding, Encoding::Opus | Encoding::OpusVoip)
     }
@@ -608,53 +670,12 @@ impl Session {
                 file: File::create(&write_path)?,
                 bytes: 0,
             },
-            RecordFormat::Ogg => {
-                let mut options =
-                    OggOpusOptions::new(ogg_serial(self.ssrc, self.segment), self.channels);
-                // C pcmrecord always publishes 48 kHz input with 312 samples
-                // of encoder pre-skip, regardless of the channel rate.
-                options.pre_skip = 312;
-                options.input_rate = 48_000;
-                options.vendor = "KA9Q-radio".into();
-                options
-                    .comments
-                    .push(format!("KA9Q_SSRC={:08x}", self.ssrc));
-                if self.center_hz > 0 {
-                    options
-                        .comments
-                        .push(format!("KA9Q_CENTER_HZ={}", self.center_hz));
-                }
-                if !self.demod.is_empty() {
-                    options.comments.push(format!("KA9Q_DEMOD={}", self.demod));
-                }
-                // C pcmrecord emits human-readable Ogg tags in addition to
-                // the SDR Console `auxi` chunk used by WAV recordings.
-                if let Some(utc) = utc_parts(self.start_ns, false) {
-                    let millis = (self.start_ns.rem_euclid(1_000_000_000) / 1_000_000) as u32;
-                    let date = format!("{:04}-{:02}-{:02}", utc.year, utc.mon, utc.day);
-                    let time = format!(
-                        "{:02}:{:02}:{:02}.{:03} UTC",
-                        utc.hour, utc.min, utc.sec, millis
-                    );
-                    options.comments.push(format!(
-                        "TITLE={} ssrc {}: {:.3} Hz {}, {} {}",
-                        self.description, self.ssrc, self.freq_hz, self.demod, date, time
-                    ));
-                    options.comments.push(format!("TIME={time}"));
-                    options.comments.push(format!("DATE={date}"));
-                    options
-                        .comments
-                        .push(format!("DESCRIPTION={}", self.description));
-                    options.comments.push(format!("SSRC={}", self.ssrc));
-                    options
-                        .comments
-                        .push(format!("FREQUENCY={:.3}", self.freq_hz));
-                    options.comments.push(format!("DEMOD={}", self.demod));
-                }
-                FileSink::Ogg {
-                    writer: OggOpusWriter::new(File::create(&write_path)?, options)?,
-                }
-            }
+            RecordFormat::Ogg => FileSink::Ogg {
+                writer: OggOpusWriter::new(
+                    File::create(&write_path)?,
+                    self.ogg_options(self.start_ns),
+                )?,
+            },
             RecordFormat::Wav => FileSink::Wav(WavWriter::create_with_auxi_at_format(
                 &write_path,
                 self.channels as u16,
@@ -1031,11 +1052,19 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                     s
                 });
                 if let Some(st) = &status {
+                    let retuned = st.tune_freq > 0.0
+                        && session.freq_hz > 0.0
+                        && st.tune_freq != session.freq_hz;
                     session.freq_hz = st.tune_freq;
                     session.demod = st.demod_type.name().to_string();
                     session.description = description;
                     session.filter_low = st.filter_low;
                     session.filter_high = st.filter_high;
+                    if retuned {
+                        if let Err(e) = session.restart_ogg() {
+                            eprintln!("pcmrecord: restarting Ogg stream: {e}");
+                        }
+                    }
                 }
                 let center = opts
                     .center_override
@@ -1780,6 +1809,30 @@ mod tests {
     }
 
     #[test]
+    fn ogg_retune_starts_a_new_logical_stream() {
+        let path = temp_output("retune.opus");
+        let opts = options(path.clone());
+        let first = opus_packet(0, 1, 0);
+        let mut session = Session::new(&first, &opts, None, 0);
+        session.write(&first, &opts, 0).unwrap();
+        session.freq_hz = 14_074_000.0;
+        session.restart_ogg().unwrap();
+        let second = opus_packet(960, 2, 0);
+        session.write(&second, &opts, 0).unwrap();
+        session.close_segment(false, &opts).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let (packets, _) = ogg_packets(&data);
+        assert_eq!(
+            packets
+                .iter()
+                .filter(|p| p.starts_with(b"OpusHead"))
+                .count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn ogg_timestamp_gap_is_padded_with_standard_silence() {
         let path = temp_output("gap.opus");
         let opts = options(path.clone());
@@ -1802,7 +1855,8 @@ mod tests {
         // 480 missing samples are one 10 ms silence packet.
         assert_eq!(packets[3], vec![0xf0, 0xff, 0xfe]);
         assert_eq!(packets[4], vec![0xf8, 0xff, 0xfe]);
-        assert_eq!(packets.len(), 5);
+        assert_eq!(packets[5], vec![0xf8, 0xff, 0xfe]); // EOS silence
+        assert_eq!(packets.len(), 6);
         assert_eq!(granule, 960 + 480 + 960);
         assert_eq!(frames, 960 + 480 + 960);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1842,7 +1896,7 @@ mod tests {
 
         let data = std::fs::read(&path).unwrap();
         let (packets, granule) = ogg_packets(&data);
-        assert_eq!(packets.len(), 3, "no silence packets expected");
+        assert_eq!(packets.len(), 4, "one audio packet plus EOS silence");
         assert_eq!(granule, 960);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

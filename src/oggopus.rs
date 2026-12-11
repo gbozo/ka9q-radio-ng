@@ -383,14 +383,14 @@ impl<W: Write> OggOpusWriter<W> {
         self.inner.flush()
     }
 
-    /// Finish the stream with an EOS page and return the inner writer.
+    /// Finish the stream with C pcmrecord's EOS convention: a 20 ms Opus
+    /// silence packet carrying the end-of-stream flag, with the granule
+    /// position unchanged.
     pub fn finish(mut self) -> io::Result<W> {
-        if self.pending_segments.is_empty() && self.pending_data.is_empty() {
-            // The last audio page was already flushed; an empty EOS page with
-            // the final granule position closes the logical stream cleanly.
-            self.pending_complete = true;
-        }
-        self.flush_page(0x04)?;
+        // C `end_ogg_opus_stream()` adds OpusSilence20 with e_o_s=1 and does
+        // not advance `granulePosition`.
+        self.append_packet(&[0xf8, 0xff, 0xfe])?;
+        self.flush_page_granule(0x04, Some(self.total_samples))?;
         self.inner.flush()?;
         Ok(self.inner)
     }
@@ -741,7 +741,8 @@ mod tests {
         let data = writer.finish().unwrap();
         let pages = pages(&data);
         let packets = packets(&pages);
-        assert_eq!(&packets[2..], expected.as_slice());
+        // The final packet is the C-style EOS silence packet.
+        assert_eq!(&packets[2..packets.len() - 1], expected.as_slice());
     }
 
     #[test]
@@ -751,7 +752,9 @@ mod tests {
         let pages = pages(&data);
         assert_eq!(pages.len(), 3);
         assert!(pages[2][5] & 0x04 != 0);
-        assert_eq!(pages[2][26], 0);
+        assert_eq!(pages[2][26], 1);
+        let payload = 27 + pages[2][26] as usize;
+        assert_eq!(&pages[2][payload..payload + 3], &[0xf8, 0xff, 0xfe]);
         assert_eq!(granule(pages[2]), 0);
         for page in &pages {
             assert!(page_crc_ok(page));
