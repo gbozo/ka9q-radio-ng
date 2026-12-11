@@ -709,7 +709,8 @@ mod tests {
         assert_eq!(parse_freq_arg("14074000"), Some(14_074_000.0));
         // C takes the magnitude, so a negative argument is accepted.
         assert_eq!(parse_freq_arg("-14.074m"), Some(14_074_000.0));
-        assert_eq!(parse_freq_arg("bogus"), None);
+        // C's parse_frequency ignores non-digits, so a junk argument is 0.
+        assert_eq!(parse_freq_arg("bogus"), Some(0.0));
     }
 
     #[test]

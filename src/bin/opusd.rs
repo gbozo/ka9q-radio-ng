@@ -23,6 +23,29 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Legal Opus frame durations (ms), used to pick the largest frame that fits
 /// the accumulated PCM exactly as C's `send_samples()` does.
 const FRAME_MS: [f64; 9] = [120.0, 100.0, 80.0, 60.0, 40.0, 20.0, 10.0, 5.0, 2.5];
+/// Legal `--blocktime` values, matching opusd.c's validation.
+const LEGAL_BLOCK_MS: [f64; 9] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0, 80.0, 100.0, 120.0];
+
+#[derive(Clone, Copy)]
+struct EncoderParams {
+    bitrate: i32,
+    application: opus::Application,
+    fec: bool,
+    dtx: bool,
+    block_ms: f64,
+}
+
+impl Default for EncoderParams {
+    fn default() -> Self {
+        Self {
+            bitrate: 32_000,
+            application: opus::Application::Audio,
+            fec: false,
+            dtx: false,
+            block_ms: BLOCK_MS,
+        }
+    }
+}
 
 /// Convert a command-line Opus bitrate the way C does and clamp it to the
 /// range libopus accepts.  `kbps_threshold` is 500 for `opusd.c` (which
@@ -49,7 +72,7 @@ struct Session {
     ssrc: u32,
     rate: u32,
     channels: u8,
-    bitrate: i32,
+    params: EncoderParams,
     resampler: LinearResampler,
     encoder: OpusEncoder,
     rtp: RtpSender,
@@ -69,24 +92,29 @@ struct Encoded {
 }
 
 impl Session {
-    fn new(ssrc: u32, rate: u32, channels: u8, bitrate: i32) -> Result<Self, String> {
+    fn new(
+        ssrc: u32,
+        rate: u32,
+        channels: u8,
+        params: EncoderParams,
+    ) -> Result<Self, String> {
         let channels = opus_channels(channels);
         let encoder = OpusEncoder::new(
             OPUS_RATE,
             channels,
-            opus::Application::Audio,
-            bitrate,
+            params.application,
+            params.bitrate,
             opus::Bandwidth::Fullband,
             opus::Signal::Auto,
-            false,
-            false,
+            params.fec,
+            params.dtx,
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {
             ssrc,
             rate,
             channels,
-            bitrate,
+            params,
             resampler: LinearResampler::new(rate, OPUS_RATE, channels as usize, channels as usize),
             encoder,
             rtp: RtpSender::new(ssrc, OPUS_PT),
@@ -99,17 +127,17 @@ impl Session {
     /// Rebuild the resampler and encoder after the input rate or channel
     /// count changes, keeping the RTP sender (SSRC, sequence, timestamp).
     fn rebuild(&mut self, rate: u32, channels: u8) -> Result<(), String> {
-        let bitrate = self.bitrate;
+        let params = self.params;
         let channels = opus_channels(channels);
         self.encoder = OpusEncoder::new(
             OPUS_RATE,
             channels,
-            opus::Application::Audio,
-            bitrate,
+            params.application,
+            params.bitrate,
             opus::Bandwidth::Fullband,
             opus::Signal::Auto,
-            false,
-            false,
+            params.fec,
+            params.dtx,
         )
         .map_err(|e| e.to_string())?;
         self.rate = rate;
@@ -134,8 +162,11 @@ impl Session {
                 return;
             }
         }
-        if pkt.marker || (pkt.rate > 0 && pkt.gap_samples > 4 * pkt.rate) {
-            // Marker bit or >4 s discontinuity: reset the encoder and mark
+        // C compares the skipped input sample count against
+        // 4 * 48000 * blocktime_ms (Opus works on virtual 48 kHz samples).
+        let reset_gap = (4.0 * OPUS_RATE as f64 * self.params.block_ms) as u32;
+        if pkt.marker || (pkt.rate > 0 && pkt.gap_samples > reset_gap) {
+            // Marker bit or a long discontinuity: reset the encoder and mark
             // the next transmitted frame as the start of a talk spurt.
             let _ = self.encoder.reset();
             self.pending_marker = true;
@@ -151,7 +182,7 @@ impl Session {
         loop {
             let buffered_ms =
                 1000.0 * (self.buffer.len() / channels.max(1)) as f64 / OPUS_RATE as f64;
-            if buffered_ms < BLOCK_MS {
+            if buffered_ms < self.params.block_ms {
                 break;
             }
             let Some(ms) = FRAME_MS.iter().copied().find(|&ms| buffered_ms >= ms) else {
@@ -193,8 +224,10 @@ impl Session {
 
 fn usage() {
     println!(
-        "usage: opusd --pcm-in GROUP --opus-out GROUP [--iface IF] [--rate HZ] \
-         [--channels N] [--bitrate BPS] [--ttl N]"
+        "usage: opusd --pcm-in GROUP --opus-out GROUP [--iface IF] [--rate HZ]\n\
+         \x20      [--channels N] [--bitrate BPS] [--ttl N] [--blocktime MS]\n\
+         \x20      [--fec] [--discontinuous] [--lowdelay|--voice] [--tos N]\n\
+         \x20      [--name NAME] [--version]"
     );
 }
 
@@ -202,11 +235,13 @@ fn main() {
     let mut input = None;
     let mut output = None;
     let mut iface = None;
+    let mut name = None;
     let mut rate = 24_000u32;
     let mut channels = 1u8;
-    // C's opusd default is 32000 b/s (32 kb/s).
-    let mut bitrate = 32_000i32;
+    let mut params = EncoderParams::default();
     let mut ttl = 1u8;
+    // C opusd default is 48 (AF12).
+    let mut tos = 48i32;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -220,23 +255,51 @@ fn main() {
                 usage();
                 exit(0);
             }
+            "-V" | "--version" => {
+                println!("opusd {}", ka9q_radio::VERSION);
+                exit(0);
+            }
             "-I" | "--pcm-in" => input = Some(need()),
             "-R" | "--opus-out" => output = Some(need()),
             "--iface" | "-A" => iface = Some(need()),
+            "-N" | "--name" => name = Some(need()),
             // The input rate/channels are only a join fallback: sessions take
             // their real values from each input payload type.
             "--rate" => rate = need().parse().unwrap_or(rate),
             "--channels" => channels = need().parse().unwrap_or(channels),
-            "--bitrate" | "-o" => bitrate = need().parse().unwrap_or(bitrate),
-            "--ttl" | "-T" => ttl = need().parse().unwrap_or(ttl),
-            _ => {}
+            "-o" | "--bitrate" | "--bit-rate" => {
+                params.bitrate = need().parse().unwrap_or(params.bitrate)
+            }
+            "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
+            "-p" | "--tos" | "--iptos" | "--ip-tos" => {
+                tos = need().parse().unwrap_or(tos)
+            }
+            "-f" | "--fec" => params.fec = true,
+            "-x" | "--discontinuous" => params.dtx = true,
+            "-l" | "--lowdelay" | "--low-delay" => {
+                params.application = opus::Application::LowDelay
+            }
+            "-s" | "--voice" | "--speech" => params.application = opus::Application::Voip,
+            "-B" | "--blocktime" | "--block-time" => {
+                params.block_ms = need().parse().unwrap_or(params.block_ms)
+            }
+            _ => {
+                eprintln!("opusd: unknown option {a}");
+                usage();
+                exit(2);
+            }
         }
     }
     let (Some(input), Some(output)) = (input, output) else {
         eprintln!("opusd: must specify --pcm-in and --opus-out");
         exit(2);
     };
-    let bitrate = normalize_bitrate(bitrate, 500);
+    if !LEGAL_BLOCK_MS.contains(&params.block_ms) {
+        eprintln!("opus block time must be 2.5/5/10/20/40/60/80/100/120 ms");
+        exit(2);
+    }
+    params.bitrate = normalize_bitrate(params.bitrate, 500);
+    ka9q_radio::multicast::set_default_tos(tos);
     let in_dest: SocketAddr = ka9q_radio::multicast::parse_dest(&input, 5004).unwrap_or_else(|e| {
         eprintln!("opusd: {e}");
         exit(1)
@@ -262,6 +325,24 @@ fn main() {
         ka9q_radio::DEFAULT_STAT_PORT,
     );
     let status_sender = UdpSender::new(status_dest, ttl, true, iface.as_deref()).ok();
+    // `opusd.c` advertises the output as `_opus._udp` when `--name` is given.
+    let _avahi = name.as_deref().and_then(|n| {
+        let address: std::net::IpAddr = if out_dest.ip().is_multicast() {
+            out_dest.ip()
+        } else {
+            std::net::Ipv4Addr::from(ka9q_radio::modes::make_maddr(&output)).into()
+        };
+        let txt = [format!("pcm-source={input}")];
+        let service = ka9q_radio::report::AvahiService {
+            name: n,
+            service_type: "_opus._udp",
+            port: ka9q_radio::DEFAULT_RTP_PORT,
+            dns_name: n,
+            address: Some(address),
+            txt: &txt,
+        };
+        ka9q_radio::report::publish_avahi(&service, false).ok()
+    });
     let mut sessions: HashMap<(SocketAddr, u32), Session> = HashMap::new();
     let mut packet = Vec::new();
     let mut encoded = Vec::new();
@@ -271,7 +352,7 @@ fn main() {
             Ok(Some(pkt)) => {
                 let key = (pkt.source, pkt.ssrc);
                 if !sessions.contains_key(&key) {
-                    match Session::new(pkt.ssrc, pkt.rate, pkt.channels, bitrate) {
+                    match Session::new(pkt.ssrc, pkt.rate, pkt.channels, params) {
                         Ok(s) => {
                             sessions.insert(key, s);
                         }
@@ -359,21 +440,21 @@ mod tests {
 
     #[test]
     fn session_preserves_input_ssrc_and_channels() {
-        let s = Session::new(0xdead_beef, 24_000, 1, 32_000).unwrap();
+        let s = Session::new(0xdead_beef, 24_000, 1, EncoderParams::default()).unwrap();
         assert_eq!(s.rtp.ssrc, 0xdead_beef);
         assert_eq!(s.encoder.channels, 1);
         assert_eq!(s.channels, 1);
         // Stereo input keeps two channels.
-        let s = Session::new(0x1, 48_000, 2, 32_000).unwrap();
+        let s = Session::new(0x1, 48_000, 2, EncoderParams::default()).unwrap();
         assert_eq!(s.encoder.channels, 2);
         // More than two input channels is clamped to stereo, as Opus requires.
-        let s = Session::new(0x2, 48_000, 4, 32_000).unwrap();
+        let s = Session::new(0x2, 48_000, 4, EncoderParams::default()).unwrap();
         assert_eq!(s.channels, 2);
     }
 
     #[test]
     fn session_rebuilds_on_rate_and_channel_change() {
-        let mut s = Session::new(0xabc, 24_000, 1, 32_000).unwrap();
+        let mut s = Session::new(0xabc, 24_000, 1, EncoderParams::default()).unwrap();
         s.rtp.seq = 42;
         s.rtp.timestamp = 1000;
         s.rebuild(48_000, 2).unwrap();
@@ -396,7 +477,7 @@ mod tests {
 
     #[test]
     fn twenty_ms_of_input_produces_one_opus_frame() {
-        let mut s = Session::new(0xabc, 48_000, 1, 32_000).unwrap();
+        let mut s = Session::new(0xabc, 48_000, 1, EncoderParams::default()).unwrap();
         let mut out = Vec::new();
         s.push(&packet(0xabc, 48_000, 1, 960), &mut out);
         assert_eq!(out.len(), 1);
@@ -413,7 +494,7 @@ mod tests {
 
     #[test]
     fn marker_resets_and_marks_the_next_frame() {
-        let mut s = Session::new(0xabc, 48_000, 1, 32_000).unwrap();
+        let mut s = Session::new(0xabc, 48_000, 1, EncoderParams::default()).unwrap();
         let mut p = packet(0xabc, 48_000, 1, 960);
         p.marker = true;
         let mut out = Vec::new();

@@ -78,33 +78,35 @@ fn usage() {
     eprintln!(
         "pcmrecord {}\n\
          usage: pcmrecord [options] [config.conf]\n\
-           -d, --data GROUP      audio multicast group\n\
-           -c, --channel NAME    config section providing data=\n\
-           -s, --status NAME     status group for channel metadata\n\
-           -S, --ssrc SSRC       record only this SSRC\n\
-           -O, --source NAME     only accept data from this source\n\
+           --data GROUP          audio multicast group\n\
+           --channel NAME        config section providing data=\n\
+           --status NAME         status group for channel metadata\n\
+           -S, --ssrc SSRC       record only this SSRC (0 = all)\n\
+           -o, --source NAME     only accept data from this source\n\
            --iface IFACE         network interface\n\
            --rate HZ             fallback sample rate (default 24000)\n\
            --channels N          fallback channels (default 1)\n\
            --center HZ           override auxi center frequency\n\
-           --directory DIR       recordings directory (default .)\n\
-           -o, --output FILE     exact output file (single stream)\n\
-           --stdout, --catmode   stream the payload (Ogg for Opus) to stdout\n\
+           -d, --directory DIR   recordings directory (default .)\n\
+           --output FILE         exact output file (single stream)\n\
+           -c, --catmode         stream the payload (Ogg for Opus) to stdout\n\
            -e, --exec CMD        pipe the stream to a shell command ($d $h $k\n\
                                  $m $c $r $s $f and $$ are substituted)\n\
            -r, --raw             headerless exact RTP payload instead of WAV\n\
                                  (ignored for Opus unless --wav is given)\n\
            --ogg                 Ogg Opus for Opus streams (default)\n\
            --wav, --no-ogg       force decoded WAV for Opus streams\n\
-           -L, --length SEC      segment files by duration\n\
-           -x, --max-length SEC  synonym for --length\n\
+           -L, --length SEC      segment files by duration (--lengthlimit,\n\
+                                 --limit and --max_length are synonyms)\n\
            --max-size BYTES      segment files by data size\n\
            -m, --minfiletime SEC delete files shorter than this (default 0.2)\n\
            -t, --timeout SEC     close idle sessions (default 20)\n\
            -j, --jt              K1JT-style file names\n\
            -p, --prefix-source   prefix file names with source ip:port\n\
-           --subdirs             use SSRC/year/month/day subdirectories\n\
-           -4, -8, -w            FT4/FT8/WSPR presets (--jt + length)\n\
+           -s, --subdirs         use SSRC/year/month/day subdirectories\n\
+           -4, --ft4             FT4 preset (--jt + 7.5 s segments + padding)\n\
+           -8, --ft8             FT8 preset (--jt + 15 s segments + padding)\n\
+           -w, --wspr            WSPR preset (--jt + 120 s segments + padding)\n\
            -P, --pad             align the first file to a length boundary\n\
            -R, --reset           align later files to the length boundary\n\
            -f, --flush           flush output frequently\n\
@@ -211,9 +213,12 @@ fn main() {
                 println!("pcmrecord {}", ka9q_radio::VERSION);
                 exit(0);
             }
-            "-d" | "--data" => opts.data = Some(take_arg(&mut it, &a)),
-            "-c" | "--channel" => opts.section = Some(take_arg(&mut it, &a)),
-            "-s" | "--status" => opts.status_group = Some(take_arg(&mut it, &a)),
+            "-d" | "--directory" => opts.directory = PathBuf::from(take_arg(&mut it, &a)),
+            "--data" => opts.data = Some(take_arg(&mut it, &a)),
+            "--channel" => opts.section = Some(take_arg(&mut it, &a)),
+            "--status" => opts.status_group = Some(take_arg(&mut it, &a)),
+            "-c" | "--catmode" => opts.to_stdout = true,
+            "-s" | "--subdirs" | "--subdirectories" => opts.subdirs = true,
             "-S" | "--ssrc" => {
                 let v = take_arg(&mut it, &a);
                 match parse_ssrc(&v) {
@@ -226,22 +231,23 @@ fn main() {
                     }
                 }
             }
-            "-o" | "--output" => opts.output = Some(PathBuf::from(take_arg(&mut it, &a))),
-            "-O" | "--source" => {
+            "-o" | "--source" => {
                 let v = take_arg(&mut it, &a);
                 opts.source_ip = resolve_source(&v);
             }
+            "--output" => opts.output = Some(PathBuf::from(take_arg(&mut it, &a))),
             "--iface" => opts.iface = Some(take_arg(&mut it, &a)),
             "--rate" => opts.rate = take_arg(&mut it, &a).parse().unwrap_or(opts.rate),
             "--channels" => opts.channels = take_arg(&mut it, &a).parse().unwrap_or(opts.channels),
             "--center" => opts.center_override = Some(take_number(&mut it, &a).round() as i64),
             "--directory" => opts.directory = PathBuf::from(take_arg(&mut it, &a)),
-            "--stdout" | "--catmode" => opts.to_stdout = true,
+            "--stdout" => opts.to_stdout = true,
             "-e" | "--exec" => opts.exec = Some(take_arg(&mut it, &a)),
             "-r" | "--raw" => opts.raw = true,
             "--ogg" | "--ogg-opus" => opts.ogg = true,
             "--wav" | "--no-ogg" => opts.wav = true,
-            "-L" | "--length" | "-x" | "--max-length" => {
+            "-L" | "--length" | "--lengthlimit" | "--limit" | "-x" | "--max-length"
+            | "--max_length" => {
                 let v = take_number(&mut it, &a).abs();
                 if v > 0.0 {
                     opts.length = Some(v);
@@ -256,20 +262,19 @@ fn main() {
             "-t" | "--timeout" => opts.timeout = take_number(&mut it, &a).abs(),
             "-j" | "--jt" => opts.jt = true,
             "-p" | "--prefix-source" => opts.prefix_source = true,
-            "--subdirs" => opts.subdirs = true,
-            "-4" => {
+            "-4" | "--ft4" => {
                 opts.jt = true;
                 opts.length = Some(7.5);
                 opts.pad = true;
                 opts.reset = true;
             }
-            "-8" => {
+            "-8" | "--ft8" => {
                 opts.jt = true;
                 opts.length = Some(15.0);
                 opts.pad = true;
                 opts.reset = true;
             }
-            "-w" => {
+            "-w" | "--wspr" => {
                 opts.jt = true;
                 opts.length = Some(120.0);
                 opts.pad = true;
@@ -767,10 +772,11 @@ impl Session {
                 }
             }
             RecordFormat::Wav => {
-                let bytes =
-                    frames * self.channels.max(1) as u64 * self.wav_format.sample_bytes() as u64;
+                // Encode silence in the file's sample format; zero bytes are
+                // not silence for mu-law/A-law.
+                let zeros = vec![0.0f32; frames as usize * self.channels.max(1) as usize];
                 if let Some(sink) = &mut self.sink {
-                    sink.write_zeros(bytes)?;
+                    sink.write_f32(&zeros)?;
                 }
             }
             RecordFormat::Raw => {
@@ -978,7 +984,15 @@ fn run_cat(stream: &mut AudioStream, opts: &Options, start: Instant, packets: &m
             }
             Ok(None) => {
                 if opts.timeout > 0.0 && last_active.elapsed().as_secs_f64() >= opts.timeout {
-                    break;
+                    // C keeps an --exec command runner alive across quiet
+                    // periods and restarts the command on the next packet.
+                    // Only --stdout is single-shot.
+                    if opts.exec.is_some() {
+                        cat.close_stream();
+                        last_active = Instant::now();
+                    } else {
+                        break;
+                    }
                 }
             }
             Err(e) => {
@@ -1322,15 +1336,24 @@ impl CatSink {
     }
 
     fn finish(mut self) {
+        self.close_stream();
+    }
+
+    /// Close the current container/child but keep the sink usable so the next
+    /// packet restarts the command (C `scan_sessions()` behaviour for
+    /// `--exec`).
+    fn close_stream(&mut self) {
         if let Some(CatOut::Ogg(w)) = self.out.take() {
             let _ = w.finish();
-        } else {
-            drop(self.out.take());
         }
         // Dropping the writer closes the child's stdin before we wait.
         if let Some(mut c) = self.child.take() {
             let _ = c.wait();
         }
+        self.started = false;
+        self.format = None;
+        self.wav_format = None;
+        self.rtp_end_timestamp = None;
     }
 }
 

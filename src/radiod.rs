@@ -1492,12 +1492,17 @@ mod tests {
         assert!(iface.is_none());
 
         let (addr, iface) = resolve_status("site.example,eth0", false).unwrap();
+        // C appends `.local` to non-literal status names before hashing.
         let want = SocketAddr::new(
-            std::net::Ipv4Addr::from(make_maddr("site.example")).into(),
+            std::net::Ipv4Addr::from(make_maddr("site.example.local")).into(),
             DEFAULT_STAT_PORT,
         );
         assert_eq!(addr, want);
         assert_eq!(iface.as_deref(), Some("eth0"));
+        // An existing `.local` is not doubled.
+        let (a, _) = resolve_status("radio.local", false).unwrap();
+        let (b, _) = resolve_status("radio", false).unwrap();
+        assert_eq!(a, b);
 
         // A zero port falls back to the standard status port.
         let (addr, _) = resolve_status("239.1.2.3:0", false).unwrap();
@@ -1560,9 +1565,22 @@ fn dict_path(dict: &Dictionary, key: &str) -> Option<std::path::PathBuf> {
 /// accepts) to the metadata/control group and its optional interface.
 fn resolve_status(spec: &str, dns: bool) -> Result<(SocketAddr, Option<String>)> {
     let (name, iface) = split_iface_suffix(spec);
+    // C appends `.local` to a non-literal status name before resolving or
+    // hashing it (`ensure_suffix(status, ".local")`).  Keep the port extension
+    // for names written as `host:port`.
+    let resolved_name = if name.parse::<std::net::IpAddr>().is_ok()
+        || name.parse::<SocketAddr>().is_ok()
+        || name.contains(':')
+    {
+        name.to_string()
+    } else if name.ends_with(".local") {
+        name.to_string()
+    } else {
+        format!("{name}.local")
+    };
     let addr = if dns {
-        parse_dest(name, DEFAULT_STAT_PORT).or_else(|_| {
-            let ip = std::net::Ipv4Addr::from(make_maddr(name));
+        parse_dest(&resolved_name, DEFAULT_STAT_PORT).or_else(|_| {
+            let ip = std::net::Ipv4Addr::from(make_maddr(&resolved_name));
             Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_STAT_PORT))
         })?
     } else if let Ok(mut sa) = name.parse::<SocketAddr>() {
@@ -1573,7 +1591,7 @@ fn resolve_status(spec: &str, dns: bool) -> Result<(SocketAddr, Option<String>)>
     } else if let Ok(ip) = name.parse::<std::net::IpAddr>() {
         SocketAddr::new(ip, DEFAULT_STAT_PORT)
     } else {
-        let ip = std::net::Ipv4Addr::from(make_maddr(name));
+        let ip = std::net::Ipv4Addr::from(make_maddr(&resolved_name));
         SocketAddr::new(ip.into(), DEFAULT_STAT_PORT)
     };
     Ok((addr, iface.map(str::to_string)))

@@ -51,6 +51,19 @@ following verified divergences were fixed:
 - **Opus status/SDP.** `OUTPUT_SAMPRATE` and the SDP `rtpmap` rate report the
   native legal Opus rate (e.g. 12 kHz), not always 48 kHz.
 
+- **Tools follow C's command lines (third wave).** pcmrecord short options now
+  have C's meanings (`-c` catmode, `-d` directory, `-s` subdirs, `-o` source)
+  while the long names stay; `--ft4/--ft8/--wspr`, `--lengthlimit`,
+  `--limit`, `--max_length` and `--subdirectories` are accepted; `--exec`
+  survives idle gaps by closing and restarting the command; mu-law/A-law
+  recordings keep the companded WAV format and pad with encoded silence.
+  opusd now honours `-B`, `-f`, `-x`, `-l`, `-s`, `-p`, `-N`, `-V`, rejects
+  unknown options, and uses the C 80-second/blocktime encoder-reset rule.
+- **Status target naming.** `status = name` appends `.local` before DNS
+  resolution/hashing, matching `ensure_suffix()` in radio.c.
+- **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking
+  front-end read prevents the graceful join, as main.c does.
+
 Verification: 420 lib tests, all bin/integration targets, `--all-targets` and
 `--no-default-features` checks pass.  Remaining items are tracked as P2/P3 in
 `PARITY_LOG.md`.

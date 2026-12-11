@@ -131,6 +131,7 @@ mod tests {
         // A radix (or suffix) suppresses the heuristic, exactly like C.
         assert_eq!(parse_freq("147.435"), Some(147.435));
         assert_eq!(parse_freq("14.074m"), Some(14.074e6));
-        assert_eq!(parse_freq("nope"), None);
+        // parse_frequency ignores non-digits, so C also yields 0 here.
+        assert_eq!(parse_freq("nope"), Some(0.0));
     }
 }

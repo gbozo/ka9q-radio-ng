@@ -135,6 +135,10 @@ fn main() {
             }
             eprintln!("radiod: shutdown requested");
             running.store(false, Ordering::Relaxed);
+            // radio.c calls Frontend.shutdown(), sleeps 1 s and then _exit()s
+            // rather than waiting on a blocking front-end read.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            unsafe { libc::_exit(0) };
         });
     }
     eprintln!(

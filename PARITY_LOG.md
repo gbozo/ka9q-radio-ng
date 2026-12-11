@@ -34,7 +34,9 @@ Working rules for this pass:
   daemon control-socket multicast isolation, non-blocking output sockets,
   narrowband spectrum FFT size, FM/WFM squelch-tail offset handling, PL
   phase-jump mute, linear AGC/PLL live-update semantics, `kaiser-beta = 0`,
-  Kaiser endpoints, and Opus status/SDP sample rate.
+  Kaiser endpoints, Opus status/SDP sample rate, C pcmrecord/opusd command
+  lines, mu-law/A-law WAV retention, `.local` status target naming, and
+  bounded daemon shutdown.
 - `b6d0f3b` threaded front end, FFT workers, channel demods.
 - `151de32` DSP/config/status alignment with C.
 - `5955e3b` RF gain commands, WFM squelch/stereo, C multicast hash.

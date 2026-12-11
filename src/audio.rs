@@ -211,9 +211,10 @@ impl WavSampleFormat {
             Encoding::S16Le | Encoding::S16Be => Some(Self::S16),
             Encoding::F32Le | Encoding::F32Be => Some(Self::F32),
             Encoding::F16Le | Encoding::F16Be => Some(Self::F16),
-            // Companded streams keep the decoded S16 fallback: zero padding
-            // bytes are not silence in mu-law/A-law.
-            Encoding::MuLaw | Encoding::ALaw => None,
+            // C keeps G.711 streams companded (AudioFormat 6/7).  Silence is
+            // encoded through `encode_pcm`, not zero padding.
+            Encoding::MuLaw => Some(Self::MuLaw),
+            Encoding::ALaw => Some(Self::ALaw),
             _ => None,
         }
     }
@@ -1173,7 +1174,10 @@ mod tests {
             WavSampleFormat::for_encoding(Encoding::S16Be),
             Some(WavSampleFormat::S16)
         );
-        assert_eq!(WavSampleFormat::for_encoding(Encoding::MuLaw), None);
+        assert_eq!(
+            WavSampleFormat::for_encoding(Encoding::MuLaw),
+            Some(WavSampleFormat::MuLaw)
+        );
         assert_eq!(WavSampleFormat::for_encoding(Encoding::Opus), None);
     }
 
