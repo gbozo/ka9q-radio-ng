@@ -563,19 +563,9 @@ impl Session {
         options.pre_skip = 312;
         options.input_rate = 48_000;
         options.vendor = "KA9Q-radio".into();
-        options
-            .comments
-            .push(format!("KA9Q_SSRC={:08x}", self.ssrc));
-        if self.center_hz > 0 {
-            options
-                .comments
-                .push(format!("KA9Q_CENTER_HZ={}", self.center_hz));
-        }
-        if !self.demod.is_empty() {
-            options.comments.push(format!("KA9Q_DEMOD={}", self.demod));
-        }
-        // C pcmrecord emits human-readable Ogg tags in addition to the SDR
-        // Console `auxi` chunk used by WAV recordings.
+        options.comments.push("ENCODER=KA9Q radiod".to_string());
+        // C pcmrecord emits these eight tags, including the redundant
+        // DESCRIPTION/SSRC/FREQUENCY/DEMOD fields.
         if let Some(utc) = utc_parts(start_ns, false) {
             let millis = (start_ns.rem_euclid(1_000_000_000) / 1_000_000) as u32;
             let date = format!("{:04}-{:02}-{:02}", utc.year, utc.mon, utc.day);
