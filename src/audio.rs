@@ -992,6 +992,18 @@ impl OpusEncoder {
     pub fn reset(&mut self) -> Result<()> {
         Err(Error::Unavailable("Opus support not built".into()))
     }
+    pub fn set_bitrate(&mut self, _bits_per_sec: i32) -> Result<()> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn set_bandwidth_code(&mut self, _code: i32) -> Result<()> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn set_fec(&mut self, _on: bool) -> Result<()> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn set_dtx(&mut self, _on: bool) -> Result<()> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
     pub fn encode(&mut self, _samples: &[f32], _out: &mut Vec<u8>) -> Result<()> {
         Err(Error::Unavailable("Opus support not built".into()))
     }

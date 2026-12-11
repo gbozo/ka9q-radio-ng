@@ -240,7 +240,6 @@ fn main() {
             "--rate" => opts.rate = take_arg(&mut it, &a).parse().unwrap_or(opts.rate),
             "--channels" => opts.channels = take_arg(&mut it, &a).parse().unwrap_or(opts.channels),
             "--center" => opts.center_override = Some(take_number(&mut it, &a).round() as i64),
-            "--directory" => opts.directory = PathBuf::from(take_arg(&mut it, &a)),
             "--stdout" => opts.to_stdout = true,
             "-e" | "--exec" => opts.exec = Some(take_arg(&mut it, &a)),
             "-r" | "--raw" => opts.raw = true,
