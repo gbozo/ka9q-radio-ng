@@ -95,6 +95,14 @@ following verified divergences were fixed:
 - **Tool naming/response details (ninth wave).** Recording collision names use
   C's bare digit suffix, and `powers` accepts only a reply with its own
   command tag.
+- **Decoder dependency cleanup and build cache.** After comparing the
+  sdroxide and ka9q decoder stacks, the unused serverrs `aprs`/`packet`
+  features were dropped: the local ka9q-derived AFSK/AX.25/APRS path is the
+  one used by `packetd`/`aprs`/`aprsfeed`, and `sdroxide-aprs` was compiled
+  but unreachable. `sdroxide-ax25` remains as a transitive dependency of
+  AIS/VDL2. Cargo now builds through sccache via
+  `scripts/sccache-wrapper.sh` (plain `rustc` fallback) with incremental
+  compilation disabled.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking

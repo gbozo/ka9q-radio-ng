@@ -38,6 +38,13 @@ cargo build --release
 cargo test
 ```
 
+Builds go through [sccache](https://github.com/mozilla/sccache) when it is
+installed: `.cargo/config.toml` points Cargo at
+`scripts/sccache-wrapper.sh`, which falls back to plain `rustc` on machines
+without sccache. Incremental compilation is disabled there because sccache
+cannot cache incremental artifacts. Override the cache location with
+`SCCACHE_DIR`, or point `RUSTC_WRAPPER` at a different wrapper if needed.
+
 The default features include Opus (`libopus` must be present).  A
 dependency-free build is:
 

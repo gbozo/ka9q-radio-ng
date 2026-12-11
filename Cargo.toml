@@ -26,7 +26,7 @@ rayon = "1.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 serde_json = "1"
 mfsk-core = { version = "0.14.0", default-features = false, features = ["std", "ft8", "ft4", "fst4", "q65", "jt65", "jt9", "wspr", "msk144", "parallel", "fft-rustfft"] }
-serverrs = { path = "vendor/serverrs", default-features = false, features = ["rtlsdr", "airspy", "airspyhf", "hackrf", "hydrasdr", "elad", "rx888", "pluto", "sdrplay", "lime", "fobos", "decoders", "adsb", "ais", "vdl2", "hfdl", "ism", "navtex", "sstv", "wefax", "aprs", "packet"] }
+serverrs = { path = "vendor/serverrs", default-features = false, features = ["rtlsdr", "airspy", "airspyhf", "hackrf", "hydrasdr", "elad", "rx888", "pluto", "sdrplay", "lime", "fobos", "decoders", "adsb", "ais", "vdl2", "hfdl", "ism", "navtex", "sstv", "wefax"] }
 rand = "0.8"
 libloading = "0.8"
 opus = { version = "0.3", optional = true }

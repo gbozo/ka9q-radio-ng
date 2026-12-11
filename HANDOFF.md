@@ -37,6 +37,9 @@ Current baseline at handoff:
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
+- Builds use sccache automatically via `.cargo/config.toml` +
+  `scripts/sccache-wrapper.sh` when it is installed; incremental compilation
+  is disabled so sccache can cache artifacts.
 - A fresh five-way convergence audit (demods, DSP, config/modes,
   daemon/pipeline, CLI tools) was applied in five local commits on
   2026-12-11; see the latest entries in `PARITY_LOG.md` and `tasks.md`.

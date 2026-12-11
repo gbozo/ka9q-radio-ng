@@ -1,0 +1,6 @@
+[build]
+# Compile through sccache when it is installed; scripts/sccache-wrapper.sh
+# falls back to plain rustc so a machine without sccache still builds.
+rustc-wrapper = "scripts/sccache-wrapper.sh"
+# sccache cannot cache incremental artifacts.
+incremental = false
