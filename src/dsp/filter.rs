@@ -341,6 +341,10 @@ impl FilterOutput {
 
     /// Set the complex bandpass edges (Hz relative to the output rate).
     pub fn set_filter(&mut self, low: f32, high: f32, kaiser_beta: f32) {
+        // filter.c rejects NaN edges/beta and keeps the previous response.
+        if !low.is_finite() || !high.is_finite() || !kaiser_beta.is_finite() {
+            return;
+        }
         // `set_filter()` in filter.c folds the edges onto the positive side
         // for REAL output filters: a real filter cannot cross DC.
         let (low, high) = if self.output_real {

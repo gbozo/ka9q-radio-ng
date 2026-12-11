@@ -72,6 +72,13 @@ following verified divergences were fixed:
   Opus bitrate/bandwidth/FEC/DTX changes update the encoder in place (only an
   application change rebuilds it); `control --list` sorts by destination,
   frequency and SSRC; F16 recordings use the `.f16` extension.
+- **Status/RTCP detail parity (sixth wave).** Command/poll replies are built
+  after the next frame, so `SECOND_LO` and power fields are fresh; datagram
+  counters count each destination; RTCP always uses the TTL-1 socket and the
+  short hostname; a suppressed DTX frame no longer leaves the RTP marker set;
+  failed sends still count as output packets; filter setters reject
+  non-finite values; and DNS-disabled group hashing includes a `,iface`
+  suffix like modes.c.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking

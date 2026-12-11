@@ -804,7 +804,9 @@ impl ChannelConfig {
                 return;
             }
         }
-        let addr = make_maddr(spec);
+        // modes.c hashes the raw `data` string when DNS is disabled,
+        // including a trailing `,iface` suffix.
+        let addr = make_maddr(&data);
         let ip = std::net::Ipv4Addr::from(addr);
         self.dest = Some(SocketAddr::new(ip.into(), default_port));
     }
@@ -1411,12 +1413,11 @@ mod tests {
         );
         assert_eq!(cfg.dest_iface.as_deref(), Some("eth0"));
 
-        // Named group: the suffix is stripped before hashing, so the group is
-        // identical to the one without an interface.
+        // Named group: C hashes the raw string (including the suffix).
         cfg.data = Some("site.example,lo".into());
         cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
         let want = SocketAddr::new(
-            std::net::Ipv4Addr::from(make_maddr("site.example")).into(),
+            std::net::Ipv4Addr::from(make_maddr("site.example,lo")).into(),
             crate::DEFAULT_RTP_PORT,
         );
         assert_eq!(cfg.dest, Some(want));

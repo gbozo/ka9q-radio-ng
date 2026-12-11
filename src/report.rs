@@ -34,6 +34,9 @@ pub fn sap_destination() -> SocketAddr {
 }
 
 /// Best-effort local hostname, used in RTCP CNAME and SDP origin lines.
+///
+/// radio.c strips the domain from `Hostname` before building `radio@host`, so
+/// the same short name is used here.
 pub fn local_hostname() -> String {
     let mut buf = [0u8; 256];
     let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
@@ -41,7 +44,8 @@ pub fn local_hostname() -> String {
         return "localhost".into();
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
+    let host = String::from_utf8_lossy(&buf[..end]);
+    host.split('.').next().unwrap_or(&host).to_string()
 }
 
 /// Fields for one compound RTCP SR + SDES packet.

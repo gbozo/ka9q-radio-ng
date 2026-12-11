@@ -505,7 +505,9 @@ pub fn spawn_channel(
     let global_status = UdpSender::new(status_addr, metadata_ttl, true, iface.as_deref()).ok();
     let mut rtcp_out = if rtcp {
         runtime.cfg.dest.and_then(|d| {
-            UdpSender::new(rtcp_destination(d), runtime.cfg.ttl, true, iface.as_deref()).ok()
+            // rtcp.c always reports through the TTL-1 output socket, even for
+            // a ttl = 0 channel.
+            UdpSender::new(rtcp_destination(d), 1, true, iface.as_deref()).ok()
         })
     } else {
         None
@@ -514,7 +516,6 @@ pub fn spawn_channel(
     // created for.  OUTPUT_DATA_DEST_SOCKET changes cfg.dest and rebuilds the
     // data sockets inside ChannelRuntime, so these side channels must follow.
     let mut rtcp_dest = runtime.cfg.dest;
-    let mut rtcp_ttl = runtime.cfg.ttl;
     // sap.mcast.net:9875
     let mut sap_out = if sap {
         match UdpSender::new(sap_destination(), runtime.cfg.ttl, true, iface.as_deref()) {
@@ -540,6 +541,7 @@ pub fn spawn_channel(
             let sap_id = (ssrc ^ sap_start as u32) as u16;
             // sap_send() announces immediately, then every 5 s.
             let mut last_sap = Instant::now() - Duration::from_secs(5);
+            let mut pending_status: Option<(Option<SocketAddr>, bool)> = None;
             loop {
                 if !running.load(Ordering::Relaxed) {
                     break;
@@ -614,21 +616,11 @@ pub fn spawn_channel(
                                 }
                                 restart = false;
                             }
-                            runtime.status_packets += 1;
-                            let status = {
-                                let fe = frontend.lock().unwrap();
-                                runtime.status(&fe)
-                            };
-                            *status_shared.lock().unwrap() = status.clone();
-                            send_status(
-                                &runtime,
-                                &fe_snapshot(&frontend),
-                                &status,
-                                req.reply,
-                                &status_addr,
-                                global_status.as_ref(),
-                                req.global_poll,
-                            );
+                            // C's response() runs on the *next* demod
+                            // iteration, after downconvert() has refreshed
+                            // second_LO and the power estimates.  Defer the
+                            // reply until the next processed frame.
+                            pending_status = Some((req.reply, req.global_poll));
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -643,11 +635,10 @@ pub fn spawn_channel(
                 // data sockets inside ChannelRuntime; the RTCP and SAP side
                 // channels were created from the old destination and must be
                 // recreated too.
-                if rtcp && (runtime.cfg.dest != rtcp_dest || runtime.cfg.ttl != rtcp_ttl) {
+                if rtcp && runtime.cfg.dest != rtcp_dest {
                     rtcp_dest = runtime.cfg.dest;
-                    rtcp_ttl = runtime.cfg.ttl;
                     rtcp_out = rtcp_dest.and_then(|d| {
-                        UdpSender::new(rtcp_destination(d), rtcp_ttl, true, iface.as_deref()).ok()
+                        UdpSender::new(rtcp_destination(d), 1, true, iface.as_deref()).ok()
                     });
                 }
                 if sap && runtime.cfg.ttl != sap_ttl {
@@ -700,36 +691,52 @@ pub fn spawn_channel(
                 }
                 let mut status_due = false;
                 let mut forced = false;
-                if runtime.response_needed {
+                if let Some((reply, global_poll)) = pending_status.take() {
+                    // Deferred command/poll reply, built after this frame was
+                    // processed (C's response() runs on the next iteration).
                     runtime.response_needed = false;
                     runtime.output_timer = runtime.update;
-                    status_due = true;
-                    forced = true;
-                } else if runtime.update != 0 && runtime.output_timer > 0 {
-                    runtime.output_timer -= 1;
-                    if runtime.output_timer == 0 {
-                        if !runtime.silence {
-                            runtime.output_timer = runtime.update;
-                        }
-                        status_due = true;
-                    }
-                }
-                if status_due {
-                    runtime.status_packets += 1;
+                    let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
+                    let count =
+                        status_destinations(status_dest, status_addr, reply, global_poll).len();
+                    runtime.status_packets += count as u64;
                     let status = runtime.status(&fe);
                     *status_shared.lock().unwrap() = status.clone();
                     send_status(
                         &runtime,
                         &fe,
                         &status,
-                        None,
+                        reply,
                         &status_addr,
                         global_status.as_ref(),
-                        false,
+                        global_poll,
                     );
-                    if forced {
-                        // radio.c `response()` sends a forced update to the
-                        // global metadata group as well as the output stream.
+                } else {
+                    if runtime.response_needed {
+                        runtime.response_needed = false;
+                        runtime.output_timer = runtime.update;
+                        status_due = true;
+                        forced = true;
+                    } else if runtime.update != 0 && runtime.output_timer > 0 {
+                        runtime.output_timer -= 1;
+                        if runtime.output_timer == 0 {
+                            if !runtime.silence {
+                                runtime.output_timer = runtime.update;
+                            }
+                            status_due = true;
+                        }
+                    }
+                    if status_due {
+                        let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
+                        let mut count =
+                            status_destinations(status_dest, status_addr, None, false).len();
+                        if forced {
+                            count +=
+                                status_destinations(status_dest, status_addr, None, true).len();
+                        }
+                        runtime.status_packets += count as u64;
+                        let status = runtime.status(&fe);
+                        *status_shared.lock().unwrap() = status.clone();
                         send_status(
                             &runtime,
                             &fe,
@@ -737,8 +744,21 @@ pub fn spawn_channel(
                             None,
                             &status_addr,
                             global_status.as_ref(),
-                            true,
+                            false,
                         );
+                        if forced {
+                            // radio.c `response()` sends a forced update to the
+                            // global metadata group as well as the output stream.
+                            send_status(
+                                &runtime,
+                                &fe,
+                                &status,
+                                None,
+                                &status_addr,
+                                global_status.as_ref(),
+                                true,
+                            );
+                        }
                     }
                 }
                 // 4. Lifetime.

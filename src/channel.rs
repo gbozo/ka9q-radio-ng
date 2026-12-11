@@ -1314,16 +1314,20 @@ impl ChannelRuntime {
             if !payload.is_empty() {
                 self.rtp
                     .packet(&payload, chunk as u32, marker, &mut self.data_packet);
-                marker = false;
                 if out.send(&self.data_packet).is_err() {
                     self.errors += 1;
-                } else {
-                    self.packets += 1;
                 }
+                // C increments the output packet counter before checking
+                // `sendto()`, so failed sends still count.
+                self.packets += 1;
             } else {
                 // DTX suppresses the packet but not the RTP clock.
                 self.rtp.timestamp = self.rtp.timestamp.wrapping_add(chunk as u32);
             }
+            // audio.c clears `output.silent` at the top of every packet
+            // iteration, so a suppressed DTX frame must not leave the marker
+            // set for the next real packet.
+            marker = false;
             self.queue_age = 0;
             // audio.c sleeps 1 ms between packets when `pacing` is enabled.
             if self.cfg.pacing && self.out_queue.len() / channels > 0 {
