@@ -413,6 +413,8 @@ struct Session {
     source: SocketAddr,
     sink: Option<FileSink>,
     path: PathBuf,
+    /// `<path>.tmp` while writing; renamed on close like pcmrecord.c.
+    tmp_path: Option<PathBuf>,
     start_ns: i64,
     segment: u32,
     seg_frames: u64,
@@ -458,6 +460,7 @@ impl Session {
             source: pkt.source,
             sink: None,
             path: PathBuf::new(),
+            tmp_path: None,
             start_ns: sender_ns,
             segment: 0,
             seg_frames: 0,
@@ -499,7 +502,7 @@ impl Session {
             RecordFormat::Wav if self.wav_format == WavSampleFormat::F16 => "f16",
             RecordFormat::Wav => "wav",
         };
-        let path = build_path(
+        let final_path = build_path(
             opts,
             self.ssrc,
             self.start_ns,
@@ -509,12 +512,17 @@ impl Session {
             self.segment,
             ext,
         );
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = final_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // pcmrecord.c writes `<name>.tmp` and renames when the file closes, so
+        // consumers never see a partially written recording under its final
+        // name.
+        let write_path = PathBuf::from(format!("{}.tmp", final_path.display()));
+        let _ = std::fs::remove_file(&write_path);
         let sink = match self.format {
             RecordFormat::Raw => FileSink::Raw {
-                file: File::create(&path)?,
+                file: File::create(&write_path)?,
                 bytes: 0,
             },
             RecordFormat::Ogg => {
@@ -556,11 +564,11 @@ impl Session {
                     options.comments.push(format!("DEMOD={}", self.demod));
                 }
                 FileSink::Ogg {
-                    writer: OggOpusWriter::new(File::create(&path)?, options)?,
+                    writer: OggOpusWriter::new(File::create(&write_path)?, options)?,
                 }
             }
             RecordFormat::Wav => FileSink::Wav(WavWriter::create_with_auxi_at_format(
-                &path,
+                &write_path,
                 self.channels as u16,
                 self.rate,
                 self.wav_format,
@@ -575,7 +583,7 @@ impl Session {
             }
             eprintln!(
                 "pcmrecord: writing {} ({} ssrc {:08x} {:.6} MHz {}{})",
-                path.display(),
+                final_path.display(),
                 self.description,
                 self.ssrc,
                 self.freq_hz / 1e6,
@@ -583,9 +591,10 @@ impl Session {
                 extra
             );
         } else {
-            eprintln!("pcmrecord: writing {}", path.display());
+            eprintln!("pcmrecord: writing {}", final_path.display());
         }
-        self.path = path;
+        self.path = final_path;
+        self.tmp_path = Some(write_path);
         self.sink = Some(sink);
         if plan.pad_frames > 0 {
             self.write_leading_silence(plan.pad_frames)?;
@@ -806,12 +815,21 @@ impl Session {
             return Ok(());
         };
         let path = self.path.clone();
+        let tmp = self.tmp_path.take().unwrap_or_else(|| path.clone());
         sink.finish()?;
         let min_frames = (opts.min_file_time.max(0.0) * self.rate as f64).round() as u64;
         if delete_short && min_frames > 0 && self.seg_frames < min_frames {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&tmp);
             if opts.verbose > 0 {
                 eprintln!("pcmrecord: deleting short file {}", path.display());
+            }
+        } else if tmp != path {
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                eprintln!(
+                    "pcmrecord: rename {} -> {}: {e}",
+                    tmp.display(),
+                    path.display()
+                );
             }
         }
         self.seg_frames = 0;

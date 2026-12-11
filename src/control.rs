@@ -77,6 +77,9 @@ impl ControlClient {
         let cmd = UdpSocket::bind(wildcard(0))?;
         cmd.set_read_timeout(Some(Duration::from_millis(20)))?;
         let _ = cmd.set_multicast_loop_v4(true);
+        // control.c sends commands through `output_mcast` with the default EF
+        // TOS byte.
+        crate::multicast::set_socket_tos(&cmd, crate::multicast::DEFAULT_IP_TOS).ok();
         // Join the status group only for multicast.  For a unicast status
         // address radiod itself owns that port; binding it here with
         // SO_REUSEPORT would let the kernel divert our own command datagrams

@@ -510,9 +510,8 @@ fn main() {
         eprintln!("packetd: at least one --pcm-in or --status-in is required");
         exit(2);
     }
-    if let Some(tos) = tos {
-        set_default_tos(tos);
-    }
+    // packetd.c defaults IP_tos to 0.
+    set_default_tos(tos.unwrap_or(0));
     let name = name.unwrap_or(program);
     let hostname = local_hostname();
     let out_dest: SocketAddr = parse_dest(&output, 5004).unwrap_or_else(|e| {

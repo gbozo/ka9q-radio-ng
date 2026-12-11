@@ -79,6 +79,14 @@ following verified divergences were fixed:
   failed sends still count as output packets; filter setters reject
   non-finite values; and DNS-disabled group hashing includes a `,iface`
   suffix like modes.c.
+- **Config/tool detail parity (seventh wave).** Demod-specific de-emphasis
+  defaults are no longer invented (C's `set_defaults()` sees only the IDLE
+  template); `-N/--name` seeds the default status name and description;
+  `except` matching is exact and rasters consume exactly three positional
+  tokens with C's 2000-channel cap; DNS-disabled group hashing includes the
+  `,iface` suffix; per-tool TOS defaults and `control` command TOS match C;
+  `pcmrecord` writes `<name>.tmp` and renames on close; and monitor's
+  `--exec` uses a shell.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking

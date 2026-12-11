@@ -76,6 +76,8 @@ fn resample(input: &[f32], channels: usize, in_rate: u32, out_rate: u32) -> Vec<
 }
 
 fn main() {
+    // opussend.c defaults to AF12 TOS (48).
+    ka9q_radio::multicast::set_default_tos(48);
     let mut dest: SocketAddr = "239.0.0.1:5004".parse().unwrap();
     let mut ssrc = 0x4f50_5553;
     // C defaults to "32" kb/s, converted below.

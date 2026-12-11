@@ -263,6 +263,12 @@ impl Radiod {
         if cfg.demo {
             frontend_cfg.hardware = "sig_gen".into();
         }
+        // C's `Description` defaults to `Name` when the config does not set one.
+        if !frontend_cfg.description_explicit {
+            if let Some(name) = &cfg.name {
+                frontend_cfg.description = name.clone();
+            }
+        }
         let source = create_source(&frontend_cfg)?;
 
         // Fundamental FFT block length; blocktime is recomputed from the
@@ -301,7 +307,19 @@ impl Radiod {
         };
         frontend.if_power = 0.0;
 
-        let status_spec = dict.get_string("global", "status", "radiod.local");
+        let status_spec = match dict.get("global", "status") {
+            Some(s) => s.to_string(),
+            // radio.c builds `<short-hostname>-<Name>.local` when no status is
+            // configured.  Preserve the port's historical `radiod.local`
+            // default unless `-N/--name` was actually given.
+            None => match &cfg.name {
+                Some(n) => {
+                    let host = crate::report::local_hostname();
+                    format!("{host}-{n}.local")
+                }
+                None => "radiod.local".to_string(),
+            },
+        };
         let (status_addr, status_iface) = resolve_status(&status_spec, dns)?;
         // A suffix on `status` applies to the metadata/control sockets, not to
         // channel outputs.
@@ -1259,7 +1277,9 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
             value
         }
     };
-    // raster/raster0..9 = "start stop step"
+    // raster/raster0..9 = "start stop step" (radio.c consumes exactly three
+    // tokens and fails the whole directive if any is invalid).
+    const MAX_CHANNELS: usize = 2000;
     for i in -1..10 {
         let key = if i < 0 {
             "raster".to_string()
@@ -1269,20 +1289,26 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
         let Some(value) = sec.get(&key) else {
             continue;
         };
-        let tokens: Vec<f64> = value
-            .split_whitespace()
-            .filter_map(|t| crate::config::parse_frequency(t, true))
-            .collect();
-        if tokens.len() < 3 || tokens[0] <= 0.0 || tokens[1] <= 0.0 || tokens[2] <= 0.0 {
+        let mut tokens = value.split_whitespace();
+        let (Some(a), Some(b), Some(c)) = (tokens.next(), tokens.next(), tokens.next()) else {
+            continue;
+        };
+        let (Some(mut start), Some(mut stop), Some(step)) = (
+            crate::config::parse_frequency(a, true),
+            crate::config::parse_frequency(b, true),
+            crate::config::parse_frequency(c, true),
+        ) else {
+            continue;
+        };
+        if start <= 0.0 || stop <= 0.0 || step <= 0.0 {
             continue;
         }
-        let (mut start, mut stop, step) = (tokens[0], tokens[1], tokens[2]);
         if start > stop {
             std::mem::swap(&mut start, &mut stop);
         }
         let t = tone(i);
         let mut f = start;
-        while f < stop {
+        while f < stop && freqs.len() < MAX_CHANNELS {
             freqs.push((f, t));
             f += step;
         }
@@ -1299,6 +1325,9 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
         };
         let t = tone(i);
         for token in value.split_whitespace() {
+            if freqs.len() >= MAX_CHANNELS {
+                break;
+            }
             if let Some(f) = crate::config::parse_frequency(token, true) {
                 if f >= 0.0 {
                     freqs.push((f, t));
@@ -1323,7 +1352,8 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
         }
     }
     if !excluded.is_empty() {
-        freqs.retain(|(f, _)| !excluded.iter().any(|e| (e - f).abs() < 1e-6));
+        // radio.c sorts and uses bsearch, i.e. exact equality.
+        freqs.retain(|(f, _)| !excluded.contains(f));
     }
     freqs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     freqs

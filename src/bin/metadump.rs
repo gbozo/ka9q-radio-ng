@@ -44,6 +44,8 @@ fn usage() {
 }
 
 fn main() {
+    // metadump.c uses TOS 0.
+    ka9q_radio::multicast::set_default_tos(0);
     let mut status = None;
     let mut iface = None;
     let mut raw = false;

@@ -102,6 +102,8 @@ fn usage() {
 }
 
 fn main() {
+    // powers.c leaves IP_tos at 0.
+    ka9q_radio::multicast::set_default_tos(0);
     let mut raw = RawArgs {
         legacy: false,
         s_value: None,

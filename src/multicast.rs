@@ -608,7 +608,12 @@ pub fn bind_to_iface(socket: &Socket, iface: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
-fn set_tos(socket: &Socket, tos: i32) -> io::Result<()> {
+/// Set the IP TOS byte on an already-open socket.
+pub fn set_socket_tos<T: AsRawFd>(socket: &T, tos: i32) -> io::Result<()> {
+    set_tos(socket, tos)
+}
+
+fn set_tos<T: AsRawFd>(socket: &T, tos: i32) -> io::Result<()> {
     let fd = socket.as_raw_fd();
     let rc = unsafe {
         libc::setsockopt(

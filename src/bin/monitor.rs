@@ -374,9 +374,13 @@ fn main() {
     let mut sink = match (&output, stdout, &exec) {
         (_, true, _) => Sink::RawStdout,
         (_, _, Some(cmd)) => {
-            let mut parts = cmd.split_whitespace();
-            let prog = parts.next().unwrap_or("aplay");
-            match Command::new(prog).args(parts).stdin(Stdio::piped()).spawn() {
+            // Use a shell so quoted arguments work (C's popen path).
+            match Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .stdin(Stdio::piped())
+                .spawn()
+            {
                 Ok(c) => Sink::Pipe(c),
                 Err(e) => {
                     eprintln!("monitor: cannot start {cmd}: {e}");

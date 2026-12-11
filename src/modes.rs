@@ -377,38 +377,14 @@ impl Default for ChannelConfig {
 }
 
 impl ChannelConfig {
-    /// Apply the built-in defaults for the selected demodulator (the runtime
-    /// part of `set_defaults()`).
+    /// Apply the built-in defaults for the selected demodulator.
+    ///
+    /// C calls `set_defaults()` once on the still-IDLE template *before* any
+    /// preset is loaded, so the FM/WFM de-emphasis branches never fire; a
+    /// preset that wants de-emphasis must set `deemph-tc`/`deemph-gain`
+    /// itself.  Keep this hook for callers but do not invent values.
     pub fn apply_demod_defaults(&mut self) {
-        match self.demod {
-            DemodType::Fm => {
-                if !self.deemph_tc_set {
-                    self.deemph_tc_us = DEFAULT_NBFM_TC * 1e6;
-                    self.deemph_tc_set = true;
-                }
-                if !self.deemph_gain_set {
-                    self.deemph_gain = dB2voltage(DEFAULT_NBFM_DEEMPH_GAIN_DB);
-                    self.deemph_gain_set = true;
-                }
-            }
-            DemodType::Wfm => {
-                if !self.deemph_tc_set {
-                    self.deemph_tc_us = DEFAULT_WFM_TC * 1e6;
-                    self.deemph_tc_set = true;
-                }
-                if !self.deemph_gain_set {
-                    self.deemph_gain = dB2voltage(DEFAULT_WFM_DEEMPH_GAIN_DB);
-                    self.deemph_gain_set = true;
-                }
-                // set_defaults() does not touch the channel/output rate; the
-                // WFM demodulator forces its own 48 kHz audio rate.  Only
-                // default an unset channel count.
-                if self.channels == 0 {
-                    self.channels = 2;
-                }
-            }
-            _ => {}
-        }
+        // Deliberately empty: see above.
     }
 
     /// De-emphasis one-pole coefficient for the actual processing rate.
@@ -1451,12 +1427,14 @@ mod tests {
     }
 
     #[test]
-    fn fm_without_explicit_deemphasis_gets_defaults() {
+    fn fm_without_explicit_deemphasis_stays_flat() {
         let mut cfg = ChannelConfig::default();
         cfg.demod = DemodType::Fm;
         cfg.apply_demod_defaults();
-        assert!((cfg.deemph_tc_us - DEFAULT_NBFM_TC * 1e6).abs() < 0.01);
-        assert!((cfg.deemph_gain - dB2voltage(DEFAULT_NBFM_DEEMPH_GAIN_DB)).abs() < 1e-6);
+        // C's set_defaults() sees only the IDLE template, so no FM defaults are
+        // injected; the template's flat `fm.rate = 1` remains.
+        assert_eq!(cfg.deemph_tc_us, 0.0);
+        assert!((cfg.deemph_gain - 1.0).abs() < 1e-6);
     }
 
     #[test]
