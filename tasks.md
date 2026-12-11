@@ -103,6 +103,16 @@ following verified divergences were fixed:
   AIS/VDL2. Cargo now builds through sccache via
   `scripts/sccache-wrapper.sh` (plain `rustc` fallback) with incremental
   compilation disabled.
+- **serverrs web stack gated (tenth wave).** The vendored `serverrs` is now a
+  library subset: a new `webserver` feature (in serverrs's defaults but not in
+  this port's dependency) gates the HTTP API, streaming codecs, edge service,
+  FFT history, full WebSocket client stack, dongle manager/recorder/scan/
+  rtltcp/demo/RADE, and the standalone binary. With it off, Cargo no longer
+  compiles `axum`, `reqwest`, `tower`, `tower-http`, `tokio-tungstenite`,
+  `csv`, `hmac`, `sha1`/`sha2`, `futures-util`, `uuid`, `chrono`, `flate2` or
+  `tracing-subscriber`; the root lockfile shrank by ~1,380 lines. Native
+  drivers, raw decoders and persistence are unchanged, and `serverrs`'s own
+  default/`--bin serverrs` build still compiles with `webserver` enabled.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking

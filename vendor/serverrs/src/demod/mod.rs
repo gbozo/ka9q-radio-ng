@@ -7,21 +7,29 @@ use num_complex::Complex32;
 
 pub mod agc;
 pub mod am;
+#[cfg(feature = "webserver")]
 pub mod cquam;
+#[cfg(feature = "webserver")]
 pub mod cw;
 pub mod fm;
 pub mod if_filter;
+#[cfg(feature = "webserver")]
 pub mod rds;
+#[cfg(feature = "webserver")]
 pub mod sam;
 pub mod ssb;
 
 pub use agc::Agc;
 pub use am::AmDemod;
+#[cfg(feature = "webserver")]
 pub use cquam::CquamDemod;
+#[cfg(feature = "webserver")]
 pub use cw::CwDemod;
 pub use fm::{FmMonoDemod, FmStereoDemod, SimpleFir};
 pub use if_filter::{IfFilter, AM_IF_TAPS, CW_IF_TAPS};
+#[cfg(feature = "webserver")]
 pub use rds::{EonEntry, RdsData, RdsDecoder, PTY_NAMES};
+#[cfg(feature = "webserver")]
 pub use sam::SamDemod;
 pub use ssb::{SsbDemod, SsbMode};
 

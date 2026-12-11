@@ -40,6 +40,9 @@ Current baseline at handoff:
 - Builds use sccache automatically via `.cargo/config.toml` +
   `scripts/sccache-wrapper.sh` when it is installed; incremental compilation
   is disabled so sccache can cache artifacts.
+- The vendored `serverrs` is built without its `webserver` feature; only the
+  native drivers, decoder workers and SQLite store are compiled. Its full web
+  stack remains available if that feature is enabled.
 - A fresh five-way convergence audit (demods, DSP, config/modes,
   daemon/pipeline, CLI tools) was applied in five local commits on
   2026-12-11; see the latest entries in `PARITY_LOG.md` and `tasks.md`.

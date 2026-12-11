@@ -45,6 +45,12 @@ without sccache. Incremental compilation is disabled there because sccache
 cannot cache incremental artifacts. Override the cache location with
 `SCCACHE_DIR`, or point `RUSTC_WRAPPER` at a different wrapper if needed.
 
+The vendored `serverrs` is built as a library subset. Its `webserver` feature
+(the HTTP API, WebSocket clients, streaming codecs, FFT history and dongle
+manager) is in serverrs's own defaults but is **not** enabled by this crate,
+so `radiod` only compiles the native drivers, decoder workers and SQLite
+persistence it actually uses.
+
 The default features include Opus (`libopus` must be present).  A
 dependency-free build is:
 
