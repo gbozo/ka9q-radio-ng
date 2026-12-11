@@ -281,7 +281,8 @@ pub struct FilterOutput {
     /// Per-block phase correction when the FFT bin shift is not a multiple of
     /// the overlap factor (`chan->filter.phase_adjust`).
     phase_adjust: Phase,
-    /// Last bin shift; `i32::MIN` forces the phase adjustment on first tune.
+    /// Last bin shift; a deliberately bizarre initial value (as in modes.c)
+    /// forces the phase adjustment on the first tune.
     bin_shift: i32,
     work: Vec<Complex32>,
     /// Scratch buffer used by [`FilterOutput::process`].
@@ -332,7 +333,7 @@ impl FilterOutput {
             fine_phase: 0,
             fine_slope: 0.0,
             phase_adjust: 0,
-            bin_shift: i32::MIN,
+            bin_shift: -1_000_999,
             work: vec![Complex32::new(0.0, 0.0); out_points],
             process_buf: vec![Complex32::new(0.0, 0.0); out_len],
         }
@@ -534,8 +535,12 @@ impl FilterOutput {
         let n_out = self.out_points as i64;
         let n_in = frame.points as i64;
         let inverted = self.shift < 0;
-        let lo = if inverted { 1 - n_in } else { 0 };
-        let hi = if inverted { 1 } else { n_in };
+        // C keeps only `N/2 + 1` bins in the master spectrum for a real
+        // front end, so anything beyond the input Nyquist is blanked rather
+        // than copied from the Hermitian mirror.
+        let half = if self.input_real { n_in / 2 } else { n_in };
+        let lo = if inverted { 1 - (half + 1) } else { 0 };
+        let hi = if inverted { 1 } else { half + 1 };
         let mut wp = ((n_out + 1) / 2) as usize;
         if wp as i64 == n_out {
             wp = 0;
@@ -641,14 +646,16 @@ impl FilterOutput {
         if n_out % 2 == 0 {
             self.work[s_bins - 1].im = 0.0;
         }
+        // filter.c unconditionally zeroes `s_fdomain[(s_bins+1)/2]`; for a
+        // REAL output this is the ~Fs/4 bin, which C keeps as a one-bin notch.
+        let notch = (s_bins + 1) / 2;
+        if notch < s_bins {
+            self.work[notch] = Complex32::new(0.0, 0.0);
+        }
         // Mirror onto the negative frequencies: this is the c2r step.
         for k in 1..(n_out + 1) / 2 {
             self.work[n_out - k] = self.work[k].conj();
         }
-        // NOTE: filter.c also unconditionally zeroes bin (s_bins+1)/2 after
-        // the isb block; for a REAL output that lands in the passband (12 kHz
-        // for a 48 kHz audio filter) and looks accidental ("?necessary?" in
-        // the source), so it is deliberately not reproduced here.
     }
 
     /// Apply the fine-tuning NCO and per-block phase correction, matching
@@ -682,11 +689,7 @@ impl FilterOutput {
             let r = shift.rem_euclid(overlap) as u128;
             self.phase_adjust = ((r << 64) / overlap as u128) as u64;
             let delta = self.bin_shift.wrapping_sub(shift);
-            let r = if self.bin_shift == i32::MIN {
-                0
-            } else {
-                delta.rem_euclid((2 * overlap) as i32) as u128
-            };
+            let r = delta.rem_euclid((2 * overlap) as i32) as u128;
             let adjustment = ((r << 64) / (2 * overlap) as u128) as u64;
             self.fine_phase = self.fine_phase.wrapping_add(adjustment);
             self.bin_shift = shift;

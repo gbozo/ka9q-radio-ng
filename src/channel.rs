@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use num_complex::Complex32;
 
@@ -983,7 +984,9 @@ impl ChannelRuntime {
         frame: &InputFrame,
         frontend_freq: f64,
     ) -> Result<Option<FrameOutput>> {
-        self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
+        // C reports `chan->filter.out.sample_index`, the absolute front-end
+        // sample index of the block start (not a per-channel counter).
+        self.input_samples = frame.sample_index;
         if !self.rtp_primed {
             let rate = if self.opus.is_some() {
                 self.opus_rate
@@ -1278,8 +1281,10 @@ impl ChannelRuntime {
             }
             let mut chunk = queued.min(max_frames);
             if self.opus.is_some() {
-                // Opus packets must use a legal frame size.
-                const OPUS_FRAMES: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
+                // Opus packets must use a legal frame size (rtp.c includes
+                // the 80/100 ms sizes used by newer libopus releases).
+                const OPUS_FRAMES: [usize; 9] =
+                    [120, 240, 480, 960, 1920, 2880, 3840, 4800, 5760];
                 chunk = OPUS_FRAMES
                     .iter()
                     .rev()
@@ -1313,6 +1318,10 @@ impl ChannelRuntime {
                 self.rtp.timestamp = self.rtp.timestamp.wrapping_add(chunk as u32);
             }
             self.queue_age = 0;
+            // audio.c sleeps 1 ms between packets when `pacing` is enabled.
+            if self.cfg.pacing && self.out_queue.len() / channels > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         if self.out_queue.is_empty() {
             self.queue_age = 0;

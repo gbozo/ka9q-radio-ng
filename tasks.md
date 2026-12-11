@@ -59,6 +59,12 @@ following verified divergences were fixed:
   recordings keep the companded WAV format and pad with encoded silence.
   opusd now honours `-B`, `-f`, `-x`, `-l`, `-s`, `-p`, `-N`, `-V`, rejects
   unknown options, and uses the C 80-second/blocktime encoder-reset rule.
+- **Filter/output parity (fourth wave).** `INPUT_SAMPLES` now reports the
+  absolute block-start sample index; real-input bin selection is limited to
+  `N/2+1` master bins; the C real-output `(s_bins+1)/2` notch is reproduced;
+  the first-tune phase adjustment uses C's deliberate initial `bin_shift`
+  instead of skipping it; Opus may emit 80/100 ms packets; and `pacing` now
+  sleeps 1 ms between packets as `audio.c` does.
 - **Status target naming.** `status = name` appends `.local` before DNS
   resolution/hashing, matching `ensure_suffix()` in radio.c.
 - **Shutdown.** radiod's signal watcher force-exits after 2 s if a blocking
