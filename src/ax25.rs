@@ -380,6 +380,8 @@ pub struct AprsPacket {
     pub path: String,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// Altitude in metres from the standard `/A=feet` comment field.
+    pub altitude: Option<f64>,
     pub symbol_table: char,
     pub symbol: char,
     pub comment: String,
@@ -454,6 +456,16 @@ impl AprsPacket {
         self.symbol = sym;
         if b.len() > 19 {
             self.comment = String::from_utf8_lossy(&b[19..]).to_string();
+            if let Some(pos) = self.comment.find("/A=") {
+                let tail = &self.comment[pos + 3..];
+                let digits: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if let Ok(feet) = digits.parse::<f64>() {
+                    self.altitude = Some(feet * 0.3048);
+                }
+            }
         }
     }
 

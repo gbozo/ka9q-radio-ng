@@ -58,9 +58,10 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `ctcss` | `src/bin/ctcss.rs` | Tone generator/detector |
 | `wait-for-lan` | `src/bin/wait_for_lan.rs` | Interface/multicast readiness |
 | `aprs`, `aprsfeed`, `packetd` | `src/ax25.rs`, `src/afsk.rs`, corresponding bins | 1200 baud AFSK, HDLC, AX.25 and APRS position/status parsing |
+| `aprs` (rotator) | `src/bin/aprs_rotator.rs` | AX.25 RTP position → az/el/range and rotctld `set_pos` |
 | `cwd` | `src/bin/cwd.rs` | CW/Morse generator from a FIFO |
 | `jt-decoded` | `src/bin/decoderd.rs` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoding from PCM RTP |
-| `wd-record` | — | Not ported; `pcmrecord` covers the core recording flows but not wd-record's database/metadata workflow |
+| `wd-record` | `src/bin/wd_record.rs` | WSPRDaemon-compatible option shim over `pcmrecord` (1-minute aligned `-W` files); wd-record-only database/sync options are not implemented |
 | `rdsd`, `stereod` | — | RDS/stereo DSP exists inside `radiod`; standalone daemons are not needed for the native path |
 | `pcmspawn` | covered by `pcmcat --exec` / `pcmrecord --exec` | Functional equivalent |
 

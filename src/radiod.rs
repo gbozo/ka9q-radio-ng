@@ -276,6 +276,7 @@ impl Radiod {
         cfg.blocktime = blocktime;
         let mut input = FilterInput::new(l, source.sample_rate(), overlap);
         input.set_real_input(source.is_real());
+        input.set_spur_notches(&frontend_cfg.spurs, source.sample_rate(), blocktime);
         let spec = input.spec();
 
         let source_description = source.description();

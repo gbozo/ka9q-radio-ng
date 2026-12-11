@@ -27,7 +27,9 @@ programs:
 | `ctcss` | CTCSS tone generator/detector and tone table |
 | `packetd` | Decode 1200 baud AFSK AX.25 from PCM and re-multicast frames |
 | `aprs` | Decode APRS from PCM and optionally feed APRS-IS |
+| `aprs-rotator` | C-style AX.25 APRS az/el/range and rotctld control |
 | `aprsfeed` | Forward AX.25/APRS RTP frames to APRS-IS |
+| `wd-record` | WSPRDaemon-style 1-minute aligned recorder shim over `pcmrecord` |
 | `decoderd` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoder |
 | `wait-for-lan` | Block until an interface and multicast group are ready |
 
@@ -58,10 +60,13 @@ cargo build --release --no-default-features
 ```
 
 The native RTL-SDR path is loaded at run time with `dlopen` (no build-time
-library), and SoapySDR is also opened at run time.  Airspy, Airspy HF+,
-HackRF, HydraSDR, ELAD, RX-888, Pluto, SDRplay, Lime, Fobos, BladeRF and
-Funcube are supported through SoapySDR when `hardware = soapy` (or one of
-those names) is configured.
+library), and SoapySDR is also opened at run time.  HackRF has a native
+libhackrf path (`hardware = hackrf`) with SoapySDR fallback.  Airspy,
+Airspy HF+, HydraSDR, ELAD, RX-888, Pluto, SDRplay, Lime, Fobos, BladeRF
+and Funcube are supported through SoapySDR when `hardware = soapy` (or one
+of those names) is configured.  `hardware = beam` combines two coherent IQ
+files using the same complex `a-amp`/`a-phase` and `b-amp`/`b-phase` weights
+as C; `spur = 14.074m,...` enables the input-FFT coherent spur notches.
 
 ## Quick start (synthetic front end)
 

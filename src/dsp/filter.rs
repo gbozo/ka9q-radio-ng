@@ -9,7 +9,7 @@
 use std::f32::consts::TAU;
 
 use num_complex::Complex32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::fft::{plan, FftPlan};
 use super::nco::{nco, set_nco, Phase};
@@ -52,6 +52,14 @@ impl InputSpec {
 /// The input thread only has to copy samples into `time`; a worker thread (or
 /// the same thread when `fft-threads = 0`) runs [`TimeBlock::complete`].  This
 /// is the Rust equivalent of the `struct fft_job` queue in filter.c.
+/// One coherent spur notch: C `struct notch_state`.
+#[derive(Debug, Clone)]
+struct NotchState {
+    bin: usize,
+    state: Complex32,
+    alpha: f32,
+}
+
 pub struct TimeBlock {
     pub jobnum: u64,
     pub sample_index: u64,
@@ -59,12 +67,22 @@ pub struct TimeBlock {
     pub points: usize,
     pub time: Vec<Complex32>,
     plan: Arc<FftPlan>,
+    notches: Arc<Mutex<Vec<NotchState>>>,
 }
 
 impl TimeBlock {
     /// Run the forward FFT and turn this into a published [`InputFrame`].
     pub fn complete(mut self) -> InputFrame {
         self.plan.forward(&mut self.time);
+        {
+            let mut notches = self.notches.lock().unwrap();
+            for n in notches.iter_mut() {
+                if n.bin < self.time.len() && n.alpha > 0.0 {
+                    n.state += n.alpha * (self.time[n.bin] - n.state);
+                    self.time[n.bin] -= n.state;
+                }
+            }
+        }
         InputFrame {
             jobnum: self.jobnum,
             sample_index: self.sample_index,
@@ -137,6 +155,7 @@ pub struct FilterInput {
     sample_index: u64,
     jobnum: u64,
     plan: Arc<FftPlan>,
+    notches: Arc<Mutex<Vec<NotchState>>>,
 }
 
 impl FilterInput {
@@ -179,7 +198,36 @@ impl FilterInput {
             sample_index: 0,
             jobnum: 0,
             plan,
+            notches: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Configure coherent spur notches, matching `radio.c`'s setup.
+    ///
+    /// `spurs` are frequencies in Hz.  DC is always included as C's sentinel
+    /// entry, and the adaptive state has C's 10 s time constant.
+    pub fn set_spur_notches(&mut self, spurs: &[f64], sample_rate: f64, blocktime: f64) {
+        let alpha = (1.0 - (-blocktime / 10.0).exp()) as f32;
+        let mut bins = Vec::new();
+        for hz in spurs {
+            if let Some((shift, _)) = FilterOutput::compute_tuning(self.points, sample_rate, *hz) {
+                let bin = shift.unsigned_abs() as usize;
+                if bin < self.points {
+                    bins.push(bin);
+                }
+            }
+        }
+        if !bins.contains(&0) {
+            bins.push(0); // C keeps DC as the list sentinel.
+        }
+        bins.dedup();
+        let mut notches = self.notches.lock().unwrap();
+        notches.clear();
+        notches.extend(bins.into_iter().map(|bin| NotchState {
+            bin,
+            state: Complex32::new(0.0, 0.0),
+            alpha,
+        }));
     }
 
     pub fn spec(&self) -> InputSpec {
@@ -225,6 +273,7 @@ impl FilterInput {
                 points: self.points,
                 time,
                 plan: self.plan.clone(),
+                notches: self.notches.clone(),
             });
             self.jobnum += 1;
             self.sample_index += self.block_len as u64;
@@ -1177,5 +1226,35 @@ mod tests {
                 "pilot filter output peak {peak} (phase {phase})"
             );
         }
+    }
+
+    #[test]
+    fn coherent_spur_notch_removes_the_bin() {
+        let fs = 8_000.0;
+        let block = 64usize;
+        let spur = 1_000.0f64;
+        let mut input = FilterInput::new(block, fs, 5);
+        let (shift, _) = FilterOutput::compute_tuning(input.points, fs, spur).unwrap();
+        let bin = shift.unsigned_abs() as usize;
+        // A long blocktime gives a fast test time constant (C uses /10).
+        input.set_spur_notches(&[spur], fs, 50.0);
+        let n = block * 200;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * spur as f32 * i as f32 / fs as f32;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect();
+        let frames = input.push(&samples);
+        let first = frames[0].spectrum[bin].norm();
+        let last = frames.last().unwrap().spectrum[bin].norm();
+        assert!(
+            first > 0.1,
+            "test tone did not land in bin {bin}: first {first}"
+        );
+        assert!(
+            last < first * 0.05,
+            "notch left bin {bin} at {last} (first {first})"
+        );
     }
 }

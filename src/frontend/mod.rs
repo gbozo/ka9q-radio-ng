@@ -4,7 +4,9 @@
 //! at run time (`libRTL-SDR` and SoapySDR via `dlopen`), so building the port
 //! does not require any SDR SDK.
 
+pub mod beam;
 pub mod file;
+pub mod hackrf;
 pub mod librtlsdr;
 pub mod rtl_tcp;
 pub mod sig_gen;
@@ -159,6 +161,20 @@ pub struct FrontendConfig {
     /// order after the generic gain/attenuation for devices whose gain is
     /// split across named stages.
     pub gain_stages: Vec<(String, f64)>,
+    /// Native HackRF stage settings: `lna-gain` is C's antenna/amp enable,
+    /// `mixer-gain` is libhackrf LNA and `if-gain` is VGA.
+    pub hackrf_amp: Option<u32>,
+    pub hackrf_lna: Option<u32>,
+    pub hackrf_vga: Option<u32>,
+    /// Coherent spur frequencies to notch in the input FFT (Hz).
+    pub spurs: Vec<f64>,
+    /// Two-input coherent file beamformer (`hardware = beam`).
+    pub beam_a: Option<PathBuf>,
+    pub beam_b: Option<PathBuf>,
+    pub beam_a_amp: f32,
+    pub beam_a_phase: f32,
+    pub beam_b_amp: f32,
+    pub beam_b_phase: f32,
     pub file: Option<PathBuf>,
     pub loop_file: bool,
     pub rtl_tcp: Option<SocketAddr>,
@@ -199,6 +215,16 @@ impl Default for FrontendConfig {
             library: None,
             bandwidth: None,
             gain_stages: Vec::new(),
+            hackrf_amp: None,
+            hackrf_lna: None,
+            hackrf_vga: None,
+            spurs: Vec::new(),
+            beam_a: None,
+            beam_b: None,
+            beam_a_amp: 1.0,
+            beam_a_phase: 0.0,
+            beam_b_amp: 1.0,
+            beam_b_phase: 0.0,
             file: None,
             loop_file: true,
             rtl_tcp: None,
@@ -396,11 +422,60 @@ impl FrontendConfig {
                 cfg.gain_stages.push(((*element).to_string(), v));
             }
         }
+        if hardware == "hackrf" {
+            cfg.hackrf_amp = dict
+                .get(&hardware, "lna-gain")
+                .and_then(|s| s.parse::<u32>().ok());
+            cfg.hackrf_lna = dict
+                .get(&hardware, "mixer-gain")
+                .and_then(|s| s.parse::<u32>().ok());
+            cfg.hackrf_vga = dict
+                .get(&hardware, "if-gain")
+                .and_then(|s| s.parse::<u32>().ok());
+        }
+        if let Some(list) = dict
+            .get(&hardware, "spurs")
+            .or_else(|| dict.get(&hardware, "spur"))
+        {
+            for item in list.split(',') {
+                if let Some(hz) = parse_number(item) {
+                    if hz.is_finite() {
+                        cfg.spurs.push(hz);
+                    }
+                }
+            }
+        }
         if let Some(v) = dict
             .get(&hardware, "file")
             .or_else(|| dict.get(&hardware, "path"))
         {
             cfg.file = Some(PathBuf::from(v));
+        }
+        if hardware == "beam" {
+            if let Some(v) = dict
+                .get(&hardware, "a")
+                .or_else(|| dict.get(&hardware, "input-a"))
+            {
+                cfg.beam_a = Some(PathBuf::from(v));
+            }
+            if let Some(v) = dict
+                .get(&hardware, "b")
+                .or_else(|| dict.get(&hardware, "input-b"))
+            {
+                cfg.beam_b = Some(PathBuf::from(v));
+            }
+            if let Some(v) = dict.get(&hardware, "a-amp").and_then(parse_number) {
+                cfg.beam_a_amp = v as f32;
+            }
+            if let Some(v) = dict.get(&hardware, "a-phase").and_then(parse_number) {
+                cfg.beam_a_phase = v as f32;
+            }
+            if let Some(v) = dict.get(&hardware, "b-amp").and_then(parse_number) {
+                cfg.beam_b_amp = v as f32;
+            }
+            if let Some(v) = dict.get(&hardware, "b-phase").and_then(parse_number) {
+                cfg.beam_b_phase = v as f32;
+            }
         }
         if let Some(v) = dict.get(&hardware, "loop") {
             cfg.loop_file = crate::config::parse_bool(v);
@@ -626,10 +701,16 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
             cfg.frequency,
         )?)),
         "rtlsdr" | "rtl-sdr" | "rtl" => Ok(Box::new(open_rtlsdr(cfg)?)),
-        "soapy" | "bladerf" | "funcube" | "airspy" | "airspyhf" | "hackrf" | "hydrasdr"
-        | "elad" | "rx888" | "pluto" | "sdrplay" | "lime" | "fobos" => {
-            Ok(Box::new(soapy::SoapySource::open(cfg)?))
-        }
+        "beam" => Ok(Box::new(beam::BeamSource::open(cfg)?)),
+        "hackrf" => match hackrf::HackRfSource::open(cfg) {
+            Ok(source) => Ok(Box::new(source)),
+            Err(e) => {
+                eprintln!("hackrf: native driver unavailable ({e}); falling back to SoapySDR");
+                Ok(Box::new(soapy::SoapySource::open(cfg)?))
+            }
+        },
+        "soapy" | "bladerf" | "funcube" | "airspy" | "airspyhf" | "hydrasdr" | "elad" | "rx888"
+        | "pluto" | "sdrplay" | "lime" | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
         other => Err(Error::config(format!(
             "unknown hardware '{other}' (use sig_gen, file, rtl_tcp, rtlsdr or soapy)"
         ))),

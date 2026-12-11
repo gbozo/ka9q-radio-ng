@@ -3382,6 +3382,31 @@ fn text_char(b: u8) -> u8 {
 /// Build a display string, optionally stopping at the RadioText CR
 /// terminator, and trimming trailing padding.
 fn decode_text(bytes: &[u8], stop_at_cr: bool) -> String {
+    // RDS2/UCS-2 text uses both bytes per character and typically has a
+    // zero high or low byte throughout.  Detect the common BE/LE forms
+    // before falling back to the 8-bit RDS character set.
+    if bytes.len() >= 4 {
+        let even_zero = bytes.iter().step_by(2).all(|b| *b == 0);
+        let odd_zero = bytes.iter().skip(1).step_by(2).all(|b| *b == 0);
+        if even_zero || odd_zero {
+            let big_endian = even_zero;
+            let mut out = String::with_capacity(bytes.len() / 2);
+            for pair in bytes.chunks_exact(2) {
+                let code = if big_endian {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                };
+                if code == 0 || (stop_at_cr && code == 0x0d) {
+                    break;
+                }
+                if let Some(c) = char::from_u32(code as u32) {
+                    out.push(c);
+                }
+            }
+            return out.trim_end_matches(' ').to_string();
+        }
+    }
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if stop_at_cr && (b == b'\r' || b == 0) {
@@ -5527,5 +5552,14 @@ mod tests {
         assert!(!registration.cb);
         assert_eq!(registration.server_control_bits, 0x0f);
         assert_eq!(registration.template_number, 5);
+    }
+
+    #[test]
+    fn rds2_ucs2_text_is_decoded() {
+        // "Hi" in UCS-2 BE and LE.
+        assert_eq!(decode_text(&[0x00, b'H', 0x00, b'i'], true), "Hi");
+        assert_eq!(decode_text(&[b'H', 0x00, b'i', 0x00], true), "Hi");
+        // Ordinary 8-bit RDS text still uses the RDS character set.
+        assert_eq!(decode_text(b"Rock", true), "Rock");
     }
 }

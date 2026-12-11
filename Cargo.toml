@@ -88,6 +88,14 @@ name = "cwd"
 path = "src/bin/cwd.rs"
 
 [[bin]]
+name = "aprs-rotator"
+path = "src/bin/aprs_rotator.rs"
+
+[[bin]]
+name = "wd-record"
+path = "src/bin/wd_record.rs"
+
+[[bin]]
 name = "ctcss"
 path = "src/bin/ctcss.rs"
 

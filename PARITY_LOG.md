@@ -153,7 +153,7 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 405 lib tests plus all bin/integration targets pass.
+10. Tests: 408 lib tests plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -190,12 +190,15 @@ Fixed in this pass:
 
 Remaining accepted gaps:
 
-1. RDS: full ISO databases, TMC decryption, RDS2/UCS-2 and standalone `rdsd`.
-2. Beam combining and spur notches; wideband spectrum history still comes
-   from overlap-save blocks rather than a raw A/D ring.
-3. Hardware settings still supplied only through Soapy vendor modules; no
-   native SDRplay/Airspy/HackRF etc. software AGC or `isreal`/bits overrides.
-   `elad`/`rx888` have no standard Soapy module at this C HEAD.
+1. RDS: core groups, AF/EON/RT+/TMC framing and RDS2-style UCS-2 text
+   decoding are present; full ISO location databases, TMC decryption and
+   multi-carrier RDS2 tuning remain.
+2. Two-file `hardware = beam` combining and configurable coherent spur
+   notches are in.  A true raw-A/D sample ring is still not retained; wideband
+   history is reconstructed from overlap-save blocks.
+3. Native HackRF (`libhackrf`) is wired ahead of Soapy with C gain/amp/bias
+   semantics.  SDRplay/Airspy/HydraSDR/etc. still use Soapy vendor modules and
+   do not have native software AGC or `isreal`/bits overrides.
 4. RTP reordering is now bounded per SSRC (80 ms hold, 64-packet window);
    the remaining receiver gap is stream-specific behaviour that C's monitor
    derives from its PortAudio clock.
@@ -206,9 +209,10 @@ Remaining accepted gaps:
 6. monitor accepts the C option names for rate/channels/device/playout/gain/
    config and paces stdout/exec output by wall clock; it still has no
    PortAudio backend (use `-R` with `aplay` or `--exec`).  control/powers/
-   metadump P3 CLI details and `aprs` (Rust AFSK/APRS vs C rotator/az-el
-   tool) remain.
-7. `cwd` is ported (`src/bin/cwd.rs`).  `wd-record` and obsolete `setfilt`,
-   `set_xcvr`, `show-pkt`, `show-sig` are not ported. `pcmspawn`,
-   `jt-decoded`, `rdsd` and `stereod` have functional replacements.
+   metadump P3 CLI details remain.  C-style rotator `aprs` is now available as
+   `aprs-rotator`; the original `aprs` binary keeps the AFSK decoder role.
+7. `cwd` is ported.  `wd-record` is available as a WSPRDaemon option shim over
+   `pcmrecord`; its database/sync/notch-only features remain separate work.
+   Obsolete `setfilt`, `set_xcvr`, `show-pkt`, `show-sig` are not ported.
+   `pcmspawn`, `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 
