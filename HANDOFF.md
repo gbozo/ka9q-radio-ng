@@ -102,8 +102,11 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - `wd-record` native WSPRDaemon path: `-W` minute state machine, PPS sync
   (`--sync-*`), 500 Hz I/Q notch, resync/short files, `-E`/`-q`/`-Y`, the
   C shared-memory diagnostic block, raw-arrival RTP diagnostics before
-  resequencing, and the per-second `check_stream_skew()` log.  Non-`-W`
-  recording still uses pcmrecord.
+  resequencing, and the per-second `check_stream_skew()` log.  Status beacons
+  are drained with the bounded non-blocking `AudioStream::poll_status()` after
+  each data receive attempt and applied to existing sessions, so the skew
+  clock advances during status-only periods even when no audio packets arrive.
+  Non-`-W` recording still uses pcmrecord.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   status extension TLVs.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
@@ -142,9 +145,12 @@ See `PARITY_LOG.md` open items. Highlights:
   `Start timesnap` and linear non-AGC `gain` fields, sequence/timestamp
   diagnostics use raw socket arrival order, `/proc/net/udp` queue depths feed
   the diagnostics, sessions use C's `{SSRC, PT, sender}` identity, queue
-  maxima reset per file, and the per-second stream-skew log follows C.  The
-  non-WD `starting offset` xattr remains zero (as in C's WD path); non-`-W`
-  recording still delegates to `pcmrecord`.
+  maxima reset per file, and the per-second stream-skew log follows C.
+  `AudioStream::poll_status()` drains status beacons during status-only
+  periods and existing sessions are refreshed from them, so status clocktime
+  and skew checks keep advancing even when no audio packets arrive.  The
+  non-WD `starting offset` xattr remains zero (as
+  in C's WD path); non-`-W` recording still delegates to `pcmrecord`.
 - PortAudio now carries C's per-session `wptr`/`qlen` correction against the
   callback clock, including timestamp-jump trim/silence, marker/restart
   resets and 0..1.5 s bounds.  The residual difference is architectural: one

@@ -176,6 +176,38 @@ pub struct RtpAnomalies {
 /// C `check_stream_skew()`'s active-stream window: one billion ns.
 pub const STREAM_SKEW_ACTIVE_NS: i64 = 1_000_000_000;
 
+/// C `check_stream_skew()`'s `static int64_t last_skew_ns` gate.
+///
+/// The gate is advanced by the latest status beacon clocktime, so skew checks
+/// continue at ~1 Hz during periods when status beacons arrive but no data
+/// packets do.  Keeping it separate from the socket loop makes the timing
+/// rules testable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamSkewGate {
+    last_clock_ns: i64,
+}
+
+impl StreamSkewGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_clock_ns(&self) -> i64 {
+        self.last_clock_ns
+    }
+
+    /// Return `true` when `clocktime_ns` is at least one status second after
+    /// the last check, then remember it.  This is C's
+    /// `(clocktime_ns - last_skew_ns) >= BILLION` test with a zero sentinel.
+    pub fn due(&mut self, clocktime_ns: i64) -> bool {
+        if clocktime_ns.saturating_sub(self.last_clock_ns) < STREAM_SKEW_ACTIVE_NS {
+            return false;
+        }
+        self.last_clock_ns = clocktime_ns;
+        true
+    }
+}
+
 /// One session's status snapshot for the once-per-second stream-skew log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSkewSample {
@@ -1714,6 +1746,80 @@ mod tests {
             idle_ns: STREAM_SKEW_ACTIVE_NS + 1,
         }];
         assert!(compute_stream_skews(&samples).is_empty());
+    }
+
+    #[test]
+    fn stream_skew_gate_runs_once_per_status_second() {
+        // C's `last_skew_ns` gate is driven by the status clocktime, not by
+        // data packets.  Sub-second status beacons must not rerun the check.
+        let mut gate = StreamSkewGate::new();
+        assert_eq!(gate.last_clock_ns(), 0);
+        assert!(gate.due(1_000_000_000));
+        assert_eq!(gate.last_clock_ns(), 1_000_000_000);
+
+        assert!(!gate.due(1_250_000_000));
+        assert!(!gate.due(1_750_000_000));
+        assert_eq!(gate.last_clock_ns(), 1_000_000_000);
+
+        // Exactly one second after the previous check is due, matching C's
+        // `>= BILLION` comparison.
+        assert!(gate.due(2_000_000_000));
+        assert_eq!(gate.last_clock_ns(), 2_000_000_000);
+        assert!(!gate.due(2_999_999_999));
+        assert!(gate.due(3_000_000_000));
+    }
+
+    #[test]
+    fn stream_skew_gate_advances_on_status_only_intervals() {
+        // No data packets arrive, but status beacons continue at 250 ms.
+        // The skew path still gets a fresh status clock and runs at ~1 Hz.
+        let mut gate = StreamSkewGate::new();
+        let base = 1_700_000_000_000_000_000i64;
+        let mut checks = 0;
+        let mut sample_clock = 0;
+        for step in 0..8 {
+            let clock = base + step * 250_000_000;
+            if gate.due(clock) {
+                checks += 1;
+                sample_clock = clock;
+            }
+        }
+        assert_eq!(checks, 2);
+        assert_eq!(sample_clock, base + 1_000_000_000);
+    }
+
+    #[test]
+    fn stream_skew_active_window_filters_idle_and_rate_less_streams() {
+        let rate = 48_000;
+        let clock = 1_700_000_000_000i64;
+        let samples = [
+            StreamSkewSample {
+                ssrc: 0x10,
+                sample_rate: rate,
+                clocktime_ns: clock,
+                time_snap: 0,
+                idle_ns: STREAM_SKEW_ACTIVE_NS - 1,
+            },
+            StreamSkewSample {
+                ssrc: 0x20,
+                sample_rate: rate,
+                clocktime_ns: clock,
+                time_snap: 0,
+                // Exactly one second idle: C uses a strict `< BILLION`.
+                idle_ns: STREAM_SKEW_ACTIVE_NS,
+            },
+            StreamSkewSample {
+                ssrc: 0x30,
+                sample_rate: 0,
+                clocktime_ns: clock,
+                time_snap: 0,
+                idle_ns: 0,
+            },
+        ];
+        let out = compute_stream_skews(&samples);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ssrc, 0x10);
+        assert_eq!(out[0].skew_ms, 0);
     }
 
     #[test]
