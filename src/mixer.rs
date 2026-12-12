@@ -21,6 +21,9 @@ struct MixSession {
     /// Interleaved samples already converted to the output rate/channels.
     pending: VecDeque<f32>,
     last_seen: Instant,
+    /// Most recent RTP timestamp.  A backward jump means the sender restarted;
+    /// discard the old queued audio rather than mixing two timelines.
+    last_timestamp: Option<u32>,
 }
 
 /// Resamples every accepted session to the configured output format and sums
@@ -88,6 +91,7 @@ impl RawMixer {
             resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
             pending: VecDeque::new(),
             last_seen: Instant::now(),
+            last_timestamp: None,
         });
         if entry.in_rate != in_rate || entry.in_ch != in_ch {
             // Sender restarted with a different format: start clean so the
@@ -98,9 +102,19 @@ impl RawMixer {
                 resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
                 pending: VecDeque::new(),
                 last_seen: Instant::now(),
+                last_timestamp: None,
             };
         }
         entry.last_seen = Instant::now();
+        if let Some(previous) = entry.last_timestamp {
+            let delta = pkt.timestamp.wrapping_sub(previous) as i32;
+            if delta < 0 {
+                // C's restart/old-sequence path resets the playout pointer.
+                entry.pending.clear();
+                entry.resampler = LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch);
+            }
+        }
+        entry.last_timestamp = Some(pkt.timestamp);
         if pkt.gap_samples > 0 {
             let frames = (pkt.gap_samples.min(MAX_GAP_FRAMES) as f64 * out_rate as f64
                 / in_rate as f64)
@@ -113,7 +127,9 @@ impl RawMixer {
             entry.pending.push_back(s);
         }
         // Bound latency if a session somehow runs far ahead of the others.
-        let cap = 2 * out_rate as usize * out_ch;
+        // C resets a playout queue above 1.5 s; dropping the oldest samples
+        // keeps the output clock from accumulating unbounded delay.
+        let cap = 3 * out_rate as usize / 2 * out_ch;
         while entry.pending.len() > cap {
             entry.pending.pop_front();
         }
@@ -201,6 +217,24 @@ mod tests {
     }
 
     #[test]
+    fn raw_mixer_resets_on_backward_timestamp() {
+        let mut m = RawMixer::new(48_000, 2);
+        m.set_playout_ms(100.0);
+        let mut first = raw_packet(1, 48_000, 2, 960, 0.25);
+        first.timestamp = 10_000;
+        m.push(&first);
+        let before = m.sessions[&1].pending.len();
+        assert!(before > 0);
+        let mut restarted = raw_packet(1, 48_000, 2, 960, -0.25);
+        restarted.timestamp = 10;
+        m.push(&restarted);
+        // The old 20 ms queue is discarded; only the restarted packet's
+        // resampled frames remain.
+        assert_eq!(m.sessions[&1].pending.len(), before);
+        assert_eq!(m.sessions[&1].last_timestamp, Some(10));
+    }
+
+    #[test]
     fn raw_mixer_sums_sessions() {
         let mut m = RawMixer::new(48_000, 2);
         for ssrc in [0x11, 0x22] {
@@ -212,6 +246,7 @@ mod tests {
                     resampler: LinearResampler::new(48_000, 48_000, 2, 2),
                     pending: VecDeque::from(vec![0.25f32; 16]),
                     last_seen: Instant::now(),
+                    last_timestamp: None,
                 },
             );
         }

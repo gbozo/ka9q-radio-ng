@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -41,7 +40,7 @@ fn usage() {
            -j, --jt                     K1JT file names\n\
            -m, --minfiletime SEC        substantial-file threshold (default 0.2)\n\
            -o, --source ADDR            accept data only from this source\n\
-           -r, --raw                    headerless output\n\
+           -r, --raw                    use .raw suffix (WD mode still writes a WAV header)\n\
            -s, --subdirs                SSRC/year/month/day subdirectories\n\
            -t, --timeout SEC            close idle files (default 20)\n\
            -v, --verbose                diagnostics\n\
@@ -361,6 +360,7 @@ struct Session {
     demod: String,
     description: String,
     source: SocketAddr,
+    multicast: SocketAddr,
     center_hz: i64,
     sink: Option<Sink>,
     path: PathBuf,
@@ -408,6 +408,7 @@ impl Session {
             demod: status.demod_type.name().to_string(),
             description: String::new(),
             source: pkt.source,
+            multicast: SocketAddr::from(([0, 0, 0, 0], 0)),
             center_hz: status.tune_freq.round() as i64,
             sink: None,
             path: PathBuf::new(),
@@ -461,16 +462,14 @@ impl Session {
                 } else {
                     (Box::new(io::stdout()), None)
                 };
-            if !args.raw {
-                let header = stream_wav_header(
-                    self.channels as u16,
-                    self.rate,
-                    format,
-                    self.center_hz,
-                    now_ns,
-                );
-                writer.write_all(&header)?;
-            }
+            let header = stream_wav_header(
+                self.channels as u16,
+                self.rate,
+                format,
+                self.center_hz,
+                now_ns,
+            );
+            writer.write_all(&header)?;
             self.sink = Some(Sink::Stream {
                 writer,
                 format,
@@ -493,20 +492,16 @@ impl Session {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        self.sink = Some(if args.raw {
-            let frame_bytes =
-                payload_frame_bytes(self.encoding, self.channels).unwrap_or(self.channels as usize);
-            Sink::Raw {
-                file: File::create(&self.path)?,
-                frame_bytes,
-            }
-        } else {
+        self.sink = Some({
             let format = WavSampleFormat::for_encoding(self.encoding).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("WD mode needs a PCM encoding, not {}", self.encoding.name()),
                 )
             })?;
+            // C's WSPRDaemon path calls start_wav_stream() even with --raw;
+            // --raw only changes the suffix (and skips the header in the
+            // ordinary, non-WD pcmrecord path).
             Sink::Wav(WavWriter::create_with_auxi_at_format(
                 &self.path,
                 self.channels as u16,
@@ -545,27 +540,6 @@ impl Session {
                 writer.write_all(&bytes)?;
                 if flush {
                     writer.flush()?;
-                }
-            }
-            Sink::Raw { file, frame_bytes } => {
-                let fb = *frame_bytes;
-                let byte_start = start_frame * fb;
-                let byte_end = end_frame * fb;
-                if fb > 0 && byte_end <= pkt.payload.len() {
-                    let mut bytes = pkt.payload[byte_start..byte_end].to_vec();
-                    if pkt.encoding == Encoding::S16Be {
-                        for pair in bytes.chunks_exact_mut(2) {
-                            pair.swap(0, 1);
-                        }
-                    }
-                    file.write_all(&bytes)?;
-                } else {
-                    let mut bytes = Vec::new();
-                    encode_pcm(samples, self.encoding, &mut bytes);
-                    file.write_all(&bytes)?;
-                }
-                if flush {
-                    file.flush()?;
                 }
             }
         }
@@ -610,10 +584,6 @@ impl Session {
 
 enum Sink {
     Wav(WavWriter),
-    Raw {
-        file: File,
-        frame_bytes: usize,
-    },
     Stream {
         writer: Box<dyn Write>,
         format: WavSampleFormat,
@@ -625,7 +595,6 @@ impl Sink {
     fn finish(self) -> io::Result<()> {
         match self {
             Sink::Wav(writer) => writer.finish(),
-            Sink::Raw { mut file, .. } => file.flush(),
             Sink::Stream {
                 mut writer,
                 mut child,
@@ -764,6 +733,7 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                 let is_sync = sync_ssrc != 0 && pkt.ssrc == sync_ssrc;
                 let session = sessions.entry(pkt.ssrc).or_insert_with(|| {
                     let mut s = Session::new(&pkt, &status, args);
+                    s.multicast = dest;
                     s.description = stream.frontend.description.clone();
                     s
                 });
@@ -1165,6 +1135,7 @@ fn write_wd_xattrs(path: &Path, session: &Session, args: &WdArgs) {
         set("frequency", &format!("{:.3}", session.freq_hz));
         set("demod", &session.demod);
         set("source", &session.source.to_string());
+        set("multicast", &session.multicast.to_string());
         let ns = session.machine.file_time_ns;
         let sec = ns.div_euclid(1_000_000_000);
         let nsec = ns.rem_euclid(1_000_000_000);
@@ -1183,6 +1154,23 @@ fn write_wd_xattrs(path: &Path, session: &Session, args: &WdArgs) {
             "total samples",
             &session.machine.total_file_samples.to_string(),
         );
+        let now = unix_time_ns() as i64;
+        let end_sec = now.div_euclid(1_000_000_000);
+        let end_nsec = now.rem_euclid(1_000_000_000);
+        set("end time", &format!("{end_sec}.{end_nsec:09}"));
+        if ns != 0 {
+            set("elapsed", &format!("{:.6}", (now - ns) as f64 / 1e9));
+            set(
+                "drift",
+                &format!(
+                    "{:.6}",
+                    (session.machine.file_time_ns - session.machine.wd_file_time_ns) as f64 / 1e9
+                ),
+            );
+        }
+        if args.sync_ssrc != 0 {
+            set("PPS RTP timestamp", &session.machine.start_ts.to_string());
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -135,10 +135,12 @@ Working rules for this pass:
    now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
    mixing, exact payloads and deterministic control selection. Remaining:
    F16 WAV uses C's nonstandard format, locale grouping is approximate, and
-   the PortAudio clock now drives monitor mixing, but per-session wptr
-   adjustments on long-term clock drift are simpler than C's.
-4. Front-end backends: librtlsdr and SoapySDR only; the per-device native
-   drivers and their calibrated gain tables were removed with `serverrs`.
+   the PortAudio clock now drives monitor mixing; backward RTP timestamps and
+   a 1.5 s queue bound cover the main drift cases, but C's exact per-session
+   wptr callback-time adjustment is not replicated.
+4. Front-end backends: native librtlsdr, libhackrf, libairspy, libairspyhf,
+   libbladeRF and libhydrasdr paths exist; SDRplay/RX-888/ELAD still use
+   SoapySDR.
    SoapySDR gain/attenuation now depends on the vendor module, and
    `if_power_max` has no C TLV.
 5. Packetd now follows per-SSRC sessions, status-driven input joins/rate
@@ -162,7 +164,7 @@ Working rules for this pass:
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 464 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 465 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -238,10 +240,10 @@ Remaining accepted gaps:
    resync/done state machine, minute-:00 starts, `--sync-ssrc`,
    `--sync-frequency`, `--sync-record`, PPS `--sync-pretrigger`, 500 Hz I/Q
    notch, `-E`/`-q`/`-Y`, and the C `/pcmrecord.bpsk-<pid>` diagnostic block.
-   Non-WD recording still delegates to `pcmrecord`.  Remaining WD differences:
-   `--raw` writes headerless data (C's WD path still writes a WAV header),
-   diagnostics see `pcmrecord`-style reordered packets rather than raw arrival
-   order, and the `user.*` xattr set is smaller than C's.  Obsolete `setfilt`,
+   Non-WD recording still delegates to `pcmrecord`.  WD `--raw` keeps C's WAV
+   header and the xattr set now covers timing/drift fields; remaining WD
+   differences are reordered-packet diagnostics and `/proc/net/udp`
+   queue-depth/skew logging.  Obsolete `setfilt`,
    `set_xcvr`, `show-pkt`, `show-sig` are not ported.  `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 

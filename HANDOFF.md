@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **464 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **465 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -131,9 +131,12 @@ See `PARITY_LOG.md` open items. Highlights:
   overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.
 - `if_power_max` has no C status TLV.
-- `wd-record --raw` writes headerless data (C's WD path writes a WAV header);
-  WD diagnostics observe pcmrecord-style reordered packets and only a subset
-  of C's `user.*` xattrs.
+- WD `--raw` now keeps C's WAV header and the xattr set includes timing/drift
+  fields; WD diagnostics still observe pcmrecord-style reordered packets, and
+  `/proc/net/udp` queue-depth/skew logging remains unported.
+- PortAudio now resets on backward RTP timestamps and bounds per-session
+  queues at C's 1.5 s, but does not replicate C's exact per-session `wptr`
+  callback-time correction.
 
 ## External-tooling caveat
 
