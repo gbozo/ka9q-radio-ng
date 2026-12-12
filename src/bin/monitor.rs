@@ -174,6 +174,20 @@ impl Sink {
     }
 }
 
+/// Preserve every input group in command-line order while dropping exact
+/// duplicates (C would open a separate receive thread per entry, including
+/// duplicates).  The current single-stream sink uses the first entry and
+/// reports the rest.
+fn dedup_groups(groups: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for group in groups {
+        if !out.contains(&group) {
+            out.push(group);
+        }
+    }
+    out
+}
+
 /// Numbered continuation for a split recording: `monitor-1.wav` becomes
 /// `monitor-1-2.wav`, leaving the original file intact.
 fn continuation_path(base: &Path, index: u32) -> PathBuf {
@@ -248,12 +262,14 @@ fn spawn_aplay(device: Option<&str>, rate: u32, channels: u8) -> Option<Sink> {
 fn usage() {
     eprintln!(
         "monitor {}\n\
-         usage: monitor [options] [config.conf]\n\
+         usage: monitor [options] [config.conf] [GROUP ...]\n\
          \n\
            -s, --group NAME       radiod status group\n\
-           -d, --data GROUP       audio multicast group (or config section with data=)\n\
+           -d, --data GROUP       audio multicast group (repeatable)\n\
+           -I, --input GROUP      C-compatible synonym for -d (repeatable)\n\
            --ssrc HEX             select one stream SSRC (default: latch first)\n\
-           -c, --channel NAME     config section to read data= from\n\
+           -c, --channel NAME     config section to read data= from (numeric\n\
+                                  values select 1 or 2 output channels)\n\
            --iface IFACE          network interface\n\
            --rate HZ              output rate (default 48000)\n\
            --channels N           output channels, 1 or 2 (default 2)\n\
@@ -281,7 +297,7 @@ fn usage() {
 
 fn main() {
     let mut status = None;
-    let mut data = None;
+    let mut groups: Vec<String> = Vec::new();
     let mut section = None;
     let mut iface = None;
     let mut rate = 48_000u32;
@@ -332,7 +348,7 @@ fn main() {
                     exit(2);
                 }
             }
-            "-d" | "-I" | "--data" | "--input" => data = Some(need(&mut it)),
+            "-d" | "-I" | "--data" | "--input" => groups.push(need(&mut it)),
             "-c" | "--channel" => {
                 let v = need(&mut it);
                 // C's -c takes the channel count; keep the port's section
@@ -411,7 +427,7 @@ fn main() {
                 if a.ends_with(".conf") || std::path::Path::new(&a).exists() {
                     config = Some(PathBuf::from(a));
                 } else {
-                    data = Some(a);
+                    groups.push(a);
                 }
             }
         }
@@ -422,12 +438,17 @@ fn main() {
             if status.is_none() {
                 status = Some(d.get_string("global", "status", "radiod.local").to_string());
             }
-            if data.is_none() {
+            // C monitor adds the [audio] input group before command-line
+            // groups (`Mcast_address_text[Nfds++] = input`).
+            if let Some(v) = d.get("audio", "input") {
+                groups.insert(0, v.to_string());
+            }
+            if groups.is_empty() {
                 let sec = section.clone().unwrap_or_else(|| "default".into());
                 if let Some(v) = d.get(&sec, "data") {
-                    data = Some(v.to_string());
+                    groups.push(v.to_string());
                 } else if let Some(v) = d.get("global", "data") {
-                    data = Some(v.to_string());
+                    groups.push(v.to_string());
                 }
             }
             // C monitor reads the [audio] section before command-line
@@ -500,10 +521,21 @@ fn main() {
     let status_dest = status
         .as_deref()
         .and_then(|s| ka9q_radio::multicast::parse_dest(s, ka9q_radio::DEFAULT_STAT_PORT).ok());
-    let Some(data_spec) = data else {
-        eprintln!("monitor: no data group; use -d GROUP or -c SECTION with config");
+    let groups = dedup_groups(groups);
+    let Some(data_spec) = groups.first().cloned() else {
+        eprintln!("monitor: no data group; use -d GROUP, -I GROUP or a positional group");
         exit(2);
     };
+    if groups.len() > 1 {
+        eprintln!(
+            "monitor: {} input groups requested; this port currently plays only the first ({}).",
+            groups.len(),
+            data_spec
+        );
+        for extra in &groups[1..] {
+            eprintln!("monitor:   not listened to yet: {extra}");
+        }
+    }
     let dest: SocketAddr =
         match ka9q_radio::multicast::parse_dest(&data_spec, ka9q_radio::DEFAULT_RTP_PORT) {
             Ok(d) => d,
@@ -791,6 +823,16 @@ fn main() {
 mod tests {
     use super::*;
     use ka9q_radio::audio::WavInfo;
+
+    #[test]
+    fn input_groups_are_retained_in_order_and_deduplicated() {
+        let groups = dedup_groups(vec![
+            "239.0.0.1:5004".into(),
+            "239.0.0.2:5004".into(),
+            "239.0.0.1:5004".into(),
+        ]);
+        assert_eq!(groups, vec!["239.0.0.1:5004", "239.0.0.2:5004"]);
+    }
 
     #[test]
     fn wav_continuation_keeps_the_base_recording() {

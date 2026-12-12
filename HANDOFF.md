@@ -107,7 +107,16 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   status descriptors together, and are applied to existing sessions, so the
   skew clock advances during status-only periods even when no audio packets
   arrive.
-  Non-`-W` recording still uses pcmrecord.
+  Non-`-W` recording still uses pcmrecord; `-x` forwards a one-shot length
+  limit (`pcmrecord --one-shot`) instead of reusing pcmrecord's `-L`
+  segmentation.
+- C CLI parity: `tune` accepts the full C option set (gain/RF gain/atten,
+  filter edges, mode, sample rate, channels, encoding, AGC, buffer, lifetime,
+  destination/source, sweep, quiet/verbose) and reports the tagged reply.
+  `pcmsend`/`opussend` live capture uses runtime PortAudio input with an
+  `arecord`/`parecord` fallback (WAV file mode is still available).
+  `monitor` retains repeated `-I` and positional groups; only the first is
+  played, and the limitation is reported explicitly.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   status extension TLVs.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
@@ -126,13 +135,26 @@ Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
 
 Still open: per-channel C `beam` weights on ordinary dual-I/Q channels, full
 RDS2 version-C/extra-stream semantics, live-preset updates for spectrum/RDS
-geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing, and the
-larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
+geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing.  The
+larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps from this audit are
+closed; `monitor` still plays only one input group at a time.
 
 ## Known accepted gaps
 
 See `PARITY_LOG.md` open items. Highlights:
 
+- PortAudio input for `pcmsend`/`opussend` uses the blocking `Pa_ReadStream`
+  path; without a usable input device it falls back to `arecord`/`parecord`.
+  An explicit PortAudio device *index* only works on the PortAudio path.
+  `opussend -f` enables in-band FEC but the C packet-loss-percentage control is
+  not exposed by the Rust Opus wrapper.
+- `wd-record -x` is one-shot for files; with `--stdout`/`--exec` it still
+  streams until the idle timeout because cat mode has no file length.
+- `monitor` accepts repeated `-I` and positional groups, but the current sink
+  plays only the first group and reports the rest.
+- `tune` follows C's short options where they conflict: `-s` is SSRC (not the
+  status group) and numeric `-c` is the channel count; use `--status` and
+  `--channel`/`--section` for the old port spellings.
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
 - Beam weights are used by the two-file `hardware = beam` source and by the

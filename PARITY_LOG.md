@@ -26,6 +26,19 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` remaining CLI parity gaps:
+  `tune` gained the C short/long option set (gain, RF gain/attenuation,
+  filter edges, mode/preset, sample rate, channels, encoding, AGC, buffer,
+  lifetime, destination, source, sweep rate/start/duration/period, quiet and
+  verbose), sends them in one tagged command, and reports the reply fields.
+  `pcmsend`/`opussend` regained C live mode (`-I`, `-R`, `-L`, `-p`, `-T`, and
+  `-B`/`-o`/`-x`/`-f` for Opus) using runtime PortAudio input with an
+  `arecord`/`parecord` fallback, while WAV file mode is unchanged.
+  `wd-record -x` without `-W` now asks `pcmrecord` for a one-shot length limit
+  (`--one-shot`) instead of segmenting.  `monitor` retains repeated `-I` and
+  positional groups and reports the current single-stream limitation.
+  Tests cover option parsing, one-shot file accounting, group retention and
+  the capture fallback argv.
 - `2026-12-12` WD stream-skew trigger during status-only periods:
   `AudioStream::recv_with_status()` polls the data and status descriptors
   together; `wd-record` refreshes existing sessions from `status_channels`, so

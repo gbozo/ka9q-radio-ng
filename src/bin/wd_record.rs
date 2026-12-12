@@ -5,8 +5,9 @@
 //! `--sync-ssrc` BPSK channel when configured, apply the optional 500 Hz
 //! notch, resync after a late first sample, and publish the C
 //! `/pcmrecord.bpsk-<pid>` diagnostic block.  Ordinary recording modes
-//! (without `-W`) continue to use the mature `pcmrecord` implementation, which
-//! is what the previous compatibility entry point already did.
+//! (without `-W`) continue to use the mature `pcmrecord` implementation;
+//! `-x` is forwarded as a one-shot length limit so it exits after one file
+//! instead of using pcmrecord's `-L` segmentation.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -113,7 +114,7 @@ fn pcmrecord_args(a: &WdArgs) -> Vec<String> {
     for _ in 0..a.verbose {
         out.push("-v".into());
     }
-    if a.length_limit > 0.0 {
+    if a.length_limit > 0.0 && a.max_length <= 0.0 {
         out.push("-L".into());
         out.push(a.length_limit.to_string());
     }
@@ -122,8 +123,11 @@ fn pcmrecord_args(a: &WdArgs) -> Vec<String> {
         out.push(format!("{:#x}", a.ssrc));
     }
     if a.max_length > 0.0 {
-        out.push("-x".into());
+        // C wd-record `-x` is a one-shot length limit, not pcmrecord's
+        // segmenting `-L`/`-x` synonym.
+        out.push("-L".into());
         out.push(a.max_length.to_string());
+        out.push("--one-shot".into());
     }
     if let Some(data) = &a.data {
         out.push(data.clone());
@@ -1423,5 +1427,50 @@ fn write_wd_xattrs(path: &Path, session: &Session, args: &WdArgs) {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (path, session, args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ka9q_radio::wd::WdArgs;
+
+    #[test]
+    fn max_length_is_forwarded_as_one_shot_length() {
+        let args = WdArgs {
+            directory: "/tmp".into(),
+            max_length: 5.0,
+            ..WdArgs::default()
+        };
+        let out = pcmrecord_args(&args);
+        assert!(out.windows(2).any(|w| w == ["-L", "5"]), "{out:?}");
+        assert!(out.iter().any(|a| a == "--one-shot"), "{out:?}");
+        assert!(!out.iter().any(|a| a == "-x"), "{out:?}");
+    }
+
+    #[test]
+    fn ordinary_length_still_segments() {
+        let args = WdArgs {
+            directory: "/tmp".into(),
+            length_limit: 30.0,
+            ..WdArgs::default()
+        };
+        let out = pcmrecord_args(&args);
+        assert!(out.windows(2).any(|w| w == ["-L", "30"]), "{out:?}");
+        assert!(!out.iter().any(|a| a == "--one-shot"), "{out:?}");
+    }
+
+    #[test]
+    fn max_length_wins_over_length_limit() {
+        let args = WdArgs {
+            directory: "/tmp".into(),
+            length_limit: 60.0,
+            max_length: 5.0,
+            ..WdArgs::default()
+        };
+        let out = pcmrecord_args(&args);
+        assert_eq!(out.iter().filter(|a| *a == "-L").count(), 1, "{out:?}");
+        assert!(out.windows(2).any(|w| w == ["-L", "5"]), "{out:?}");
+        assert!(out.iter().any(|a| a == "--one-shot"), "{out:?}");
     }
 }

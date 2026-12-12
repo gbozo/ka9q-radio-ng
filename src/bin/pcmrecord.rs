@@ -63,6 +63,10 @@ struct Options {
     jt: bool,
     prefix_source: bool,
     length: Option<f64>,
+    /// `--one-shot`: stop after one length-limited file per session.  This is
+    /// the C `wd-record -x` behaviour (it is deliberately not the same as
+    /// `pcmrecord -x`, which C treats as a `-L` synonym).
+    one_shot: bool,
     max_size: Option<u64>,
     min_file_time: f64,
     timeout: f64,
@@ -97,6 +101,8 @@ fn usage() {
            --wav, --no-ogg       force decoded WAV for Opus streams\n\
            -L, --length SEC      segment files by duration (--lengthlimit,\n\
                                  --limit and --max_length are synonyms)\n\
+           --one-shot            stop after one length-limited file per stream\n\
+                                 (wd-record -x semantics)\n\
            --max-size BYTES      segment files by data size\n\
            -m, --minfiletime SEC delete files shorter than this (default 0.2)\n\
            -t, --timeout SEC     close idle sessions (default 20)\n\
@@ -207,6 +213,7 @@ fn main() {
         jt: false,
         prefix_source: false,
         length: None,
+        one_shot: false,
         max_size: None,
         min_file_time: 0.2,
         timeout: 20.0,
@@ -267,6 +274,7 @@ fn main() {
             "--max-size" => {
                 opts.max_size = take_arg(&mut it, &a).parse::<u64>().ok().filter(|v| *v > 0);
             }
+            "--one-shot" => opts.one_shot = true,
             "-m" | "--minfiletime" | "--mintime" => {
                 opts.min_file_time = take_number(&mut it, &a).abs()
             }
@@ -520,6 +528,8 @@ struct Session {
     raw_warned: bool,
     /// Writing to `/dev/null` after a filename/permission failure.
     null: bool,
+    /// A `--one-shot` session has written its single file and must not reopen.
+    complete: bool,
     last_active: Instant,
 }
 
@@ -564,6 +574,7 @@ impl Session {
             rtp_end_timestamp: None,
             raw_warned: false,
             null: false,
+            complete: false,
             last_active: Instant::now(),
         }
     }
@@ -641,6 +652,14 @@ impl Session {
         );
         self.start_ns = plan.file_time_ns;
         self.remaining_frames = plan.limit_frames;
+        // C wd-record -x applies its length unconditionally, while pcmrecord
+        // -L only computes a budget when --pad/--reset (or -j) is active.
+        // --one-shot therefore supplies the budget itself.
+        if opts.one_shot && self.remaining_frames.is_none() {
+            if let Some(length) = opts.length.filter(|l| *l > 0.0) {
+                self.remaining_frames = Some((length * self.rate.max(1) as f64).round() as u64);
+            }
+        }
         if self.format == RecordFormat::Ogg && opts.raw && !self.raw_warned {
             eprintln!("pcmrecord: --raw ignored on Ogg Opus streams");
             self.raw_warned = true;
@@ -749,6 +768,9 @@ impl Session {
     }
 
     fn write(&mut self, pkt: &AudioPacket, opts: &Options, sender_ns: i64) -> io::Result<()> {
+        if self.complete {
+            return Ok(());
+        }
         let first_packet = self.sink.is_none();
         if first_packet {
             self.last_sender_ns = sender_ns;
@@ -803,6 +825,9 @@ impl Session {
                         self.seg_frames += written;
                         self.remaining_frames =
                             self.remaining_frames.map(|r| r.saturating_sub(written));
+                        if opts.one_shot && self.remaining_frames == Some(0) {
+                            self.finish_one_shot(opts)?;
+                        }
                         spp as u64
                     }
                     None => 0,
@@ -883,6 +908,10 @@ impl Session {
                 None => (u64::MAX, false),
             };
             if budget == 0 {
+                if opts.one_shot {
+                    self.finish_one_shot(opts)?;
+                    return Ok(total_frames);
+                }
                 self.rotate(opts)?;
                 continue;
             }
@@ -941,7 +970,21 @@ impl Session {
                 self.rotate(opts)?;
             }
         }
+        if opts.one_shot && self.remaining_frames == Some(0) {
+            self.finish_one_shot(opts)?;
+        }
         Ok(total_frames)
+    }
+
+    /// Close the single `--one-shot` file and refuse to reopen it.  This is
+    /// the C `wd-record -x` behaviour: unlike `-L`, it never starts a second
+    /// segment for the same stream.
+    fn finish_one_shot(&mut self, opts: &Options) -> io::Result<()> {
+        if !self.complete {
+            self.close_segment(false, opts)?;
+            self.complete = true;
+        }
+        Ok(())
     }
 
     /// Emit zero padding at the start of a `--pad` file.
@@ -1121,6 +1164,9 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                     continue;
                 }
                 *packets += 1;
+                if opts.one_shot && !sessions.is_empty() && sessions.values().all(|s| s.complete) {
+                    break;
+                }
                 if let Some(max) = opts.max_packets {
                     if *packets >= max {
                         break;
@@ -1134,12 +1180,22 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                     .filter(|(_, s)| {
                         now.duration_since(s.last_active).as_secs_f64() >= opts.timeout
                     })
+                    .filter(|(_, s)| !s.complete)
                     .map(|(k, _)| *k)
                     .collect();
                 for ssrc in stale {
-                    if let Some(mut s) = sessions.remove(&ssrc) {
+                    if opts.one_shot {
+                        // C closes the file on idle timeout and marks the
+                        // session complete; it stays in the table.
+                        if let Some(s) = sessions.get_mut(&ssrc) {
+                            let _ = s.finish_one_shot(opts);
+                        }
+                    } else if let Some(mut s) = sessions.remove(&ssrc) {
                         let _ = s.close_segment(true, opts);
                     }
+                }
+                if opts.one_shot && !sessions.is_empty() && sessions.values().all(|s| s.complete) {
+                    break;
                 }
             }
             Err(e) => {
@@ -1737,6 +1793,7 @@ mod tests {
             jt: false,
             prefix_source: false,
             length: None,
+            one_shot: false,
             max_size: None,
             min_file_time: 0.0,
             timeout: 20.0,
@@ -1832,6 +1889,32 @@ mod tests {
         assert_eq!(session.segment, 1);
         assert_eq!(session.seg_frames, 480);
         session.close_segment(false, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn one_shot_stops_after_one_length_limited_file() {
+        let path = temp_output("oneshot.wav");
+        let mut opts = options(path.clone());
+        opts.length = Some(0.01); // 480 frames at 48 kHz
+        opts.one_shot = true;
+        let mut packet = pcm_packet(0, false);
+        packet.samples = vec![0.1; 960];
+        packet.payload = vec![0; 1920];
+        packet.payload_len = 1920;
+        let mut session = Session::new(&packet, &opts, None, 0);
+        session.write(&packet, &opts, 0).unwrap();
+        // The surplus 480 frames are discarded instead of opening a second
+        // file, and a later packet is ignored.
+        assert!(session.complete);
+        assert_eq!(session.segment, 0);
+        assert!(session.sink.is_none());
+        session.write(&packet, &opts, 20_000_000).unwrap();
+        assert_eq!(session.segment, 0);
+        let mut f = File::open(&path).unwrap();
+        let info = ka9q_radio::audio::WavInfo::read(&mut f).unwrap();
+        let frames = info.data_len / 2;
+        assert_eq!(frames, 480);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
