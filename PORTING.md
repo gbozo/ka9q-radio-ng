@@ -44,7 +44,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `hydrasdr.c` | `src/frontend/hydrasdr.rs` (runtime `libhydrasdr` INT16 IQ; Soapy fallback) |
 | `soapy.c` | `src/frontend/soapy.rs` (runtime `dlopen`) |
 | `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
-| two-input beam (C `filter.c` weights) | `src/frontend/beam.rs` (`hardware = beam`, two IQ/WAV files) |
+| two-input beam (C `filter.c` weights) | `src/frontend/beam.rs` (`hardware = beam`, two IQ/WAV files; `hardware = beam-live`, two live sources) |
 
 ## User programs
 
@@ -111,7 +111,12 @@ Everything on the wire is intentionally compatible:
    Pluto, SDRplay, Lime, Fobos and Funcube use SoapySDR via `dlopen`.  The vendored
    `serverrs` native drivers have been removed.
    Coherent spur notches are applied in the shared input FFT; two-file beam
-   combining lives in `src/frontend/beam.rs`.
+   combining and the live two-front-end `beam-live` source live in
+   `src/frontend/beam.rs`.  C's `filter.c` beam path is per-channel
+   frequency-domain weighting on one dual-real-channel stream (Fobos direct
+   sampling), not two independently opened devices; the Rust live path applies
+   the equivalent constant complex weights in the time domain and rejects
+   unequal rates/frequencies instead of resampling.
 4. **Aux decoders.**  APRS/AX.25 and Bell 202 AFSK are native (`ax25.rs`,
    `afsk.rs`, `packetd`, `aprs`, `aprsfeed`).  The WSJT family is native via
    `decoderd` and `mfsk-core`, and `radiod` can run a decoder on any channel

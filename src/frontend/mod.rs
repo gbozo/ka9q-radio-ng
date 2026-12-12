@@ -205,6 +205,14 @@ pub struct FrontendConfig {
     pub beam_a_phase: f32,
     pub beam_b_amp: f32,
     pub beam_b_phase: f32,
+    /// Live two-front-end beamformer (`hardware = beam-live`).  Each input is
+    /// a complete front-end configuration parsed from its own section.
+    pub beam_live_a: Option<Box<FrontendConfig>>,
+    pub beam_live_b: Option<Box<FrontendConfig>>,
+    /// Section names supplying the live beam inputs (`[a]`/`[b]` by
+    /// default).  Kept so radiod does not mistake them for channel sections.
+    pub beam_live_a_section: Option<String>,
+    pub beam_live_b_section: Option<String>,
     pub file: Option<PathBuf>,
     pub loop_file: bool,
     pub rtl_tcp: Option<SocketAddr>,
@@ -278,6 +286,10 @@ impl Default for FrontendConfig {
             beam_a_phase: 0.0,
             beam_b_amp: 1.0,
             beam_b_phase: 0.0,
+            beam_live_a: None,
+            beam_live_b: None,
+            beam_live_a_section: None,
+            beam_live_b_section: None,
             file: None,
             loop_file: true,
             rtl_tcp: None,
@@ -287,17 +299,45 @@ impl Default for FrontendConfig {
     }
 }
 
+/// True for both spellings of the live beam keyword.
+fn is_beam_live_hw(hardware: &str) -> bool {
+    matches!(hardware, "beam-live" | "beam_live")
+}
+
 impl FrontendConfig {
     /// Parse `[global]` plus the hardware section named by `hardware =`.
     pub fn from_dictionary(dict: &Dictionary) -> Result<Self> {
-        let hardware = dict
-            .get_string("global", "hardware", "")
-            .to_ascii_lowercase();
+        Self::from_dictionary_section(dict, None)
+    }
+
+    /// Parse one input of a `hardware = beam-live` source.
+    ///
+    /// With `input_section = Some("a")` the hardware keyword and every
+    /// per-device key come from `[a]` instead of `[<hardware>]`, while
+    /// `[global]` still supplies the defaults (rate, frequency, interface).
+    fn from_dictionary_section(dict: &Dictionary, input_section: Option<&str>) -> Result<Self> {
+        let hardware = match input_section {
+            Some(section) => dict
+                .get_string(section, "hardware", "")
+                .to_ascii_lowercase(),
+            None => dict
+                .get_string("global", "hardware", "")
+                .to_ascii_lowercase(),
+        };
         let hardware = if hardware.is_empty() {
+            if let Some(section) = input_section {
+                return Err(Error::config(format!(
+                    "beam-live input [{section}] requires hardware = ..."
+                )));
+            }
             "sig_gen".to_string()
         } else {
             hardware
         };
+        // All per-device keys are read from this section.  For a normal
+        // source it is the hardware section; for a beam-live input it is the
+        // input section itself.
+        let hwsec: &str = input_section.unwrap_or(hardware.as_str());
         let mut cfg = Self::default();
         cfg.hardware = hardware.clone();
         cfg.if_fraction = if matches!(
@@ -329,38 +369,38 @@ impl FrontendConfig {
             .get("global", "iface")
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(dev) = dict.get(&hardware, "device") {
+        if let Some(dev) = dict.get(hwsec, "device") {
             cfg.device = dev.to_string();
         }
-        if let Some(v) = dict.get(&hardware, "description") {
+        if let Some(v) = dict.get(hwsec, "description") {
             cfg.description = v.to_string();
             cfg.description_explicit = true;
         }
-        if let Some(v) = dict.get(&hardware, "samprate").and_then(parse_number) {
+        if let Some(v) = dict.get(hwsec, "samprate").and_then(parse_number) {
             cfg.samprate = v;
         } else if let Some(v) = dict.get("global", &format!("{hardware}-samprate")) {
             cfg.samprate = parse_number(v).unwrap_or(cfg.samprate);
         }
-        if let Some(v) = dict.get(&hardware, "frequency").and_then(parse_number) {
+        if let Some(v) = dict.get(hwsec, "frequency").and_then(parse_number) {
             cfg.frequency = v;
         }
-        if let Some(v) = dict.get(&hardware, "calibrate").and_then(parse_number) {
+        if let Some(v) = dict.get(hwsec, "calibrate").and_then(parse_number) {
             cfg.calibrate = v;
         }
-        if let Some(v) = dict.get(&hardware, "converter").and_then(parse_number) {
+        if let Some(v) = dict.get(hwsec, "converter").and_then(parse_number) {
             cfg.converter = v;
         }
         if let Some(v) = dict
-            .get(&hardware, "ppm")
-            .or_else(|| dict.get(&hardware, "ppm-correction"))
-            .or_else(|| dict.get(&hardware, "ppm_correction"))
+            .get(hwsec, "ppm")
+            .or_else(|| dict.get(hwsec, "ppm-correction"))
+            .or_else(|| dict.get(hwsec, "ppm_correction"))
             .and_then(parse_number)
         {
             cfg.ppm = v.round() as i32;
         }
         if let Some(v) = dict
-            .get(&hardware, "if-fraction")
-            .or_else(|| dict.get(&hardware, "if_fraction"))
+            .get(hwsec, "if-fraction")
+            .or_else(|| dict.get(hwsec, "if_fraction"))
             .and_then(parse_number)
         {
             if v > 0.0 && v <= 0.5 {
@@ -368,7 +408,7 @@ impl FrontendConfig {
             }
         }
         for key in ["gain", "rfgain", "rxgain", "fegain", "rf-gain", "rf_gain"] {
-            if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, key).and_then(parse_number) {
                 cfg.gain = Some(v as f32);
                 break;
             }
@@ -376,19 +416,19 @@ impl FrontendConfig {
         for key in [
             "atten", "att", "rfatten", "featten", "rf-att", "rf_att", "rf-gr", "rf_gr",
         ] {
-            if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, key).and_then(parse_number) {
                 cfg.atten = Some(v as f32);
                 break;
             }
         }
         if let Some(v) = dict
-            .get(&hardware, "gaincal")
-            .or_else(|| dict.get(&hardware, "gain-cal"))
+            .get(hwsec, "gaincal")
+            .or_else(|| dict.get(hwsec, "gain-cal"))
             .and_then(parse_number)
         {
             cfg.gaincal = Some(v as f32);
         }
-        if let Some(v) = dict.get(&hardware, "agc") {
+        if let Some(v) = dict.get(hwsec, "agc") {
             cfg.agc = crate::config::parse_bool(v);
         } else if hardware == "funcube" {
             // funcube.c defaults AGC on.
@@ -396,19 +436,19 @@ impl FrontendConfig {
         }
         let bias_key = ["bias", "bias-t", "bias_tee", "bias-tee"]
             .iter()
-            .find(|k| dict.get(&hardware, k).is_some());
-        if let Some(v) = bias_key.and_then(|k| dict.get(&hardware, k)) {
+            .find(|k| dict.get(hwsec, k).is_some());
+        if let Some(v) = bias_key.and_then(|k| dict.get(hwsec, k)) {
             cfg.bias = crate::config::parse_bool(v);
         }
-        if let Some(v) = dict.get(&hardware, "isreal") {
+        if let Some(v) = dict.get(hwsec, "isreal") {
             cfg.is_real = crate::config::parse_bool(v);
         }
-        if let Some(v) = dict.get(&hardware, "bits") {
+        if let Some(v) = dict.get(hwsec, "bits") {
             cfg.bits = v.parse().unwrap_or(cfg.bits);
         }
         if let Some(v) = dict
-            .get(&hardware, "direct_sampling")
-            .or_else(|| dict.get(&hardware, "direct-sampling"))
+            .get(hwsec, "direct_sampling")
+            .or_else(|| dict.get(hwsec, "direct-sampling"))
         {
             cfg.direct_sampling =
                 v.parse()
@@ -423,36 +463,36 @@ impl FrontendConfig {
             };
         }
         if let Some(v) = dict
-            .get(&hardware, "offset_tuning")
-            .or_else(|| dict.get(&hardware, "offset-tuning"))
+            .get(hwsec, "offset_tuning")
+            .or_else(|| dict.get(hwsec, "offset-tuning"))
         {
             cfg.offset_tuning = crate::config::parse_bool(v);
         }
-        if let Some(v) = dict.get(&hardware, "serial") {
+        if let Some(v) = dict.get(hwsec, "serial") {
             cfg.serial = Some(v.to_string());
         }
-        if let Some(v) = dict.get(&hardware, "index") {
+        if let Some(v) = dict.get(hwsec, "index") {
             cfg.device_index = v.parse().unwrap_or(0);
         }
-        if let Some(v) = dict.get(&hardware, "channel") {
+        if let Some(v) = dict.get(hwsec, "channel") {
             cfg.soapy_channel = v.parse().unwrap_or(0);
         }
-        if let Some(v) = dict.get(&hardware, "format") {
+        if let Some(v) = dict.get(hwsec, "format") {
             cfg.soapy_format = Some(v.trim().to_ascii_uppercase());
         }
-        if let Some(v) = dict.get(&hardware, "antenna") {
+        if let Some(v) = dict.get(hwsec, "antenna") {
             if !v.is_empty() {
                 cfg.antenna = Some(v.to_string());
             }
         }
-        if let Some(v) = dict.get(&hardware, "library") {
+        if let Some(v) = dict.get(hwsec, "library") {
             if !v.is_empty() {
                 cfg.library = Some(v.to_string());
             }
         }
         if let Some(v) = dict
-            .get(&hardware, "bandwidth")
-            .or_else(|| dict.get(&hardware, "bw"))
+            .get(hwsec, "bandwidth")
+            .or_else(|| dict.get(hwsec, "bw"))
             .and_then(parse_number)
         {
             if v.is_finite() && v > 0.0 {
@@ -460,10 +500,10 @@ impl FrontendConfig {
             }
         }
         if let Some(v) = dict
-            .get(&hardware, "gain-stages")
-            .or_else(|| dict.get(&hardware, "gain_stages"))
-            .or_else(|| dict.get(&hardware, "gain-elements"))
-            .or_else(|| dict.get(&hardware, "gainstages"))
+            .get(hwsec, "gain-stages")
+            .or_else(|| dict.get(hwsec, "gain_stages"))
+            .or_else(|| dict.get(hwsec, "gain-elements"))
+            .or_else(|| dict.get(hwsec, "gainstages"))
         {
             cfg.gain_stages = parse_gain_stages(v)?;
         }
@@ -471,50 +511,50 @@ impl FrontendConfig {
         // modules expose the same stages under vendor names; translate the
         // common ones so existing configs keep their gain split.
         for (key, element) in c_gain_stage_keys(&hardware) {
-            if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, key).and_then(parse_number) {
                 cfg.gain_stages.push(((*element).to_string(), v));
             }
         }
         if hardware == "hackrf" {
             cfg.hackrf_amp = dict
-                .get(&hardware, "lna-gain")
+                .get(hwsec, "lna-gain")
                 .and_then(|s| s.parse::<u32>().ok());
             cfg.hackrf_lna = dict
-                .get(&hardware, "mixer-gain")
+                .get(hwsec, "mixer-gain")
                 .and_then(|s| s.parse::<u32>().ok());
             cfg.hackrf_vga = dict
-                .get(&hardware, "if-gain")
+                .get(hwsec, "if-gain")
                 .and_then(|s| s.parse::<u32>().ok());
         }
         if hardware == "airspy" {
             cfg.airspy_lna = dict
-                .get(&hardware, "lna-gain")
+                .get(hwsec, "lna-gain")
                 .and_then(|s| s.parse::<u8>().ok());
             cfg.airspy_mixer = dict
-                .get(&hardware, "mixer-gain")
+                .get(hwsec, "mixer-gain")
                 .and_then(|s| s.parse::<u8>().ok());
             cfg.airspy_vga = dict
-                .get(&hardware, "vga-gain")
+                .get(hwsec, "vga-gain")
                 .and_then(|s| s.parse::<u8>().ok());
             cfg.airspy_gainstep = dict
-                .get(&hardware, "gainstep")
+                .get(hwsec, "gainstep")
                 .and_then(|s| s.parse::<u32>().ok());
             cfg.airspy_linearity = dict
-                .get(&hardware, "linearity")
+                .get(hwsec, "linearity")
                 .map(crate::config::parse_bool)
                 .unwrap_or(false);
             cfg.airspy_lna_agc = dict
-                .get(&hardware, "lna-agc")
+                .get(hwsec, "lna-agc")
                 .map(crate::config::parse_bool)
                 .unwrap_or(false);
             cfg.airspy_mixer_agc = dict
-                .get(&hardware, "mixer-agc")
+                .get(hwsec, "mixer-agc")
                 .map(crate::config::parse_bool)
                 .unwrap_or(false);
         }
         if hardware == "airspyhf" {
             let get = |key: &str, default: bool| {
-                dict.get(&hardware, key)
+                dict.get(hwsec, key)
                     .map(crate::config::parse_bool)
                     .unwrap_or(default)
             };
@@ -525,9 +565,9 @@ impl FrontendConfig {
             cfg.airspyhf_lib_dsp = get("lib-dsp", true);
         }
         if hardware == "hydrasdr" {
-            let gain = |key: &str| dict.get(&hardware, key).and_then(|s| s.parse::<u8>().ok());
+            let gain = |key: &str| dict.get(hwsec, key).and_then(|s| s.parse::<u8>().ok());
             let flag = |key: &str| {
-                dict.get(&hardware, key)
+                dict.get(hwsec, key)
                     .map(crate::config::parse_bool)
                     .unwrap_or(false)
             };
@@ -537,7 +577,7 @@ impl FrontendConfig {
             cfg.hydrasdr_filter = gain("filter-gain");
             cfg.hydrasdr_vga = gain("vga-gain");
             cfg.hydrasdr_gainstep = dict
-                .get(&hardware, "gainstep")
+                .get(hwsec, "gainstep")
                 .and_then(|s| s.parse::<u32>().ok());
             cfg.hydrasdr_linearity = flag("linearity");
             cfg.hydrasdr_lna_agc = flag("lna-agc");
@@ -545,10 +585,7 @@ impl FrontendConfig {
             cfg.hydrasdr_mixer_agc = flag("mixer-agc");
             cfg.hydrasdr_filter_agc = flag("filter-agc");
         }
-        if let Some(list) = dict
-            .get(&hardware, "spurs")
-            .or_else(|| dict.get(&hardware, "spur"))
-        {
+        if let Some(list) = dict.get(hwsec, "spurs").or_else(|| dict.get(hwsec, "spur")) {
             for item in list.split(',') {
                 if let Some(hz) = parse_number(item) {
                     if hz.is_finite() {
@@ -557,51 +594,91 @@ impl FrontendConfig {
                 }
             }
         }
-        if let Some(v) = dict
-            .get(&hardware, "file")
-            .or_else(|| dict.get(&hardware, "path"))
-        {
+        if let Some(v) = dict.get(hwsec, "file").or_else(|| dict.get(hwsec, "path")) {
             cfg.file = Some(PathBuf::from(v));
         }
-        if hardware == "beam" {
-            if let Some(v) = dict
-                .get(&hardware, "a")
-                .or_else(|| dict.get(&hardware, "input-a"))
-            {
-                cfg.beam_a = Some(PathBuf::from(v));
+        if hardware == "beam" || is_beam_live_hw(&hardware) {
+            if hardware == "beam" {
+                if let Some(v) = dict.get(hwsec, "a").or_else(|| dict.get(hwsec, "input-a")) {
+                    cfg.beam_a = Some(PathBuf::from(v));
+                }
+                if let Some(v) = dict.get(hwsec, "b").or_else(|| dict.get(hwsec, "input-b")) {
+                    cfg.beam_b = Some(PathBuf::from(v));
+                }
             }
-            if let Some(v) = dict
-                .get(&hardware, "b")
-                .or_else(|| dict.get(&hardware, "input-b"))
-            {
-                cfg.beam_b = Some(PathBuf::from(v));
-            }
-            if let Some(v) = dict.get(&hardware, "a-amp").and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, "a-amp").and_then(parse_number) {
                 cfg.beam_a_amp = v as f32;
             }
-            if let Some(v) = dict.get(&hardware, "a-phase").and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, "a-phase").and_then(parse_number) {
                 cfg.beam_a_phase = v as f32;
             }
-            if let Some(v) = dict.get(&hardware, "b-amp").and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, "b-amp").and_then(parse_number) {
                 cfg.beam_b_amp = v as f32;
             }
-            if let Some(v) = dict.get(&hardware, "b-phase").and_then(parse_number) {
+            if let Some(v) = dict.get(hwsec, "b-phase").and_then(parse_number) {
                 cfg.beam_b_phase = v as f32;
             }
         }
-        if let Some(v) = dict.get(&hardware, "loop") {
+        if is_beam_live_hw(&hardware) {
+            // A beam-live input may not itself request a live beam: that would
+            // silently nest two independently timed combiners.
+            if input_section.is_some() {
+                return Err(Error::config(
+                    "beam-live inputs cannot themselves use hardware = beam-live",
+                ));
+            }
+            let a_section = dict
+                .get(hwsec, "a-section")
+                .or_else(|| dict.get(hwsec, "input-a-section"))
+                .unwrap_or("a")
+                .to_string();
+            let b_section = dict
+                .get(hwsec, "b-section")
+                .or_else(|| dict.get(hwsec, "input-b-section"))
+                .unwrap_or("b")
+                .to_string();
+            if a_section.eq_ignore_ascii_case(&b_section) {
+                return Err(Error::config(
+                    "beam-live a-section and b-section must name different sections",
+                ));
+            }
+            let mut a = Self::from_dictionary_section(dict, Some(&a_section))?;
+            let mut b = Self::from_dictionary_section(dict, Some(&b_section))?;
+            // The input sections are the most specific place to override rate
+            // and frequency; when they are silent, inherit the [beam-live]
+            // values (which in turn fall back to [global]/defaults) rather
+            // than the generic defaults.  This keeps a single common rate and
+            // tune for the pair.
+            if dict.get(&a_section, "samprate").is_none() {
+                a.samprate = cfg.samprate;
+            }
+            if dict.get(&b_section, "samprate").is_none() {
+                b.samprate = cfg.samprate;
+            }
+            if dict.get(&a_section, "frequency").is_none() {
+                a.frequency = cfg.frequency;
+            }
+            if dict.get(&b_section, "frequency").is_none() {
+                b.frequency = cfg.frequency;
+            }
+            cfg.beam_live_a_section = Some(a_section);
+            cfg.beam_live_b_section = Some(b_section);
+            cfg.beam_live_a = Some(Box::new(a));
+            cfg.beam_live_b = Some(Box::new(b));
+        }
+        if let Some(v) = dict.get(hwsec, "loop") {
             cfg.loop_file = crate::config::parse_bool(v);
         }
         if let Some(v) = dict
-            .get(&hardware, "rtl_tcp")
-            .or_else(|| dict.get(&hardware, "host"))
+            .get(hwsec, "rtl_tcp")
+            .or_else(|| dict.get(hwsec, "host"))
         {
             cfg.rtl_tcp = parse_dest(v, 1234).ok();
         }
         // Soapy arguments come from `device = driver=...,serial=...`, an
         // explicit `driver =` key, and `args = ...` for any hardware alias.
         {
-            if let Some(driver) = dict.get(&hardware, "driver") {
+            if let Some(driver) = dict.get(hwsec, "driver") {
                 let driver = driver
                     .trim()
                     .strip_prefix("driver=")
@@ -614,7 +691,7 @@ impl FrontendConfig {
             for part in cfg
                 .device
                 .split(',')
-                .chain(dict.get(&hardware, "args").unwrap_or("").split(','))
+                .chain(dict.get(hwsec, "args").unwrap_or("").split(','))
             {
                 if let Some((k, v)) = part.split_once('=') {
                     let k = k.trim();
@@ -626,14 +703,14 @@ impl FrontendConfig {
             }
         }
         if hardware == "soapy"
-            && dict.get(&hardware, "frequency").is_none()
+            && dict.get(hwsec, "frequency").is_none()
             && dict.get("global", "frequency").is_none()
         {
             // soapy.c leaves the device untuned unless `frequency` is set.
             cfg.frequency = 0.0;
         }
         cfg.siggen =
-            sig_gen::SigGenConfig::from_dictionary(dict, &hardware, cfg.samprate, cfg.frequency);
+            sig_gen::SigGenConfig::from_dictionary(dict, hwsec, cfg.samprate, cfg.frequency);
         if matches!(
             hardware.as_str(),
             "sig_gen" | "siggen" | "sim" | "demo" | "test"
@@ -652,6 +729,13 @@ impl FrontendConfig {
     /// Passband edges for a specific actual sample rate (Soapy may snap the
     /// requested rate).
     pub fn fe_edges_hz_at(&self, fs: f32) -> (f32, f32) {
+        // The live beam's passband is that of its inputs, not a synthetic
+        // symmetric fraction.  Use the A input (the phase reference).
+        if is_beam_live_hw(&self.hardware) {
+            if let Some(a) = &self.beam_live_a {
+                return a.fe_edges_hz_at(fs);
+            }
+        }
         let frac = self.if_fraction * fs;
         match self.hardware.as_str() {
             "airspy" => (-0.47 * fs, -600_000.0),
@@ -814,6 +898,7 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
         )?)),
         "rtlsdr" | "rtl-sdr" | "rtl" => Ok(Box::new(open_rtlsdr(cfg)?)),
         "beam" => Ok(Box::new(beam::BeamSource::open(cfg)?)),
+        "beam-live" | "beam_live" => Ok(Box::new(beam::BeamLiveSource::open(cfg)?)),
         "airspy" => match airspy::AirspySource::open(cfg) {
             Ok(source) => Ok(Box::new(source)),
             Err(e) => {

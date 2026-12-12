@@ -453,13 +453,25 @@ impl Radiod {
 
     fn load_static_channels(&mut self) -> Result<()> {
         let hw = self.frontend_cfg.hardware.clone();
+        // A live beam's per-input sections describe hardware, not channels.
+        // Treat them as reserved even if they happen to contain a channel-ish
+        // key such as `data`.
+        let mut reserved: Vec<String> = vec![hw.clone(), "soapy".to_string()];
+        for section in [
+            &self.frontend_cfg.beam_live_a_section,
+            &self.frontend_cfg.beam_live_b_section,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            reserved.push(section.clone());
+        }
         let sections: Vec<String> = self
             .dict
             .section_names()
             .filter(|s| {
                 !s.eq_ignore_ascii_case("global")
-                    && !s.eq_ignore_ascii_case(&hw)
-                    && !s.eq_ignore_ascii_case("soapy")
+                    && !reserved.iter().any(|r| s.eq_ignore_ascii_case(r))
                     && self.dict.section(s).map(|x| !x.is_empty()).unwrap_or(false)
             })
             .map(str::to_string)
@@ -1324,8 +1336,22 @@ pub fn validate_config(path: &PathBuf) -> Result<usize> {
     let dict = Dictionary::load_with_dropins(path)?;
     let mut bad = 0;
     let hw = dict.get_string("global", "hardware", "sig_gen");
+    let beam_live = hw.eq_ignore_ascii_case("beam-live") || hw.eq_ignore_ascii_case("beam_live");
+    let a_sec = if beam_live {
+        dict.get_string(hw, "a-section", "a")
+    } else {
+        ""
+    };
+    let b_sec = if beam_live {
+        dict.get_string(hw, "b-section", "b")
+    } else {
+        ""
+    };
     for sec in dict.section_names() {
-        if sec.eq_ignore_ascii_case("global") || sec.eq_ignore_ascii_case(hw) {
+        if sec.eq_ignore_ascii_case("global")
+            || sec.eq_ignore_ascii_case(hw)
+            || (beam_live && (sec.eq_ignore_ascii_case(a_sec) || sec.eq_ignore_ascii_case(b_sec)))
+        {
             continue;
         }
         bad += dict.validate_section(sec, CHANNEL_KEYS);
