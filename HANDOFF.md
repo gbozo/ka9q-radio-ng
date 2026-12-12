@@ -181,9 +181,9 @@ See `PARITY_LOG.md` open items. Highlights:
 
 - PortAudio input for `pcmsend`/`opussend` uses the blocking `Pa_ReadStream`
   path; without a usable input device it falls back to `arecord`/`parecord`.
-  An explicit PortAudio device *index* only works on the PortAudio path.
-  `opussend -f N` sets in-band FEC and the expected packet-loss percentage;
-  external capture fallback still treats numeric input names as device names.
+  A numeric PortAudio input index is translated to the enumerated device name
+  for the fallback when PortAudio can still enumerate devices.
+  `opussend -f N` sets in-band FEC and the expected packet-loss percentage.
 - `wd-record -x` is one-shot for files; with `--stdout`/`--exec` it still
   streams until the idle timeout because cat mode has no file length.
 - `monitor` mixes all input groups for PortAudio/stdout/`--exec`/`-P`; WAV

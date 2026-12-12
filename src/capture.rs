@@ -39,7 +39,26 @@ impl Capture {
             Err(pa_err) => {
                 eprintln!("capture: PortAudio input unavailable: {pa_err}");
                 eprintln!("capture: trying arecord/parecord fallback");
-                ExternalCapture::spawn(device, rate, channels).map(Capture::External)
+                // A numeric -I is a PortAudio index, not an ALSA/Pulse name.
+                // If PortAudio can still enumerate devices, translate the
+                // index so the fallback uses the device the user selected.
+                let mut ext_device = device.to_string();
+                if let Ok(index) = device.trim().parse::<i32>() {
+                    if let Ok((devices, _)) = crate::portaudio::list_input_devices() {
+                        if let Some(info) = devices.iter().find(|d| d.index == index) {
+                            ext_device = info.name.clone();
+                            eprintln!(
+                                "capture: translating PortAudio input index {index} to '{}'",
+                                ext_device
+                            );
+                        } else {
+                            eprintln!(
+                                "capture: PortAudio input index {index} not found; external capture will use it literally"
+                            );
+                        }
+                    }
+                }
+                ExternalCapture::spawn(&ext_device, rate, channels).map(Capture::External)
             }
         }
     }
