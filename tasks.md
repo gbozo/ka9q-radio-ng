@@ -18,6 +18,28 @@ Closed the remaining per-channel beam gap:
 - Tests cover distinct I/Q inputs with 90/180-degree phases, the DC/Nyquist
   special bins, the unchanged non-beam path, beam ignored outside
   complex->complex, live weight changes and live preset updates.
+## 2026-12-12 — live PRESET reconfiguration
+
+Closed the remaining preset-only gaps between `pipeline.rs` and the running
+demodulators:
+
+- Replaced the ad-hoc preset restart condition with
+  `channel::preset_needs_restart()`.  Demod/rate/channel/encoding/filter2/
+  decoder changes and structural spectrum geometry rebuild; all other fields
+  use `apply_preset_in_place()`.
+- `LinearDemod::apply_config()` recomputes the `dc-cut` one-pole coefficient.
+- `WfmDemod::apply_config()` toggles the 66.5/71.25/76 kHz RDS2 carriers,
+  reloads `tmc-events`/`tmc-locations` only when the paths change, and
+  replaces ISO 14819-6 service keys (removing keys a new preset omits).
+- `SpectrumDemod::apply_config()` regenerates the window and applies
+  shape/overlap/avg in place.  `resolution-bw`/`bin-count`/`crossover` still
+  rebuild because they select the downconverter rate, filter and FFT plan.
+- Individual spectrum window/shape/avg/overlap commands are now live too.
+  Preset `lifetime` restarts the self-destruct timer immediately.
+- Tests: RDS2/TMC-only preset reaches the live WFM; window/shape/overlap
+  preset keeps the FFT size and updates the analyzer; RBW/bin-count preset
+  rebuilds to the expected narrowband FFT/rate; `dc-cut` preset updates the
+  running linear coefficient.  Full lib suite: 504 passed, 1 ignored.
 
 ## 2026-12-12 — monitor PortAudio per-session output rings
 

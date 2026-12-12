@@ -689,6 +689,34 @@ pub struct ChannelRuntime {
     pub frontend_description: String,
 }
 
+/// Fields changed by a preset that require recreating the channel runtime.
+///
+/// C's `decode_radio_commands()` restarts only for `samprate`/`demod_type`
+/// changes, but this port also has to rebuild when a preset changes the
+/// encoder layout (`channels`, `encoding`), the secondary filter's blocking
+/// factor, the foreground decoder, or the spectrum analyzer's structural
+/// geometry.  The spectrum window/shape/overlap, RDS2/TMC settings, `dc-cut`
+/// and the ordinary gain/squelch/filter fields are applied in place by
+/// [`ChannelRuntime::apply_preset_in_place`].
+pub(crate) fn preset_needs_restart(old: &ChannelConfig, new: &ChannelConfig) -> bool {
+    new.samprate != old.samprate
+        || new.demod != old.demod
+        || new.channels != old.channels
+        || new.encoding != old.encoding
+        || new.filter2 != old.filter2
+        || new.decoder != old.decoder
+        // Narrowband spectrum derives its output rate, downconverter filter
+        // and analysis FFT size from these three fields.
+        || new.spectrum_rbw != old.spectrum_rbw
+        || new.spectrum_bin_count != old.spectrum_bin_count
+        || new.spectrum_crossover != old.spectrum_crossover
+        // Enabling ISB needs filter2 and stereo output, which are only
+        // forced during runtime construction.
+        || (new.independent_sideband
+            && !old.independent_sideband
+            && (new.channels != 2 || new.filter2 < 1))
+}
+
 impl ChannelRuntime {
     pub fn new(
         cfg: ChannelConfig,
@@ -1791,19 +1819,21 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetSpectrumWindow(v) => {
                 self.cfg.spectrum_window = v;
-                return true;
+                // spectrum.c regenerates the window in the running worker;
+                // the FFT size and output rate are unaffected.
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetSpectrumShape(v) => {
                 self.cfg.spectrum_shape = v;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetSpectrumAvg(v) => {
                 self.cfg.spectrum_avg = v.max(1);
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetSpectrumOverlap(v) => {
                 self.cfg.spectrum_overlap = v;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetSpectrumBase(v) => {
                 if let Demod::Spectrum(s) = &mut self.demod {
@@ -2015,6 +2045,11 @@ impl ChannelRuntime {
             let _ = status.set_ttl(self.cfg.ttl);
         }
         self.update = self.cfg.update;
+        // loadpreset() also restarts the self-destruct timer from the new
+        // `lifetime`, so apply it now instead of waiting for the next request.
+        if self.cfg.lifetime_blocks > 0 {
+            self.lifetime = self.cfg.lifetime_blocks;
+        }
     }
 
     /// Rebuild the main and secondary filter responses from the live
@@ -2219,6 +2254,28 @@ mod stream_tests {
         cfg.high = 3_000.0;
         cfg.dest = Some("127.0.0.1:5004".parse().unwrap());
         ChannelRuntime::new(cfg, 0x1234, &spec, 0.02, &fe, None).unwrap()
+    }
+
+    /// Apply one preset section the same way the channel worker does: mutate
+    /// the config, then either rebuild the runtime or update the live demod.
+    fn apply_preset_for_test(
+        rt: &mut ChannelRuntime,
+        presets: &Dictionary,
+        name: &str,
+        blocktime: f64,
+        spec: &InputSpec,
+    ) -> bool {
+        let old = rt.cfg.clone();
+        rt.cfg.preset = name.to_string();
+        rt.cfg.apply_section(presets, name, blocktime);
+        rt.cfg.apply_demod_defaults();
+        let restart = preset_needs_restart(&old, &rt.cfg);
+        if restart {
+            rt.rebuild(spec, blocktime, &test_frontend(), None).unwrap();
+        } else {
+            rt.apply_preset_in_place();
+        }
+        restart
     }
 
     fn pcm_runtime() -> ChannelRuntime {
@@ -2576,6 +2633,146 @@ mod stream_tests {
         let out = rt.demod.process(&block, 0.0);
         assert!(!out.silent);
         assert!((out.samples[0] - 0.05).abs() < 1e-3);
+    }
+
+    /// A preset that changes only RDS2/TMC settings is live: the running WFM
+    /// filter bank and RDS decoders must follow without a rebuild.
+    #[test]
+    fn preset_tmc_and_rds2_apply_to_the_live_wfm() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Wfm;
+        cfg.channels = 2;
+        let mut rt = runtime_with(cfg);
+        assert!(matches!(rt.demod, Demod::Wfm(_)));
+
+        let presets = Dictionary::parse("[tmc]\ntmc-key = 31:0xF3D5\nrds2 = yes\n").unwrap();
+        assert!(!apply_preset_for_test(
+            &mut rt,
+            &presets,
+            "tmc",
+            0.02,
+            &test_spec()
+        ));
+        let Demod::Wfm(d) = &mut rt.demod else {
+            panic!("expected a WFM demodulator");
+        };
+        assert!(d.rds2_enabled());
+        assert_eq!(d.rds().unwrap().tmc_key(31), Some(0xf3d5));
+
+        // A later preset removes the extra carriers and replaces the keys.
+        let presets = Dictionary::parse("[plain]\nrds2 = no\ntmc-key = 7:0x1234\n").unwrap();
+        assert!(!apply_preset_for_test(
+            &mut rt,
+            &presets,
+            "plain",
+            0.02,
+            &test_spec()
+        ));
+        let Demod::Wfm(d) = &mut rt.demod else {
+            panic!("expected a WFM demodulator");
+        };
+        assert!(!d.rds2_enabled());
+        assert_eq!(d.rds().unwrap().tmc_key(31), None);
+        assert_eq!(d.rds().unwrap().tmc_key(7), Some(0x1234));
+    }
+
+    /// Narrowband spectrum geometry selects a new output rate, downconverter
+    /// filter and FFT size, so the preset must rebuild the runtime with the
+    /// new bin count/RBW.
+    #[test]
+    fn preset_spectrum_geometry_rebuilds_with_new_analysis() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Spectrum;
+        let mut rt = runtime_with(cfg);
+        assert!(matches!(rt.demod, Demod::Spectrum(_)));
+
+        let presets =
+            Dictionary::parse("[nb]\nresolution-bw = 100\nbin-count = 256\ncrossover = 200\n")
+                .unwrap();
+        assert!(apply_preset_for_test(
+            &mut rt,
+            &presets,
+            "nb",
+            0.02,
+            &test_spec()
+        ));
+        assert_eq!(rt.cfg.spectrum_rbw, 100.0);
+        assert_eq!(rt.cfg.spectrum_bin_count, 256);
+        let (fft_n, rate) =
+            crate::demod::spectrum::narrowband_setup(&rt.cfg, 0.02, &test_spec()).unwrap();
+        let Demod::Spectrum(s) = &rt.demod else {
+            panic!("expected a spectrum demodulator");
+        };
+        assert!(s.is_narrowband());
+        assert_eq!(s.fft_n(), fft_n);
+        assert_eq!(rt.audio_rate, rate);
+    }
+
+    /// Window/shape/overlap/avg are live spectrum settings: no restart, and
+    /// the running analyzer sees the new values.
+    #[test]
+    fn preset_spectrum_window_shape_overlap_apply_in_place() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Spectrum;
+        cfg.spectrum_bin_count = 256;
+        let mut rt = runtime_with(cfg);
+        let before = match &rt.demod {
+            Demod::Spectrum(s) => s.fft_n(),
+            _ => panic!("expected a spectrum demodulator"),
+        };
+
+        let presets = Dictionary::parse(
+            "[live]\nwindow = blackman-harris\nspectrum-shape = 2.5\n\
+             spectrum-overlap = 0.5\nspectrum-avg = 4\n",
+        )
+        .unwrap();
+        assert!(!apply_preset_for_test(
+            &mut rt,
+            &presets,
+            "live",
+            0.02,
+            &test_spec()
+        ));
+        let Demod::Spectrum(s) = &rt.demod else {
+            panic!("expected a spectrum demodulator");
+        };
+        assert_eq!(s.fft_n(), before, "live window changes keep the FFT size");
+        assert_eq!(s.window_type(), crate::dsp::WindowType::BlackmanHarris);
+        assert_eq!(s.shape(), 2.5);
+        assert_eq!(s.overlap(), 0.5);
+        assert_eq!(s.avg_target(), 4);
+    }
+
+    /// A preset that changes only `dc-cut` updates the running linear
+    /// demodulator's high-pass coefficient in place.
+    #[test]
+    fn preset_dc_cut_applies_to_the_live_linear_demod() {
+        let mut rt = linear_runtime();
+        let presets = Dictionary::parse("[dc]\ndc-cut = 100\n").unwrap();
+        assert!(!apply_preset_for_test(
+            &mut rt,
+            &presets,
+            "dc",
+            0.02,
+            &test_spec()
+        ));
+        let Demod::Linear(d) = &rt.demod else {
+            panic!("expected a linear demodulator");
+        };
+        assert!(d.dc_cut_alpha() > 0.0);
+
+        let presets = Dictionary::parse("[flat]\ndc-cut = 0\n").unwrap();
+        assert!(!apply_preset_for_test(
+            &mut rt,
+            &presets,
+            "flat",
+            0.02,
+            &test_spec()
+        ));
+        let Demod::Linear(d) = &rt.demod else {
+            panic!("expected a linear demodulator");
+        };
+        assert_eq!(d.dc_cut_alpha(), 0.0);
     }
 
     /// Structural changes request a restart, while live field changes do not.

@@ -184,9 +184,9 @@ impl Demod {
             Self::Linear(d) => d.apply_config(config),
             Self::Fm(d) => d.apply_config(config),
             Self::Wfm(d) => d.apply_config(config),
-            // The spectrum analyzer's bin/RBW geometry is structural; base and
-            // step are set directly on the demodulator.
-            Self::Spectrum(_) | Self::Idle => {}
+            Self::Spectrum(d) => d.apply_config(config),
+            // Base and step are set directly on the spectrum demodulator.
+            Self::Idle => {}
         }
     }
 }
