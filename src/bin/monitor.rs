@@ -28,8 +28,8 @@
 //! little-endian PCM** at the configured `--rate`/`--channels` (default
 //! 48000 Hz stereo), the same format C `monitor`'s `-P pipe` output uses.
 //! An SSRC selected with `--ssrc` alone is mixed.  The WAV path (`-o`) instead
-//! records one latched session from the first input group that joined
-//! successfully, at its native rate/channel count, and starts a new numbered
+//! records one latched session from `--record-group` or the first input group
+//! that joined successfully, at its native rate/channel count, and starts a new numbered
 //! file if the sender restarts with different parameters.  WAV remains a
 //! single-stream format; use the mixed outputs to record several groups.
 
@@ -482,6 +482,7 @@ fn usage() {
            --rate HZ              output rate (default 48000)\n\
            --channels N           output channels, 1 or 2 (default 2)\n\
            -o, --output FILE      record one session to a WAV file\n\
+           --record-group N       with -o, record group N (1-based)\n\
            --stdout               write decoded S16LE PCM at --rate/--channels\n\
            --exec CMD             pipe decoded S16LE PCM at --rate/--channels\n\
            -P, --pipe FILE        write decoded S16LE PCM to a named pipe\n\
@@ -512,6 +513,7 @@ fn main() {
     let mut rate = 48_000u32;
     let mut channels = 2u8;
     let mut output: Option<PathBuf> = None;
+    let mut record_group_sel: Option<usize> = None;
     let mut stdout = false;
     let mut exec = None;
     let mut duration = None;
@@ -584,6 +586,9 @@ fn main() {
                 channels_set = true;
             }
             "-o" | "--output" => output = Some(PathBuf::from(need(&mut it))),
+            "--record-group" => {
+                record_group_sel = need(&mut it).parse::<usize>().ok();
+            }
             "--stdout" => stdout = true,
             "--exec" => exec = Some(need(&mut it)),
             "--duration" => duration = Some(need(&mut it).parse::<f64>().unwrap_or(0.0)),
@@ -788,7 +793,15 @@ fn main() {
         eprintln!("monitor: no input group could be joined");
         exit(1);
     }
-    let record_group = joined.first().map(|(index, _)| *index);
+    let record_group = if let Some(n) = record_group_sel {
+        let Some((index, _)) = joined.get(n.saturating_sub(1)) else {
+            eprintln!("monitor: --record-group {n} is not among the joined groups");
+            exit(2);
+        };
+        Some(*index)
+    } else {
+        joined.first().map(|(index, _)| *index)
+    };
     if health.iter().any(|group| group.state == GroupState::Failed) {
         eprintln!(
             "monitor: continuing with {} of {} input groups",

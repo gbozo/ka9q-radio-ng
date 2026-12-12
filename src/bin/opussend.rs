@@ -34,9 +34,7 @@ fn usage() {
            -B, --blocktime MS   Opus frame duration (default 20)\n\
            -o, --bitrate BPS    Opus bitrate (default 32 kb/s; <6000 = kb/s)\n\
            -x, --dtx            enable discontinuous transmission\n\
-           -f, --fec N          enable in-band FEC (N is C's loss percentage;\n\
-                                the percentage itself is not exposed by the\n\
-                                Rust Opus wrapper)\n\
+           -f, --fec N          enable in-band FEC with N% expected packet loss\n\
            -p, --tos N          IP type-of-service byte (default 48, AF12)\n\
            -T, --ttl N          multicast TTL (default 10)\n\
            -v, --verbose        diagnostics\n\
@@ -101,8 +99,15 @@ fn resample(input: &[f32], channels: usize, in_rate: u32, out_rate: u32) -> Vec<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_encoder(rate: u32, channels: usize, bitrate: i32, dtx: bool, fec: bool) -> OpusEncoder {
-    OpusEncoder::new(
+fn make_encoder(
+    rate: u32,
+    channels: usize,
+    bitrate: i32,
+    dtx: bool,
+    fec: bool,
+    loss_percent: i32,
+) -> OpusEncoder {
+    let mut enc = OpusEncoder::new(
         rate,
         channels as u8,
         opus::Application::Audio,
@@ -115,7 +120,14 @@ fn make_encoder(rate: u32, channels: usize, bitrate: i32, dtx: bool, fec: bool) 
     .unwrap_or_else(|e| {
         eprintln!("opussend: {e}");
         exit(1)
-    })
+    });
+    if fec && loss_percent > 0 {
+        if let Err(e) = enc.set_packet_loss_perc(loss_percent) {
+            eprintln!("opussend: {e}");
+            exit(1);
+        }
+    }
+    enc
 }
 
 fn main() {
@@ -135,6 +147,7 @@ fn main() {
     let mut list_audio = false;
     let mut dtx = false;
     let mut fec = false;
+    let mut loss_percent = 0i32;
     let mut verbose = 0u8;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -183,7 +196,7 @@ fn main() {
                 let v = need();
                 // C also passes this as OPUS_SET_PACKET_LOSS_PERC; the Rust
                 // Opus wrapper only exposes in-band FEC on/off.
-                let _loss: i32 = v.parse().unwrap_or(0);
+                loss_percent = v.parse::<i32>().unwrap_or(0).clamp(0, 100);
                 fec = true;
             }
             "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
@@ -241,6 +254,7 @@ fn main() {
             iface.as_deref(),
             dtx,
             fec,
+            loss_percent,
         );
     } else {
         if looping {
@@ -256,6 +270,7 @@ fn main() {
             iface.as_deref(),
             dtx,
             fec,
+            loss_percent,
             verbose,
         );
     }
@@ -273,6 +288,7 @@ fn run_file(
     iface: Option<&str>,
     dtx: bool,
     fec: bool,
+    loss_percent: i32,
 ) {
     let mut f = File::open(path).unwrap_or_else(|e| {
         eprintln!("opussend: {}: {e}", path.display());
@@ -295,7 +311,7 @@ fn run_file(
     };
     let samples = resample(&raw, channels, in_rate, out_rate);
     let frame_len = ((out_rate as f64 * packet_ms / 1000.0).round() as usize).max(1) * channels;
-    let mut enc = make_encoder(out_rate, channels, bitrate, dtx, fec);
+    let mut enc = make_encoder(out_rate, channels, bitrate, dtx, fec, loss_percent);
     let sender = UdpSender::new(dest, ttl, true, iface).unwrap_or_else(|e| {
         eprintln!("opussend: {e}");
         exit(1)
@@ -361,6 +377,7 @@ fn run_live(
     iface: Option<&str>,
     dtx: bool,
     fec: bool,
+    loss_percent: i32,
     verbose: u8,
 ) {
     let rate = LIVE_RATE;
@@ -374,7 +391,7 @@ fn run_live(
     if verbose > 0 {
         eprintln!("opussend: capturing {}", capture.description());
     }
-    let mut enc = make_encoder(rate, channels, bitrate, dtx, fec);
+    let mut enc = make_encoder(rate, channels, bitrate, dtx, fec, loss_percent);
     let sender = UdpSender::new(dest, ttl, true, iface).unwrap_or_else(|e| {
         eprintln!("opussend: {e}");
         exit(1)

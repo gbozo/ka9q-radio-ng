@@ -911,6 +911,13 @@ impl OpusEncoder {
             .map_err(|e| Error::other(format!("opus fec: {e}")))
     }
 
+    /// C `OPUS_SET_PACKET_LOSS_PERC`, used with in-band FEC.
+    pub fn set_packet_loss_perc(&mut self, percent: i32) -> Result<()> {
+        self.inner
+            .set_packet_loss_perc(percent.clamp(0, 100))
+            .map_err(|e| Error::other(format!("opus packet loss: {e}")))
+    }
+
     pub fn set_dtx(&mut self, on: bool) -> Result<()> {
         self.inner
             .set_dtx(on)
@@ -1011,6 +1018,9 @@ impl OpusEncoder {
         Err(Error::Unavailable("Opus support not built".into()))
     }
     pub fn set_fec(&mut self, _on: bool) -> Result<()> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn set_packet_loss_perc(&mut self, _percent: i32) -> Result<()> {
         Err(Error::Unavailable("Opus support not built".into()))
     }
     pub fn set_dtx(&mut self, _on: bool) -> Result<()> {

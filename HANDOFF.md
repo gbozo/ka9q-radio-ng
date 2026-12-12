@@ -182,14 +182,13 @@ See `PARITY_LOG.md` open items. Highlights:
 - PortAudio input for `pcmsend`/`opussend` uses the blocking `Pa_ReadStream`
   path; without a usable input device it falls back to `arecord`/`parecord`.
   An explicit PortAudio device *index* only works on the PortAudio path.
-  `opussend -f` enables in-band FEC but the C packet-loss-percentage control is
-  not exposed by the Rust Opus wrapper.
+  `opussend -f N` sets in-band FEC and the expected packet-loss percentage;
+  external capture fallback still treats numeric input names as device names.
 - `wd-record -x` is one-shot for files; with `--stdout`/`--exec` it still
   streams until the idle timeout because cat mode has no file length.
-- `monitor` mixes all input groups for PortAudio/stdout/`--exec`/`-P`, but
-  WAV (`-o`) remains single-stream and records only the first group that
-  joined (one latched SSRC from it).  There is no explicit `--record-group`
-  selector yet.
+- `monitor` mixes all input groups for PortAudio/stdout/`--exec`/`-P`; WAV
+  (`-o`) records one latched session, selectable with `--record-group N` or
+  defaulting to the first joined group.
 - Live `prio` changes use Linux `pthread_setschedparam`; other platforms treat
   the request as a successful no-op.  On Linux, lacking CAP_SYS_NICE makes the
   kernel reject a new realtime priority: the worker logs it once, keeps the old
