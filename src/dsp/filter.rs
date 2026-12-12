@@ -535,16 +535,21 @@ impl FilterOutput {
             if self.input_real {
                 self.select_real_bins(frame);
             } else {
+                // filter.c's complex->complex case writes the most-negative
+                // output bin at `(s_bins + 1) / 2` (ceil, not floor) while the
+                // first source bin is `shift - s_bins / 2`.  For an odd output
+                // FFT size the two halves therefore differ, and using the
+                // floor for both rotates the output by one bin.
+                let wp = (n_out + 1) / 2;
                 let start = self.shift as i64 - (n_out as i64) / 2;
-                let half = n_out / 2;
-                // Match filter.c's complex->complex case: bin indexes outside
-                // the master spectrum are zero, not wrapped (important when a
-                // channel interpolates to a rate higher than the front end).
+                // Bin indexes outside the master spectrum are zero, not
+                // wrapped (important when a channel interpolates to a rate
+                // higher than the front end).
                 let lo = -(n_in / 2);
                 let hi = lo + n_in;
                 for i in 0..n_out {
                     let q = start + i as i64;
-                    let dst = (i + half) % n_out;
+                    let dst = (i + wp) % n_out;
                     if q < lo || q >= hi {
                         self.work[dst] = Complex32::new(0.0, 0.0);
                     } else {
@@ -939,6 +944,47 @@ mod tests {
         }
         let rms = (rms / count.max(1) as f32).sqrt();
         assert!(rms > 0.5, "rms={rms}");
+    }
+
+    /// A centered tone through an odd-size output FFT must come out at DC.
+    /// `filter.c` starts the most-negative output bin at `(s_bins + 1) / 2`
+    /// (ceil) while the source span starts at `shift - s_bins / 2` (floor);
+    /// using the floor for both rotates the output by one bin when `s_bins`
+    /// is odd.
+    #[test]
+    fn odd_output_fft_keeps_a_centered_tone_at_dc() {
+        let spec = InputSpec {
+            block_len: 8,
+            impulse_len: 9,
+            points: 16,
+            overlap: 2,
+            input_real: false,
+        };
+        let out_len = 8usize;
+        let out_points = 17usize; // odd output FFT
+        let mut out = FilterOutput::with_len(spec, out_len, out_points, 8000.0);
+        out.set_filter(-3900.0, 3900.0, 11.0);
+        out.set_tuning_direct(2, 0.0);
+        let mut spectrum = vec![Complex32::new(0.0, 0.0); spec.points];
+        // One full-scale tone exactly at the tuned bin.
+        spectrum[2] = Complex32::new(spec.points as f32, 0.0);
+        let frame = InputFrame {
+            jobnum: 0,
+            sample_index: 0,
+            block_len: spec.block_len,
+            points: spec.points,
+            spectrum,
+        };
+        let o = out.process(&frame).to_vec();
+        assert_eq!(o.len(), out_len);
+        let first = o[0];
+        assert!(first.norm() > 1e-4, "no output: {o:?}");
+        for (i, z) in o.iter().enumerate() {
+            assert!(
+                (*z - first).norm() < first.norm() * 1e-3 + 1e-6,
+                "odd-size FFT rotated the centered tone at sample {i}: {z:?} vs {first:?}"
+            );
+        }
     }
 
     #[test]

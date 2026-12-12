@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **496 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **498 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -97,6 +97,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - Real-output WFM `(L+R)` filter; complex DC quadrature preserved (19 kHz pilot).
 - Squelch-tail flush/status cadence and four-channel staggered global polls.
 - AFSK Gardner clock recovery + 900-2500 Hz analytic bandpass.
+- Spectrum analysis: unconfigured channels idle until RBW/bin count arrive;
+  wideband always windows the raw input with C's real half/blanking rules;
+  narrowband recomputes the `fft_avg * fft_n` sliding ring on every poll; and
+  complex->complex filters place odd-size output FFT bins like `filter.c`.
 - Packetd nonblocking per-SSRC sessions, RTCP SR/RR/BYE, SAP/Avahi.
 - Ogg Opus recording with standard silence packet gap padding.
 - `wd-record` native WSPRDaemon path: `-W` minute state machine, PPS sync
@@ -126,8 +130,8 @@ Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
 
 Still open: per-channel C `beam` weights on ordinary dual-I/Q channels, full
 RDS2 version-C/extra-stream semantics, live-preset updates for spectrum/RDS
-geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing, and the
-larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
+geometry, TMC EAG/LTN clearing, and the larger
+`tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
 
 ## Known accepted gaps
 

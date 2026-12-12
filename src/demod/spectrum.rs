@@ -26,15 +26,16 @@ pub struct SpectrumDemod {
     window_type: WindowType,
     wideband: bool,
     plan: Arc<FftPlan>,
-    input: Vec<Complex32>,
     /// Contiguous raw input samples for the wideband path, newest last,
     /// rebuilt from the shared FFT frames (see [`Self::push_raw_history`]).
     raw: Vec<Complex32>,
     /// Sample index expected next in `raw`; a mismatch means the frame stream
     /// jumped (channel idle or a dropped frame) and the history is reseeded.
     raw_next: Option<u64>,
-    avg: Vec<f32>,
-    avg_count: i32,
+    /// Narrowband analysis ring (`chan->spectrum.ring`): the last
+    /// `avg_target * fft_n` downconverted samples, oldest at `ring_idx`.
+    ring: Vec<Complex32>,
+    ring_idx: usize,
     avg_target: i32,
     /// Number of overlapped FFTs actually averaged into the last published
     /// bins (wideband and narrowband paths).
@@ -43,10 +44,13 @@ pub struct SpectrumDemod {
     bins: Vec<f32>,
     byte_bins: Vec<u8>,
     bin_count: usize,
+    /// True when the channel has both a nonzero RBW and a bin count, i.e. C's
+    /// `chan->spectrum.rbw != 0 && chan->spectrum.bin_count >= 1`.  Until then
+    /// `demod_spectrum()` only sleeps and publishes no bins.
+    configured: bool,
     rbw_override: f32,
     bin_width: f32,
-    /// Equivalent noise bandwidth of the current bins, in bins (`1.0` for the
-    /// rectangular grouping used by the shared-FFT path).
+    /// Equivalent noise bandwidth of the current bins, in bins.
     noise_bw_bins: f32,
     crossover: f32,
     shape: f32,
@@ -134,6 +138,7 @@ pub fn narrowband_setup(
 impl SpectrumDemod {
     pub fn new(cfg: &ChannelConfig, blocktime: f64, input_rate: u32) -> Self {
         let fs = input_rate.max(1000) as f64;
+        let configured = cfg.spectrum_rbw > 0.0 && cfg.spectrum_bin_count > 0;
         let narrowband = cfg.spectrum_rbw > 0.0
             && cfg.spectrum_rbw <= cfg.spectrum_crossover
             && cfg.spectrum_bin_count > 0;
@@ -152,7 +157,13 @@ impl SpectrumDemod {
         let plan = plan(fft_n);
         let noise_bw_bins = noise_bandwidth(&window);
         let bin_width = fs as f32 / fft_n as f32;
-        let noise_bw = noise_bw_bins * bin_width;
+        // C only computes the window/noise bandwidth once setup_*() has a
+        // nonzero RBW.  Leave the reported value at zero while unconfigured.
+        let noise_bw = if configured {
+            noise_bw_bins * bin_width
+        } else {
+            0.0
+        };
         Self {
             fs,
             fft_n,
@@ -160,21 +171,17 @@ impl SpectrumDemod {
             window_type: cfg.spectrum_window,
             wideband: !narrowband,
             plan,
-            input: Vec::with_capacity(fft_n),
             raw: Vec::new(),
             raw_next: None,
-            avg: vec![0.0; fft_n],
-            avg_count: 0,
+            ring: Vec::new(),
+            ring_idx: 0,
             avg_target: cfg.spectrum_avg.max(1),
             avg_effective: 1,
             overlap: cfg.spectrum_overlap.clamp(0.0, 0.95),
             bins: Vec::new(),
             byte_bins: Vec::new(),
-            bin_count: if cfg.spectrum_bin_count > 0 {
-                cfg.spectrum_bin_count as usize
-            } else {
-                2048
-            },
+            bin_count: cfg.spectrum_bin_count.max(0) as usize,
+            configured,
             rbw_override: cfg.spectrum_rbw,
             bin_width,
             noise_bw_bins,
@@ -194,16 +201,22 @@ impl SpectrumDemod {
     }
 
     pub fn reset(&mut self) {
-        self.input.clear();
         self.raw.clear();
         self.raw_next = None;
-        self.avg.fill(0.0);
-        self.avg_count = 0;
+        self.ring.fill(Complex32::new(0.0, 0.0));
+        self.ring_idx = 0;
         self.avg_effective = 1;
         self.bins.clear();
         self.byte_bins.clear();
     }
 
+    /// Append downconverted baseband to the narrowband ring and recompute the
+    /// bin set from the newest overlapping windows.
+    ///
+    /// `spectrum.c` keeps a ring of `fft_avg * fft_n` samples and runs the
+    /// whole average again in `narrowband_poll()` every time a response is
+    /// due.  It never waits for a fresh full average window, so a status poll
+    /// right after a tuner change already reflects the most recent samples.
     pub fn process(&mut self, baseband: &[Complex32], n0: f32) -> DemodBlock {
         self.stats.n0 = n0;
         self.stats.bb_power = if baseband.is_empty() {
@@ -211,47 +224,94 @@ impl SpectrumDemod {
         } else {
             baseband.iter().map(|z| z.norm_sqr()).sum::<f32>() / baseband.len() as f32
         };
-        self.input.extend_from_slice(baseband);
-        let hop = ((self.fft_n as f32 * (1.0 - self.overlap)) as usize).max(1);
-        let want = self.bin_count.min(self.fft_n).max(8);
-        if self.avg.len() != want {
-            self.avg = vec![0.0; want];
-            self.avg_count = 0;
+        // Wideband uses the shared FFT (`process_input`); C never runs
+        // narrowband_poll() in that mode.  An unconfigured channel idles too.
+        if self.wideband || !self.configured {
+            self.stats.output_samples = self
+                .stats
+                .output_samples
+                .wrapping_add(baseband.len() as u64);
+            return DemodBlock::silence(0, 1);
         }
-        while self.input.len() >= self.fft_n {
-            let mut block = self.input[..self.fft_n].to_vec();
-            for (s, w) in block.iter_mut().zip(&self.window) {
-                *s *= *w;
-            }
-            self.plan.forward(&mut block);
-            let scale = 1.0 / (self.fft_n as f32 * self.fft_n as f32);
-            for i in 0..want {
-                // C: DC and positive bins first, then the negative bins.
-                let bin = if i < want / 2 {
-                    i
-                } else {
-                    self.fft_n - want + i
-                };
-                self.avg[i] += block[bin].norm_sqr() * scale;
-            }
-            self.avg_count += 1;
-            if self.avg_count >= self.avg_target {
-                let inv = 1.0 / self.avg_count as f32;
-                let powers: Vec<f32> = self.avg.iter().map(|v| *v * inv).collect();
-                let used = self.avg_count;
-                self.avg.fill(0.0);
-                self.avg_count = 0;
-                self.avg_effective = used;
-                self.bin_width = (self.fs / self.fft_n as f64) as f32;
-                self.publish_block(powers);
-            }
-            self.input.drain(..hop);
+        let ring_size = self.avg_target.max(1) as usize * self.fft_n;
+        if self.ring.len() != ring_size {
+            self.ring = vec![Complex32::new(0.0, 0.0); ring_size];
+            self.ring_idx = 0;
         }
+        if !baseband.is_empty() {
+            for z in baseband {
+                self.ring[self.ring_idx] = *z;
+                self.ring_idx += 1;
+                if self.ring_idx == self.ring.len() {
+                    self.ring_idx = 0;
+                }
+            }
+        }
+        self.narrowband_poll();
         self.stats.output_samples = self
             .stats
             .output_samples
             .wrapping_add(baseband.len() as u64);
         DemodBlock::silence(0, 1)
+    }
+
+    /// `narrowband_poll()`: recompute the average from the sliding ring.
+    fn narrowband_poll(&mut self) {
+        let fft_n = self.fft_n;
+        let ring_size = self.ring.len();
+        if fft_n == 0 || ring_size == 0 {
+            return;
+        }
+        let overlap = self.overlap.clamp(0.0, 0.95);
+        // C: avg_limit = floor(1 + ((ring_size/fft_n) - 1)/(1-overlap)),
+        // then clamp the configured average to it (never more FFTs than the
+        // ring can supply).
+        let avg_limit =
+            (1.0 + ((ring_size as f32 / fft_n as f32) - 1.0) / (1.0 - overlap)).floor() as i32;
+        let fft_avg = self.avg_target.max(1).min(avg_limit.max(1));
+        let span = (fft_n as f32 * (1.0 + (fft_avg - 1) as f32 * (1.0 - overlap))).round_ties_even()
+            as isize;
+        let mut rp = self.ring_idx as isize - span;
+        while rp < 0 {
+            rp += ring_size as isize;
+        }
+        let bin_count = self.bin_count.min(fft_n);
+        if bin_count == 0 {
+            return;
+        }
+        let gain = 1.0 / (fft_n as f32 * fft_n as f32 * fft_avg as f32);
+        let hop = (fft_n as f32 * overlap).round_ties_even() as isize;
+        let mut powers = vec![0.0f32; bin_count];
+        let mut buf = vec![Complex32::new(0.0, 0.0); fft_n];
+        for _ in 0..fft_avg {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = self.ring[rp as usize] * self.window[i];
+                rp += 1;
+                if rp == ring_size as isize {
+                    rp = 0;
+                }
+            }
+            self.plan.forward(&mut buf);
+            for (i, p) in powers.iter_mut().enumerate() {
+                // DC and positive bins first, then the negative bins (C's
+                // `narrowband_poll()` order).
+                let bin = if i < bin_count / 2 {
+                    i
+                } else {
+                    fft_n - bin_count + i
+                };
+                *p += buf[bin].norm_sqr() * gain;
+            }
+            // Step back by the overlap so the next window starts `hop`
+            // samples after this one.
+            rp -= hop;
+            while rp < 0 {
+                rp += ring_size as isize;
+            }
+        }
+        self.avg_effective = fft_avg;
+        self.bin_width = (self.fs / fft_n as f64) as f32;
+        self.publish_block(powers);
     }
 
     /// Analyze the shared front-end FFT.  This is the wideband path used by
@@ -269,71 +329,27 @@ impl SpectrumDemod {
         if n < 8 {
             return;
         }
-        // Wideband mode with an explicit RBW: window a time-domain block of
-        // input_rate/rbw samples and FFT it, like wideband_poll().
-        if self.rbw_override > 0.0
-            && self.rbw_override > self.crossover
-            && self.rbw_override.is_finite()
-        {
-            let fft_n = ((input_rate / self.rbw_override as f64).round() as usize)
-                .clamp(64, frame.block_len.max(64));
-            if fft_n >= 32 {
-                self.push_raw_history(frame, input_real, fft_n, raw);
-                self.wideband_powers(shift, input_rate, fft_n, input_real, frame.points);
-                return;
-            }
+        // `demod_spectrum()` refuses to do any work until both a nonzero RBW
+        // and a bin count have arrived: it sleeps and sends no fresh bins.
+        // Never fall back to grouping the front-end FFT's raw bins, which
+        // would skip the analysis window and the real-input half/blanking
+        // rules that `wideband_poll()` applies.
+        if !self.configured {
+            return;
         }
-        let want = self.bin_count.min(n).max(1);
-        let group = (n / want).max(1);
-        // A real front end with a negative bin shift is an inverted, high-side
-        // injection receiver (Airspy R2, HydraSDR).  spectrum.c flips the sign
-        // of every other time sample, which is exactly a shift of the spectrum
-        // by fs/2 = n/2 bins; in the frequency domain that is the same as
-        // reading bin `(b + n/2) mod n`, so no time-domain work is needed here.
-        let flip = input_real && shift < 0;
-        let flip_offset = if flip { n / 2 } else { 0 };
-        // Bin powers use the same convention as spectrum.c: a full-scale
-        // complex tone reads 0 dB, i.e. the unnormalized DFT output is scaled
-        // by 1/N^2, doubled for a real front end to account for the implicit
-        // negative-frequency half that the display does not resolve.  Each
-        // reported bin is the *sum* of its group of FFT bins, so it carries the
-        // whole power of that sub-band.
-        let real_gain = if input_real { 2.0 } else { 1.0 };
-        let scale = real_gain / (n as f32 * n as f32);
-        let mut powers = Vec::with_capacity(want);
-        // Natural FFT order: DC, positive frequencies, then negative.  Groups
-        // tile the whole spectrum exactly (`[k*n/want, (k+1)*n/want)`) so no
-        // bins are dropped and the widths differ by at most one bin when
-        // `n/want` is inexact.
-        let mut idx = flip_offset % n;
-        let mut prev = 0usize;
-        for k in 0..want {
-            let end = (k + 1) * n / want;
-            let len = end - prev;
-            prev = end;
-            let mut sum = 0.0f32;
-            for _ in 0..len {
-                sum += frame.spectrum[idx].norm_sqr();
-                idx += 1;
-                if idx == n {
-                    idx = 0;
-                }
-            }
-            powers.push(sum * scale);
+        // C's wideband path is only selected when rbw > crossover; below that
+        // the downconverter/narrowband path (`process`) runs instead.
+        if !(self.rbw_override > self.crossover && self.rbw_override.is_finite()) {
+            return;
         }
-        // A non-zero shift rotates the bins so output bin 0 is the tuned
-        // channel centre (the convention `wideband_poll()` uses in C).
-        let centre = shift as i64 + flip_offset as i64;
-        if centre != 0 {
-            let rot = ((centre as f64 / group as f64).round() as i64).rem_euclid(want as i64);
-            powers.rotate_left(rot as usize);
+        // Window a time-domain block of input_rate/rbw samples and FFT it,
+        // like wideband_poll().
+        let fft_n = ((input_rate / self.rbw_override as f64).round() as usize)
+            .clamp(64, frame.block_len.max(64));
+        if fft_n >= 32 {
+            self.push_raw_history(frame, input_real, fft_n, raw);
+            self.wideband_powers(shift, input_rate, fft_n, input_real, frame.points);
         }
-        self.avg_effective = 1;
-        self.bin_width = input_rate as f32 / group as f32;
-        // Rectangular grouping: the equivalent noise bandwidth is exactly one
-        // (wider) bin, unlike the windowed analysis paths.
-        self.noise_bw_bins = 1.0;
-        self.publish_powers(powers);
     }
 
     /// Maintain a contiguous raw-sample history for the wideband path.
@@ -499,31 +515,6 @@ impl SpectrumDemod {
         self.noise_bw = self.noise_bw_bins * self.bin_width;
     }
 
-    fn publish_powers(&mut self, powers: Vec<f32>) {
-        if self.bins.len() != powers.len() {
-            self.bins = powers.clone();
-            self.avg_count = 0;
-        }
-        if self.avg.len() != powers.len() {
-            self.avg = vec![0.0; powers.len()];
-            self.avg_count = 0;
-        }
-        if self.avg_count == 0 {
-            self.avg.copy_from_slice(&powers);
-        } else {
-            // Exponential average in linear power, like bin_data[].
-            let a = 0.25;
-            for (dst, p) in self.avg.iter_mut().zip(&powers) {
-                *dst += a * (*p - *dst);
-            }
-        }
-        self.avg_count += 1;
-        self.bins.copy_from_slice(&self.avg);
-        self.bin_count = powers.len();
-        self.update_noise_bw();
-        self.build_bytes();
-    }
-
     fn build_bytes(&mut self) {
         let mut max_power = 0.0f32;
         let mut min_power = f32::INFINITY;
@@ -601,14 +592,14 @@ impl SpectrumDemod {
 
     /// Resolution bandwidth reported in the status beacon.  `spectrum.c`
     /// reports `chan->spectrum.rbw`, i.e. the *configured* value, and keeps the
-    /// achieved bin width separately in `noise_bw`/`fft_n`.
+    /// achieved bin width separately in `noise_bw`/`fft_n`.  An unconfigured
+    /// channel reports 0, exactly like `chan->spectrum.rbw` before a
+    /// RESOLUTION_BW command arrives.
     pub fn rbw(&self) -> f32 {
-        if self.rbw_override > 0.0 && self.rbw_override.is_finite() {
+        if self.configured && self.rbw_override > 0.0 && self.rbw_override.is_finite() {
             self.rbw_override
-        } else if self.bin_width > 0.0 {
-            self.bin_width
         } else {
-            (self.fs / self.fft_n.max(1) as f64) as f32
+            0.0
         }
     }
 
@@ -689,16 +680,12 @@ mod tests {
 
     #[test]
     fn produces_bins() {
-        let cfg = ChannelConfig {
-            demod: DemodType::Spectrum,
-            samprate: 24000,
-            spectrum_avg: 1,
-            ..Default::default()
-        };
+        let cfg = narrowband_cfg();
         let mut d = SpectrumDemod::new(&cfg, 0.02, cfg.samprate);
+        let fs = cfg.samprate as f32;
         let block: Vec<Complex32> = (0..240)
             .map(|i| {
-                let a = std::f32::consts::TAU * 1000.0 * i as f32 / 24000.0;
+                let a = std::f32::consts::TAU * 1000.0 * i as f32 / fs;
                 Complex32::new(a.cos(), a.sin())
             })
             .collect();
@@ -783,55 +770,101 @@ mod tests {
         }
     }
 
-    /// The shared-FFT ("wideband, no explicit RBW") path reports the same dB
-    /// scale: group bins are summed and scaled by 1/N^2, so a full-scale tone
-    /// reads 1.0 and the reported bins add up to the total input power.
-    #[test]
-    fn shared_fft_bin_scale_is_db_fs() {
-        let cfg = ChannelConfig {
-            demod: DemodType::Spectrum,
-            samprate: 96000,
-            spectrum_bin_count: 256,
-            spectrum_avg: 1,
-            ..Default::default()
-        };
-        let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
-        assert!(!d.is_narrowband());
-        let points = 1024usize;
-        let frame = tone_frame(points, 512, 16, 1.0);
-        d.process_input(&frame, 0, 96000.0, false, None);
-        let bins = d.bins();
-        assert_eq!(bins.len(), 256);
-        let group = points / 256; // 4
-        let idx = 16 / group;
-        assert!(
-            (bins[idx] - 1.0).abs() < 0.01,
-            "bins[{idx}]={} expected 1.0",
-            bins[idx]
-        );
-        let total: f32 = bins.iter().sum();
-        assert!((total - 1.0).abs() < 0.01, "total power={total}");
-
-        // Real front end: a full-scale sine (peak amplitude 1) reads its mean
-        // square power, A^2/2, in the bin at +/-f (`gain = 2/N^2` in C).
-        let mut spectrum = vec![Complex32::new(0.0, 0.0); points];
-        spectrum[16] = Complex32::new(0.5 * points as f32, 0.0);
-        spectrum[points - 16] = Complex32::new(0.5 * points as f32, 0.0);
-        let frame = InputFrame {
+    /// Build a frame whose spectrum is the DFT of a raw time-domain block (so
+    /// `process_input`'s overlap-save reconstruction recovers exactly those
+    /// samples for the windowed wideband path).
+    fn frame_from_time(time: Vec<Complex32>) -> InputFrame {
+        let points = time.len();
+        let mut spectrum = time;
+        plan(points).forward(&mut spectrum);
+        InputFrame {
             jobnum: 0,
             sample_index: 0,
-            block_len: 512,
+            block_len: points,
             points,
             spectrum,
+        }
+    }
+
+    /// C's `demod_spectrum()` sleeps until both `rbw != 0` and
+    /// `bin_count >= 1`; the old Rust fallback published grouped front-end
+    /// bins with no window before either arrived.
+    #[test]
+    fn wideband_idles_until_rbw_and_bin_count_configured() {
+        let points = 240usize;
+        let frame = tone_frame(points, points, 16, 1.0);
+        for (rbw, bins) in [(0.0f32, 0i32), (100.0, 0), (0.0, 256)] {
+            let cfg = ChannelConfig {
+                demod: DemodType::Spectrum,
+                samprate: 24000,
+                spectrum_rbw: rbw,
+                spectrum_crossover: 10.0,
+                spectrum_bin_count: bins,
+                spectrum_avg: 1,
+                ..Default::default()
+            };
+            let mut d = SpectrumDemod::new(&cfg, 0.02, 24000);
+            d.process_input(&frame, 0, 24000.0, false, None);
+            assert!(
+                d.bins().is_empty(),
+                "rbw={rbw} bins={bins} published {} bins",
+                d.bins().len()
+            );
+            assert!(d.byte_bins().is_empty());
+            assert_eq!(d.rbw(), 0.0);
+        }
+    }
+
+    /// The wideband path must window a time-domain block like
+    /// `wideband_poll()`, not group raw front-end FFT bins.  A tone exactly
+    /// half way between bins gives the periodic-Hann split
+    /// (`0.7205/0.7205`, next sidelobes ~0.0288); the rectangular response is
+    /// `0.4053/0.4053` with much higher sidelobes.
+    #[test]
+    fn wideband_applies_the_configured_analysis_window() {
+        let points = 240usize;
+        let rate = 24000.0;
+        let time: Vec<Complex32> = (0..points)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 16.5 * i as f32 / points as f32;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect();
+        let frame = frame_from_time(time);
+        let measure = |window: WindowType| {
+            let cfg = ChannelConfig {
+                demod: DemodType::Spectrum,
+                samprate: rate as u32,
+                spectrum_rbw: 100.0,
+                spectrum_crossover: 10.0,
+                spectrum_bin_count: points as i32,
+                spectrum_avg: 1,
+                spectrum_window: window,
+                spectrum_overlap: 0.0,
+                ..Default::default()
+            };
+            let mut d = SpectrumDemod::new(&cfg, 0.02, rate as u32);
+            d.process_input(&frame, 0, rate, false, None);
+            (d.bins().to_vec(), d.noise_bw())
         };
-        let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
-        d.process_input(&frame, 0, 96000.0, true, None);
-        let bins = d.bins();
+        let (hann, noise_bw) = measure(WindowType::Hann);
+        assert_eq!(hann.len(), points);
+        assert!((hann[16] - 0.7205).abs() < 0.01, "hann[16]={}", hann[16]);
+        assert!((hann[17] - 0.7205).abs() < 0.01, "hann[17]={}", hann[17]);
+        assert!((hann[15] - 0.0288).abs() < 0.005, "hann[15]={}", hann[15]);
+        assert!((hann[18] - 0.0288).abs() < 0.005, "hann[18]={}", hann[18]);
+        // Periodic Hann ENBW is 1.5 bins = 150 Hz at the 100 Hz bin width.
+        assert!((noise_bw - 150.0).abs() < 2.0, "noise_bw={noise_bw}");
+
+        let (rect, _) = measure(WindowType::Rect);
+        assert!((rect[16] - 0.4053).abs() < 0.01, "rect[16]={}", rect[16]);
+        assert!((rect[17] - 0.4053).abs() < 0.01, "rect[17]={}", rect[17]);
+        assert!(rect[18] > 0.04, "rect[18]={} (sidelobe)", rect[18]);
         assert!(
-            (bins[idx] - 0.5).abs() < 0.01,
-            "real bin {}={} expected 0.5",
-            idx,
-            bins[idx]
+            hann[18] < rect[18] * 0.8,
+            "Hann sidelobe {} vs rect {}",
+            hann[18],
+            rect[18]
         );
     }
 
@@ -1017,30 +1050,54 @@ mod tests {
         assert_eq!(d.avg_count(), 4);
     }
 
-    /// Group bins tile the whole span exactly, so no master bins are dropped
-    /// when `points / bin_count` is not an integer.
+    /// C's `narrowband_poll()` recomputes the whole average from the sliding
+    /// ring on every status poll.  It publishes immediately even when
+    /// SPECTRUM_AVG is large, and the next block shifts the average instead of
+    /// waiting for another full window.
     #[test]
-    fn group_bins_tile_the_whole_span() {
-        let points = 1000usize;
-        let cfg = ChannelConfig {
-            demod: DemodType::Spectrum,
-            samprate: 96000,
-            spectrum_bin_count: 300,
-            spectrum_avg: 1,
-            ..Default::default()
+    fn narrowband_publishes_from_the_sliding_ring_each_poll() {
+        let fft_n = 640usize;
+        let mut cfg = narrowband_cfg();
+        cfg.spectrum_avg = 8;
+        let mut d = SpectrumDemod::new(&cfg, 0.02, cfg.samprate);
+        assert_eq!(d.fft_n(), fft_n);
+        let tone = |bin: usize, first: usize| -> Vec<Complex32> {
+            (first..first + fft_n)
+                .map(|i| {
+                    let a = std::f32::consts::TAU * bin as f32 * i as f32 / fft_n as f32;
+                    Complex32::new(a.cos(), a.sin())
+                })
+                .collect()
         };
-        let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
-        let spectrum = vec![Complex32::new(1.0, 0.0); points];
-        let frame = frame_from(spectrum, points, 500, 0);
-        d.process_input(&frame, 0, 96000.0, false, None);
-        let bins = d.bins();
-        assert_eq!(bins.len(), 300);
-        let scale = 1.0 / (points as f32 * points as f32);
-        let expect = points as f32 * scale;
-        let total: f32 = bins.iter().sum();
+
+        // One block is enough for the first published bin set, even with
+        // SPECTRUM_AVG = 8 (the old code waited for eight fresh FFTs).
+        d.process(&tone(8, 0), 0.0);
+        assert_eq!(d.bins().len(), 256, "published on the first poll");
+        assert!(d.bins()[8] > 0.05, "first A bin {}", d.bins()[8]);
+
+        // A full ring of tone A averages to unity on-bin power.
+        for k in 1..8 {
+            d.process(&tone(8, k * fft_n), 0.0);
+        }
         assert!(
-            (total - expect).abs() < expect * 1e-4,
-            "total {total} expect {expect}"
+            (d.bins()[8] - 1.0).abs() < 0.02,
+            "full-ring A bin {}",
+            d.bins()[8]
+        );
+
+        // One new block of tone B takes exactly 1/8 of the average right
+        // away; the remaining 7/8 still holds tone A.
+        d.process(&tone(24, 8 * fft_n), 0.0);
+        assert!(
+            (d.bins()[24] - 0.125).abs() < 0.02,
+            "sliding B bin {}",
+            d.bins()[24]
+        );
+        assert!(
+            (d.bins()[8] - 0.875).abs() < 0.02,
+            "retained A bin {}",
+            d.bins()[8]
         );
     }
 
