@@ -119,9 +119,17 @@ See `PARITY_LOG.md` open items. Highlights:
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
 - Beam weights are used by the two-file `hardware = beam` source and by the
-  live two-front-end `hardware = beam-live` source.  The latter rejects
-  unequal actual sample rates or frequencies instead of resampling and cannot
-  recover phase if the two devices do not share a reference clock/LO.
+  live two-front-end `hardware = beam-live` source.  Both support signed
+  per-input sample delays (`a-delay`/`b-delay`) before weighting and an
+  optional `coherence = auto` tracker that estimates the slow B-to-A complex
+  gain by block correlation and applies it before the user weights.  The
+  tracker bypasses silence/uncorrelated blocks, smooths magnitude and phase
+  separately with `coherence-time`, and reports the latest coherence through
+  `Source::coherence()` and the `BEAM_COHERENCE` status extension.  The live
+  source still rejects unequal actual sample rates or frequencies instead of
+  resampling.  It cannot make two free-running devices phase-coherent: a
+  shared reference clock/LO is still required, and only a deterministic delay
+  and slowly varying observable phase/amplitude differences can be removed.
   Per-channel `beam` weights in the single-input FFT path remain parsed but
   unused, matching the C filter only when the source is a dual-real-channel
   device such as Fobos direct sampling.

@@ -230,9 +230,14 @@ Remaining accepted gaps:
    provider key-table management remain.
 2. Two-file `hardware = beam` and live two-front-end `hardware = beam-live`
    combining, configurable coherent spur notches and a true raw-A/D sample
-   ring are in.  The live combiner requires equal actual rates and
-   frequencies and a shared reference clock; without one it can align blocks
-   but not phase.  Wideband history reads the ring; overlap-save
+   ring are in.  Both beam paths support fixed signed `a-delay`/`b-delay`
+   sample alignment and an optional `coherence = auto` B-to-A tracker with a
+   configurable smoothing time, silence/low-correlation bypass and a status
+   coherence metric.  The live combiner still requires equal actual rates and
+   frequencies and a shared reference clock; without one it can remove a
+   deterministic delay and slowly varying observable phase/amplitude error,
+   but cannot create physical coherence or stop independent clock drift.
+   Wideband history reads the ring; overlap-save
    reconstruction remains as a fallback after a ring lapse.
 3. Native HackRF (`libhackrf`), Airspy (`libairspy`, INT16 IQ), Airspy HF+
    (`libairspyhf`), BladeRF (`libbladeRF`) and HydraSDR (`libhydrasdr`) are

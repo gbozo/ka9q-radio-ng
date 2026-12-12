@@ -113,11 +113,15 @@ Everything on the wire is intentionally compatible:
    `serverrs` native drivers have been removed.
    Coherent spur notches are applied in the shared input FFT; two-file beam
    combining and the live two-front-end `beam-live` source live in
-   `src/frontend/beam.rs`.  C's `filter.c` beam path is per-channel
-   frequency-domain weighting on one dual-real-channel stream (Fobos direct
-   sampling), not two independently opened devices; the Rust live path applies
-   the equivalent constant complex weights in the time domain and rejects
-   unequal rates/frequencies instead of resampling.
+   `src/frontend/beam.rs`.  Both beam paths support signed per-input sample
+   delays and optional `coherence = auto` block-correlation tracking of the
+   slow B-to-A complex gain, with the latest coherence in the status
+   extensions.  C's `filter.c` beam path is per-channel frequency-domain
+   weighting on one dual-real-channel stream (Fobos direct sampling), not two
+   independently opened devices; the Rust live path applies the equivalent
+   constant complex weights in the time domain and rejects unequal
+   rates/frequencies instead of resampling.  A shared reference clock/LO is
+   still required for true phase coherence.
 4. **Aux decoders.**  APRS/AX.25 and Bell 202 AFSK are native (`ax25.rs`,
    `afsk.rs`, `packetd`, `aprs`, `aprsfeed`).  The WSJT family is native via
    `decoderd` and `mfsk-core`, and `radiod` can run a decoder on any channel
