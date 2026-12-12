@@ -39,8 +39,9 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `rtlsdr.c` | `src/frontend/librtlsdr.rs` (runtime `dlopen`) |
 | `hackrf.c` | `src/frontend/hackrf.rs` (runtime `libhackrf`; Soapy fallback) |
 | `airspy.c` | `src/frontend/airspy.rs` (runtime `libairspy` INT16 IQ; Soapy fallback) |
+| `airspyhf.c` | `src/frontend/airspyhf.rs` (runtime `libairspyhf` complex float; Soapy fallback) |
 | `soapy.c` | `src/frontend/soapy.rs` (runtime `dlopen`) |
-| `airspyhf.c`, `hydrasdr.c`, `bladerf.c`, `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
+| `hydrasdr.c`, `bladerf.c`, `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
 | two-input beam (C `filter.c` weights) | `src/frontend/beam.rs` (`hardware = beam`, two IQ/WAV files) |
 
 ## User programs
@@ -99,7 +100,7 @@ Everything on the wire is intentionally compatible:
    `SPECT2_DEMOD` read the shared front-end FFT directly (`SpectrumDemod::
    process_input`) and report a full-span bin vector.
 3. **Vendor drivers.**  RTL-SDR uses `librtlsdr`; HackRF uses `libhackrf`;
-   Airspy uses `libairspy` (INT16 IQ).  Airspy HF+, HydraSDR, ELAD, RX-888,
+   Airspy uses `libairspy` (INT16 IQ); Airspy HF+ uses `libairspyhf`.  HydraSDR, ELAD, RX-888,
    Pluto, SDRplay, Lime, Fobos, BladeRF and Funcube use SoapySDR via
    `dlopen`.  The vendored `serverrs` native drivers have been removed.
    Coherent spur notches are applied in the shared input FFT; two-file beam

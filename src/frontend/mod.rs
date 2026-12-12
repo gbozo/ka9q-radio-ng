@@ -5,6 +5,7 @@
 //! does not require any SDR SDK.
 
 pub mod airspy;
+pub mod airspyhf;
 pub mod beam;
 pub mod file;
 pub mod hackrf;
@@ -175,6 +176,12 @@ pub struct FrontendConfig {
     pub airspy_linearity: bool,
     pub airspy_lna_agc: bool,
     pub airspy_mixer_agc: bool,
+    /// Native Airspy HF+ controls.
+    pub airspyhf_agc: bool,
+    pub airspyhf_agc_threshold: bool,
+    pub airspyhf_att: bool,
+    pub airspyhf_lna: bool,
+    pub airspyhf_lib_dsp: bool,
     /// Coherent spur frequencies to notch in the input FFT (Hz).
     pub spurs: Vec<f64>,
     /// Two-input coherent file beamformer (`hardware = beam`).
@@ -234,6 +241,11 @@ impl Default for FrontendConfig {
             airspy_linearity: false,
             airspy_lna_agc: false,
             airspy_mixer_agc: false,
+            airspyhf_agc: false,
+            airspyhf_agc_threshold: false,
+            airspyhf_att: false,
+            airspyhf_lna: false,
+            airspyhf_lib_dsp: true,
             spurs: Vec::new(),
             beam_a: None,
             beam_b: None,
@@ -474,6 +486,18 @@ impl FrontendConfig {
                 .get(&hardware, "mixer-agc")
                 .map(crate::config::parse_bool)
                 .unwrap_or(false);
+        }
+        if hardware == "airspyhf" {
+            let get = |key: &str, default: bool| {
+                dict.get(&hardware, key)
+                    .map(crate::config::parse_bool)
+                    .unwrap_or(default)
+            };
+            cfg.airspyhf_agc = get("hf-agc", false);
+            cfg.airspyhf_agc_threshold = get("agc-thresh", false);
+            cfg.airspyhf_att = get("hf-att", false);
+            cfg.airspyhf_lna = get("hf-lna", false);
+            cfg.airspyhf_lib_dsp = get("lib-dsp", true);
         }
         if let Some(list) = dict
             .get(&hardware, "spurs")
@@ -751,6 +775,13 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
+        "airspyhf" => match airspyhf::AirspyHfSource::open(cfg) {
+            Ok(source) => Ok(Box::new(source)),
+            Err(e) => {
+                eprintln!("airspyhf: native driver unavailable ({e}); falling back to SoapySDR");
+                Ok(Box::new(soapy::SoapySource::open(cfg)?))
+            }
+        },
         "hackrf" => match hackrf::HackRfSource::open(cfg) {
             Ok(source) => Ok(Box::new(source)),
             Err(e) => {
@@ -758,8 +789,8 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
-        "soapy" | "bladerf" | "funcube" | "airspyhf" | "hydrasdr" | "elad" | "rx888" | "pluto"
-        | "sdrplay" | "lime" | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
+        "soapy" | "bladerf" | "funcube" | "hydrasdr" | "elad" | "rx888" | "pluto" | "sdrplay"
+        | "lime" | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
         other => Err(Error::config(format!(
             "unknown hardware '{other}' (use sig_gen, file, rtl_tcp, rtlsdr or soapy)"
         ))),
