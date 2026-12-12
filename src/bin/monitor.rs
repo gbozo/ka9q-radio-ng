@@ -6,11 +6,14 @@
 //! absent, `monitor` reports the error and falls back to `aplay`, then to a
 //! WAV file.  `--stdout`, `--exec` and `-P` keep the explicit stream outputs.
 //!
-//! The PortAudio callback is the output clock.  It pulls mixed S16 samples
-//! from a bounded lock-free ring, inserts silence on underrun and drops the
-//! oldest samples on overrun.  The receive loop resamples every accepted
-//! session to the configured output rate/channels, sums them, and feeds the
-//! ring; `-p/--playout` sets the initial cushion before the stream starts.
+//! The PortAudio callback is the output clock.  Every session has its own
+//! bounded lock-free output ring, addressed by absolute output-frame position.
+//! The callback sums all active sessions at one global read pointer, leaves
+//! silence for any shortfall and advances the shared playout clock.  The
+//! receive loop resamples each accepted session to the configured output
+//! rate/channels and writes it into that SSRC's ring; `-p/--playout` is the
+//! per-session cushion used by `reset_playout()`.  A reset therefore abandons
+//! only that session's queued frames.
 //!
 //! `--stdout`, `--exec`, `-P` and the `aplay` fallback emit **decoded 16-bit
 //! little-endian PCM** at the configured `--rate`/`--channels` (default
@@ -49,8 +52,8 @@ enum Sink {
     RawStdout,
     RawFile(std::fs::File),
     Pipe(std::process::Child),
-    /// Local sound card through PortAudio.  Samples are mixed f32; the backend
-    /// converts to S16 and the callback clocks playback.
+    /// Local sound card through PortAudio.  The mixer writes each SSRC's own
+    /// f32 ring; the callback sums them against the audio clock.
     PortAudio(PortAudioOutput),
 }
 
@@ -585,11 +588,12 @@ fn main() {
         let mut m = RawMixer::new(rate, channels);
         // The same playout value is the mixer's per-session cushion on the
         // PortAudio path and its wall-clock gate for pipes/stdout.  Attach
-        // the callback clock so per-session wptr/qlen corrections track the
-        // sound card rather than packet arrival.
+        // the callback clock and its per-session rings so per-session
+        // wptr/qlen corrections land in the sound card's clock domain.
         m.set_playout_ms(playout_ms);
+        m.set_gain(gain);
         if let Sink::PortAudio(out) = &sink {
-            m.set_output_clock(out.clock());
+            m.set_playback(out.clock(), out.rings());
         }
         Some(m)
     } else {

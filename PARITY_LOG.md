@@ -34,6 +34,18 @@ Working rules for this pass:
   C's `check_stream_skew()` `last_skew_ns` gate is ported as the pure
   `wd::StreamSkewGate`, with tests covering status-only intervals, active/idle
   filtering and the 1 Hz gate without sockets.
+- `2026-12-12` monitor PortAudio per-session output rings: replaced the one
+  shared mixed S16 ring with a C-style ring per SSRC.  The receive/mixing
+  thread writes each session's resampled f32 frames at that session's `wptr`;
+  the PortAudio callback sums every active session at the global
+  `Output_time` read pointer.  A reset (`reset_playout()`) now moves only the
+  reset session's cursor and silences its fresh cushion, so queued frames are
+  abandoned without disturbing other sessions.  Join/leave reuses fixed slots
+  while keeping ring storage valid for the callback, and underrun/overrun,
+  timestamp jump, marker/restart and callback-clock accounting are unchanged.
+  Hardware-free tests cover two-session summation with different writes,
+  join/leave reuse, underrun/overrun, playout-cushion resets and reset
+  isolation.
 - `2026-12-12` monitor PortAudio per-session playout clock: each SSRC now
   carries C's `wptr`/`qlen` state against the callback frame clock.  RTP
   timestamp jumps move the write cursor and insert silence or trim newest
@@ -155,11 +167,12 @@ Working rules for this pass:
 3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump/opusd/opussend
    now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
    mixing, exact payloads and deterministic control selection. Remaining:
-   F16 WAV uses C's nonstandard format, locale grouping is approximate, and
-   monitor's PortAudio path now carries per-session `wptr`/`qlen` correction
-   against the callback clock (timestamp jumps, markers/restarts, 1.5 s queue
-   resets).  The one mixed S16 ring cannot discard one session's already-mixed
-   frames on reset, so old audio may play once after a large-queue reset.
+   F16 WAV uses C's nonstandard format, locale grouping is approximate.
+   Monitor's PortAudio path now has one output ring per session like C: the
+   callback sums every active session at a global `Output_time`, and a
+   timestamp/marker/queue reset only abandons that session's own queued
+   frames.  Per-session `wptr`/`qlen`, playout cushion, 1.5 s bounds and
+   callback-clock accounting are preserved.
 4. Front-end backends: native librtlsdr, libhackrf, libairspy, libairspyhf,
    libbladeRF and libhydrasdr paths exist; SDRplay/RX-888/ELAD still use
    SoapySDR.
