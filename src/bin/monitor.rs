@@ -40,6 +40,7 @@ enum Sink {
         index: u32,
     },
     RawStdout,
+    RawFile(std::fs::File),
     Pipe(std::process::Child),
 }
 
@@ -88,6 +89,11 @@ impl Sink {
                 out.write_all(&pcm)?;
                 out.flush()
             }
+            Sink::RawFile(file) => {
+                let pcm = pcm16le(samples);
+                file.write_all(&pcm)?;
+                file.flush()
+            }
             Sink::Pipe(child) => {
                 if let Some(stdin) = &mut child.stdin {
                     let pcm = pcm16le(samples);
@@ -107,6 +113,7 @@ impl Sink {
                 None => Ok(()),
             },
             Sink::RawStdout => io::stdout().flush(),
+            Sink::RawFile(mut file) => file.flush(),
             Sink::Pipe(mut c) => {
                 drop(c.stdin.take());
                 let _ = c.wait();
@@ -275,6 +282,8 @@ fn usage() {
            -o, --output FILE      WAV output file (default monitor-PID.wav)\n\
            --stdout               write decoded S16LE PCM at --rate/--channels\n\
            --exec CMD             pipe decoded S16LE PCM at --rate/--channels\n\
+           -P, --pipe FILE        write decoded S16LE PCM to a named pipe\n\
+           --source ADDR          accept only this source IP\n\
            --duration SEC         stop after this many seconds\n\
            --packets N            stop after N packets\n\
            --show-status          print periodic stream status\n",
@@ -300,6 +309,8 @@ fn main() {
     let mut gain = 1.0f32;
     let mut playout_ms = 0.0f64;
     let mut audio_device: Option<String> = None;
+    let mut pipe: Option<String> = None;
+    let mut source_ip: Option<std::net::IpAddr> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -369,8 +380,18 @@ fn main() {
                 let _ = need(&mut it);
             }
             "-C" | "--center" => {}
-            "-P" | "--pipe" => {
-                let _ = need(&mut it);
+            "-P" | "--pipe" => pipe = Some(need(&mut it)),
+            "--source" => {
+                let v = need(&mut it);
+                source_ip = v.parse().ok().or_else(|| {
+                    ka9q_radio::multicast::parse_dest(&v, 0)
+                        .ok()
+                        .map(|sa| sa.ip())
+                });
+                if source_ip.is_none() {
+                    eprintln!("monitor: invalid source {v}");
+                    exit(2);
+                }
             }
             _ if a.starts_with('-') => {
                 eprintln!("unknown option {a}");
@@ -423,50 +444,69 @@ fn main() {
                 exit(1);
             }
         };
-    let mut stream =
-        match AudioStream::join_with_status(dest, status_dest, iface.as_deref(), rate, channels) {
-            Ok(s) => s,
+    let mut stream = match if let Some(source) = source_ip {
+        AudioStream::join_with_status_source(
+            dest,
+            status_dest,
+            Some(source),
+            iface.as_deref(),
+            rate,
+            channels,
+        )
+    } else {
+        AudioStream::join_with_status(dest, status_dest, iface.as_deref(), rate, channels)
+    } {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("monitor: {e}");
+            exit(1);
+        }
+    };
+
+    let mut sink = if stdout {
+        Sink::RawStdout
+    } else if let Some(cmd) = &exec {
+        // Use a shell so quoted arguments work (C's popen path).
+        match Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => Sink::Pipe(c),
             Err(e) => {
-                eprintln!("monitor: {e}");
+                eprintln!("monitor: cannot start {cmd}: {e}");
                 exit(1);
             }
-        };
-
-    let mut sink = match (&output, stdout, &exec) {
-        (_, true, _) => Sink::RawStdout,
-        (_, _, Some(cmd)) => {
-            // Use a shell so quoted arguments work (C's popen path).
-            match Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .stdin(Stdio::piped())
-                .spawn()
-            {
-                Ok(c) => Sink::Pipe(c),
-                Err(e) => {
-                    eprintln!("monitor: cannot start {cmd}: {e}");
-                    exit(1);
-                }
-            }
         }
-        (Some(path), _, _) => Sink::Wav {
+    } else if let Some(path) = &pipe {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .or_else(|_| std::fs::File::create(path))
+            .unwrap_or_else(|e| {
+                eprintln!("monitor: cannot open pipe {path}: {e}");
+                exit(1);
+            });
+        Sink::RawFile(file)
+    } else if let Some(path) = &output {
+        Sink::Wav {
             base: path.clone(),
             path: path.clone(),
             writer: None,
             rate: 0,
             channels: 0,
             index: 1,
-        },
-        (None, _, _) => {
-            let path = PathBuf::from(format!("monitor-{}.wav", std::process::id()));
-            Sink::Wav {
-                base: path.clone(),
-                path,
-                writer: None,
-                rate: 0,
-                channels: 0,
-                index: 1,
-            }
+        }
+    } else {
+        let path = PathBuf::from(format!("monitor-{}.wav", std::process::id()));
+        Sink::Wav {
+            base: path.clone(),
+            path,
+            writer: None,
+            rate: 0,
+            channels: 0,
+            index: 1,
         }
     };
 
@@ -476,7 +516,7 @@ fn main() {
     let mut bytes = 0u64;
     let mut latched: Option<u32> = None;
     let mut announced = false;
-    let raw_sink = stdout || exec.is_some();
+    let raw_sink = stdout || exec.is_some() || pipe.is_some();
     let mut mixer = if raw_sink {
         let mut m = RawMixer::new(rate, channels);
         m.set_playout_ms(playout_ms);
@@ -512,7 +552,13 @@ fn main() {
                             "monitor: writing decoded S16LE PCM ({} Hz, {} ch) to {}",
                             rate,
                             channels,
-                            if stdout { "stdout" } else { "the exec pipe" }
+                            if stdout {
+                                "stdout"
+                            } else if exec.is_some() {
+                                "the exec pipe"
+                            } else {
+                                "the named pipe"
+                            }
                         );
                     }
                     packets += 1;

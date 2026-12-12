@@ -210,10 +210,11 @@ Remaining accepted gaps:
    logical stream on retune.  Remaining Ogg difference is exact comment tag
    text/numbering.
 6. monitor accepts the C option names for rate/channels/device/playout/gain/
-   config and paces stdout/exec output by wall clock; it still has no
-   PortAudio backend (use `-R` with `aplay` or `--exec`).  control/powers/
-   metadump P3 CLI details remain.  C-style rotator `aprs` is now available as
-   `aprs-rotator`; the original `aprs` binary keeps the AFSK decoder role.
+   config, supports `-P` named-pipe output and `--source` SSM filtering, and
+   paces stdout/exec output by wall clock.  It still has no PortAudio backend
+   (use `-R` with `aplay`, `-P`, or `--exec`).  control/powers/metadump P3 CLI
+   details remain.  C-style rotator `aprs` is now available as `aprs-rotator`;
+   the original `aprs` binary keeps the AFSK decoder role.
 7. `cwd` is ported.  `wd-record` is available as a WSPRDaemon option shim over
    `pcmrecord`; its database/sync/notch-only features remain separate work.
    Obsolete `setfilt`, `set_xcvr`, `show-pkt`, `show-sig` are not ported.
