@@ -282,6 +282,10 @@ pub struct ChannelConfig {
     /// Optional external TMC event/location CSV tables (ISO 14819-2/3).
     pub tmc_events: Option<PathBuf>,
     pub tmc_locations: Option<PathBuf>,
+    /// ISO 14819-6 service keys as (ENCID, 16-bit key).
+    pub tmc_keys: Vec<(u8, u16)>,
+    /// Decode the additional RDS2 carriers at 66.5 and 76 kHz.
+    pub rds2: bool,
     // Spectrum analyzer
     pub spectrum_avg: i32,
     pub spectrum_shape: f32,
@@ -365,6 +369,8 @@ impl Default for ChannelConfig {
             decoder: None,
             tmc_events: None,
             tmc_locations: None,
+            tmc_keys: Vec::new(),
+            rds2: false,
             spectrum_avg: DEFAULT_FFT_AVG,
             spectrum_shape: DEFAULT_SPECTRUM_SHAPE,
             spectrum_crossover: DEFAULT_CROSSOVER,
@@ -711,6 +717,24 @@ impl ChannelConfig {
         {
             if !v.is_empty() {
                 self.tmc_locations = Some(PathBuf::from(v));
+            }
+        }
+        if let Some(v) = sec.get("tmc-key").or_else(|| sec.get("tmc-keys")) {
+            self.tmc_keys.clear();
+            for token in v.split(|c: char| c == ',' || c.is_whitespace()) {
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some((id, key)) = token.split_once(':') {
+                    if let (Some(id), Some(key)) = (parse_u8_hex(id), parse_u16_hex(key)) {
+                        self.tmc_keys.push((id, key));
+                    }
+                }
+            }
+        }
+        if let Some(v) = sec.get("rds2").or_else(|| sec.get("rds-2")) {
+            if let Some(v) = parse_bool_opt(v) {
+                self.rds2 = v;
             }
         }
         if let Some(v) = sec
@@ -1372,6 +1396,24 @@ pub fn from_preset_with_overlap(
     Ok(cfg)
 }
 
+fn parse_u8_hex(s: &str) -> Option<u8> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+fn parse_u16_hex(s: &str) -> Option<u16> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1964,6 +2006,15 @@ mod tests {
         assert_eq!(round_samprate(1150, 0.02, 2), 1200);
         // No valid base rate.
         assert_eq!(round_samprate(12_000, 0.02, 1), 0);
+    }
+
+    #[test]
+    fn tmc_keys_and_rds2_parse() {
+        let d = Dictionary::parse("[tmc]\ntmc-key = 31:0xF3D5, 7:0x1234\nrds2 = yes\n").unwrap();
+        let mut cfg = ChannelConfig::default();
+        cfg.apply_section(&d, "tmc", 0.02);
+        assert_eq!(cfg.tmc_keys, vec![(31, 0xf3d5), (7, 0x1234)]);
+        assert!(cfg.rds2);
     }
 
     #[test]

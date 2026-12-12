@@ -19,6 +19,9 @@ use crate::util::cargpif;
 const PILOT_HZ: f64 = 19_000.0;
 const SUB_CARRIER_HZ: f64 = 38_000.0;
 const RDS_HZ: f64 = 57_000.0;
+/// RDS2 repeats the group stream on two additional phase-locked carriers.
+const RDS2_HZ: f64 = 66_500.0;
+const RDS3_HZ: f64 = 76_000.0;
 const LOW_CUT: f32 = 50.0;
 const HIGH_CUT: f32 = 15_000.0;
 const PILOT_BW: f32 = 50.0;
@@ -107,6 +110,10 @@ pub struct WfmDemod {
     lminusr: WfmFilter,
     rds_filter: WfmFilter,
     rds: Option<RdsDecoder>,
+    rds2_filter: Option<WfmFilter>,
+    rds2: Option<RdsDecoder>,
+    rds3_filter: Option<WfmFilter>,
+    rds3: Option<RdsDecoder>,
     stereo_enable: bool,
     /// Last output channel count, used for squelch-close silence blocks.
     squelch_channels: u8,
@@ -132,6 +139,12 @@ impl WfmDemod {
         let mut pilot = WfmFilter::new(spec, audio_len, audio, -PILOT_BW, PILOT_BW, beta, false);
         let mut lminusr = WfmFilter::new(spec, audio_len, audio, -HIGH_CUT, HIGH_CUT, beta, false);
         let mut rds_filter = WfmFilter::new(spec, audio_len, audio, -RDS_BW, RDS_BW, beta, false);
+        let mut rds2_filter = cfg
+            .rds2
+            .then(|| WfmFilter::new(spec, audio_len, audio, -RDS_BW, RDS_BW, beta, false));
+        let mut rds3_filter = cfg
+            .rds2
+            .then(|| WfmFilter::new(spec, audio_len, audio, -RDS_BW, RDS_BW, beta, false));
         // Bin shift is computed on the composite input; the residual (Hz) is
         // applied by the output filter at the 48 kHz audio rate, exactly as in
         // downconvert().
@@ -144,29 +157,44 @@ impl WfmDemod {
                 f.set_tuning(shift, fine);
             }
         }
+        for (filter, hz) in [(&mut rds2_filter, RDS2_HZ), (&mut rds3_filter, RDS3_HZ)] {
+            if let Some(filter) = filter {
+                if let Some((shift, fine)) = FilterOutput::compute_tuning(spec.points, fs, hz) {
+                    filter.set_tuning(shift, fine);
+                }
+            }
+        }
         let bw = (cfg.high - cfg.low).abs().max(1.0);
         // C: output.gain = 2 * headroom * Composite_samprate / |max_IF-min_IF|.
         // The discriminator output is in cycles/sample, so the audio filters
         // and this gain stay in the same units as wfm.c.
         let output_gain = 2.0 * cfg.headroom * fs_in as f32 / bw;
-        let mut rds = Some(RdsDecoder::new(audio as f32));
-        if let (Some(events), Some(locations)) = (&cfg.tmc_events, &cfg.tmc_locations) {
-            match TmcDatabase::load(events, locations) {
-                Ok(db) => {
-                    if let Some(r) = &mut rds {
-                        r.set_tmc_database(std::sync::Arc::new(db));
-                    }
+        let tmc_db = match (&cfg.tmc_events, &cfg.tmc_locations) {
+            (Some(events), Some(locations)) => match TmcDatabase::load(events, locations) {
+                Ok(db) => Some(std::sync::Arc::new(db)),
+                Err(e) => {
+                    eprintln!(
+                        "wfm: cannot load TMC tables {} / {}: {e}",
+                        events.display(),
+                        locations.display()
+                    );
+                    None
                 }
-                Err(e) => eprintln!(
-                    "wfm: cannot load TMC tables {} / {}: {e}",
-                    events.display(),
-                    locations.display()
-                ),
+            },
+            _ => None,
+        };
+        let make_rds = || {
+            let mut r = RdsDecoder::new(audio as f32);
+            if let Some(db) = &tmc_db {
+                r.set_tmc_database(db.clone());
             }
-        }
-        if let Some(r) = &mut rds {
             r.set_tuned_frequency_mhz(Some((cfg.freq / 1e6) as f32));
-        }
+            r.set_tmc_keys(&cfg.tmc_keys);
+            r
+        };
+        let rds = Some(make_rds());
+        let rds2 = cfg.rds2.then(|| make_rds());
+        let rds3 = cfg.rds2.then(|| make_rds());
         Self {
             fs_in,
             audio_rate,
@@ -190,6 +218,10 @@ impl WfmDemod {
             lminusr,
             rds_filter,
             rds,
+            rds2_filter,
+            rds2,
+            rds3_filter,
+            rds3,
             stereo_enable: cfg.channels != 1,
             squelch_channels: if cfg.channels == 1 { 1 } else { 2 },
             stats: DemodStats::default(),
@@ -203,7 +235,10 @@ impl WfmDemod {
         self.deemph_mono = 0.0;
         self.squelch_state = 0;
         self.composite.reset();
-        if let Some(r) = &mut self.rds {
+        for r in [&mut self.rds, &mut self.rds2, &mut self.rds3]
+            .into_iter()
+            .flatten()
+        {
             r.reset();
         }
     }
@@ -227,6 +262,12 @@ impl WfmDemod {
             &mut self.lminusr,
             &mut self.rds_filter,
         ] {
+            f.set_kaiser_beta(cfg.kaiser_beta);
+        }
+        for f in [&mut self.rds2_filter, &mut self.rds3_filter]
+            .into_iter()
+            .flatten()
+        {
             f.set_kaiser_beta(cfg.kaiser_beta);
         }
     }
@@ -302,11 +343,19 @@ impl WfmDemod {
         let mut pilot_buf = Vec::new();
         let mut lr_buf = Vec::new();
         let mut rds_buf = Vec::new();
+        let mut rds2_buf = Vec::new();
+        let mut rds3_buf = Vec::new();
         for frame in &frames {
             self.mono.process(frame, &mut mono_buf);
             self.pilot.process(frame, &mut pilot_buf);
             self.lminusr.process(frame, &mut lr_buf);
             self.rds_filter.process(frame, &mut rds_buf);
+            if let Some(f) = &mut self.rds2_filter {
+                f.process(frame, &mut rds2_buf);
+            }
+            if let Some(f) = &mut self.rds3_filter {
+                f.process(frame, &mut rds3_buf);
+            }
             let count = self.mono.filter.block_len.min(mono_buf.len());
             // wfm.c uses the average pilot power to decide mono vs stereo.
             let pilot_power = if self.stereo_enable && count > 0 {
@@ -376,6 +425,16 @@ impl WfmDemod {
                     // fails when the residual carrier phase is in quadrature.
                     rds.process_complex(rds_buf.get(i).copied().unwrap_or_default(), rds_ref);
                 }
+                if let Some(rds) = &mut self.rds2 {
+                    let half = Complex32::from_polar(1.0, 0.5 * pu.arg());
+                    rds.process_complex(
+                        rds2_buf.get(i).copied().unwrap_or_default(),
+                        rds_ref * half,
+                    );
+                }
+                if let Some(rds) = &mut self.rds3 {
+                    rds.process_complex(rds3_buf.get(i).copied().unwrap_or_default(), subc * subc);
+                }
             }
         }
 
@@ -400,14 +459,22 @@ impl WfmDemod {
         self.rds.as_mut()
     }
 
-    /// Read-only view of the decoded RDS state, for status beacons.
+    /// Read-only view of the decoded RDS state, for status beacons.  With
+    /// RDS2 enabled this is the carrier with the most group syncs.
     pub fn rds_data(&self) -> Option<&RdsData> {
-        self.rds.as_ref().map(|r| r.data())
+        [self.rds.as_ref(), self.rds2.as_ref(), self.rds3.as_ref()]
+            .into_iter()
+            .flatten()
+            .max_by_key(|r| (r.synced() as u8, r.data().groups))
+            .map(|r| r.data())
     }
 
     /// Update the tuned frequency used to classify RDS AF Method B pairs.
     pub fn set_tuned_frequency_hz(&mut self, hz: f64) {
-        if let Some(r) = &mut self.rds {
+        for r in [&mut self.rds, &mut self.rds2, &mut self.rds3]
+            .into_iter()
+            .flatten()
+        {
             r.set_tuned_frequency_mhz(Some((hz / 1e6) as f32));
         }
     }
@@ -549,6 +616,48 @@ mod tests {
         assert_eq!(status.ps, "TESTFM");
         assert_eq!(status.pty, 10);
         assert!(status.synced);
+    }
+
+    #[test]
+    fn rds2_carrier_syncs_on_66_5_khz() {
+        let cfg = ChannelConfig {
+            demod: DemodType::Wfm,
+            samprate: 256_000,
+            channels: 2,
+            rds2: true,
+            ..Default::default()
+        };
+        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+        let fs = 256_000.0f32;
+        let symbols = rds_symbols();
+        let pilot_phase = std::f32::consts::FRAC_PI_6;
+        let rds_phase = 3.5 * pilot_phase + std::f32::consts::FRAC_PI_2;
+        let total = (symbols.len() as f32 / 2375.0 * fs) as usize;
+        let mut phase = 0.0f32;
+        let mut sym_pos = 0.0f32;
+        let mut block = Vec::with_capacity(5120);
+        let mut consumed = 0usize;
+        for n in 0..total {
+            let t = n as f32 / fs;
+            let symbol = symbols[(sym_pos as usize).min(symbols.len() - 1)];
+            let pilot = 0.09 * (TAU * 19_000.0 * t + pilot_phase).cos();
+            let rds = 0.03 * symbol * (TAU * 66_500.0 * t + rds_phase).cos();
+            let dev = (pilot + rds) * 75_000.0;
+            phase = (phase + dev / fs).rem_euclid(1.0);
+            let a = phase * TAU;
+            block.push(Complex32::new(a.cos(), a.sin()));
+            sym_pos += 2375.0 / fs;
+            if block.len() == 5120 {
+                d.process(&block, 0.0);
+                block.clear();
+                consumed += 5120;
+            }
+        }
+        assert!(consumed > 0);
+        let data = d.rds_data().expect("RDS2 data");
+        assert!(data.synced, "RDS2 did not sync");
+        assert_eq!(data.pi, 0x1234);
+        assert_eq!(data.ps, "TESTFM");
     }
 
     #[test]

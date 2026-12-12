@@ -118,9 +118,9 @@ Working rules for this pass:
 
 ## Open items
 
-1. RDS: EON/ODA/AF/RT+/TMC subsets are in and core PI/PTY/PS/RT/AF/clock are
-   exposed via extension TLVs; full ISO databases, TMC decryption, RDS2/UCS-2
-   and a standalone `rdsd` remain.
+1. RDS: EON/ODA/AF/RT+/TMC subsets, RDS2-style UCS-2 text, ISO 14819-6
+   location decryption (`tmc-key = ENCID:KEY`) and optional 66.5/76 kHz RDS2
+   carriers (`rds2 = yes`) are in.  A standalone `rdsd` remains.
 2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
    not used by the single-input filter.  `advertise`/`dns`/`static` are wired
    to the Avahi helper, with static mode requiring write access to /etc/avahi.
@@ -154,7 +154,7 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 411 lib tests plus all bin/integration targets pass.
+10. Tests: 415 lib tests plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -191,10 +191,11 @@ Fixed in this pass:
 
 Remaining accepted gaps:
 
-1. RDS: core groups, AF/EON/RT+/TMC framing, RDS2-style UCS-2 text and
-   external ISO 14819-2/3 CSV event/location tables (`tmc-events`,
-   `tmc-locations`) are present.  TMC conditional-access decryption and
-   multi-carrier RDS2 tuning remain.
+1. RDS: core groups, AF/EON/RT+/TMC framing, RDS2-style UCS-2 text, external
+   ISO 14819-2/3 CSV event/location tables (`tmc-events`, `tmc-locations`),
+   ISO 14819-6 location decryption (`tmc-key`) and optional RDS2 carriers at
+   66.5/76 kHz (`rds2 = yes`) are present.  A standalone `rdsd` and full
+   provider key-table management remain.
 2. Two-file `hardware = beam` combining, configurable coherent spur notches
    and a true raw-A/D sample ring are in.  Wideband history reads the ring;
    overlap-save reconstruction remains as a fallback after a ring lapse.

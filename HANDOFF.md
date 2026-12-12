@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **411 passed**
+- `cargo test --lib`: **415 passed**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -107,8 +107,8 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 
 See `PARITY_LOG.md` open items. Highlights:
 
-- Full RDS ISO event/location databases, TMC decryption, RDS2/UCS-2 and a
-  standalone `rdsd` are not implemented.
+- Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
+  TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
 - Beam weights are parsed but not used by the single-input filter.
 - SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.

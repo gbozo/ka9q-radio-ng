@@ -102,7 +102,9 @@ Everything on the wire is intentionally compatible:
    `SPECT2_DEMOD` read the shared front-end FFT directly (`SpectrumDemod::
    process_input`) and report a full-span bin vector.  TMC events/locations
    can be loaded from CSV with `tmc-events` / `tmc-locations` in a channel
-   or preset section.
+   or preset section.  Encrypted TMC locations use ISO 14819-6 service keys
+   from `tmc-key = ENCID:KEY`; `rds2 = yes` adds the 66.5 and 76 kHz
+   phase-locked carriers.
 3. **Vendor drivers.**  RTL-SDR uses `librtlsdr`; HackRF uses `libhackrf`;
    Airspy uses `libairspy` (INT16 IQ); Airspy HF+ uses `libairspyhf`;
    BladeRF uses `libbladeRF`; HydraSDR uses `libhydrasdr`.  ELAD, RX-888,

@@ -78,6 +78,24 @@ pub const TMC_EVENT_NULL: u16 = 2047;
 pub const TMC_LOCATION_NONE: u16 = 0xffff;
 /// ALERT-C location code addressing every location ("all locations").
 pub const TMC_LOCATION_EVERYBODY: u16 = 0xfffd;
+
+/// Decrypt one ISO 14819-6 location code with a 16-bit service key.
+///
+/// The key nibbles select a 16-bit rotate (high nibble), a left shift
+/// (second nibble) applied to the low key byte, and that shifted byte is
+/// XORed with the rotated location.  Decryption reverses the XOR/rotate;
+/// the shift has already discarded its high bits, as the standard intends.
+pub fn decrypt_tmc_location(encrypted: u16, key: u16) -> u16 {
+    let shifted = (key & 0x00ff).wrapping_shl(((key >> 8) & 0x0f) as u32);
+    let rotated = encrypted ^ shifted;
+    rotated.rotate_left(((key >> 12) & 0x0f) as u32)
+}
+
+/// Encrypt one location code, exposed for diagnostics and tests.
+pub fn encrypt_tmc_location(location: u16, key: u16) -> u16 {
+    let shifted = (key & 0x00ff).wrapping_shl(((key >> 8) & 0x0f) as u32);
+    location.rotate_right(((key >> 12) & 0x0f) as u32) ^ shifted
+}
 /// ALERT-C location code for a silent message.
 pub const TMC_LOCATION_SILENT: u16 = 0xfffe;
 /// Highest ordinary location code in one location table (ISO 14819-3).
@@ -2430,6 +2448,8 @@ struct Pipeline {
     tmc_spn_buf: [u8; 8],
     tmc_spn_mask: u8,
     missing_pi: u8,
+    /// ISO 14819-6 service keys for this decoder pipeline.
+    tmc_keys: HashMap<u8, u16>,
 }
 
 impl Pipeline {
@@ -2470,6 +2490,7 @@ impl Pipeline {
             tmc_spn_buf: [b' '; 8],
             tmc_spn_mask: 0,
             missing_pi: 0,
+            tmc_keys: HashMap::new(),
         }
     }
 
@@ -3260,6 +3281,16 @@ impl Pipeline {
             .tmc_system
             .as_ref()
             .is_some_and(TmcSystemInfo::is_encrypted);
+        let key = self
+            .data
+            .tmc_system
+            .as_ref()
+            .and_then(|s| s.encryption_id)
+            .and_then(|id| self.tmc_keys.get(&id).copied());
+        let (location, location_encrypted) = match (encrypted, key) {
+            (true, Some(key)) => (decrypt_tmc_location(d, key), false),
+            _ => (d, encrypted),
+        };
         let message = TmcMessage {
             raw,
             tuning_information: tuning,
@@ -3274,8 +3305,8 @@ impl Pipeline {
             },
             extent: ((c >> 11) & 0x7) as u8,
             event: c & 0x07ff,
-            location: d,
-            location_encrypted: encrypted,
+            location,
+            location_encrypted,
         };
 
         self.data.tmc = Some(message);
@@ -3315,6 +3346,28 @@ impl Pipeline {
         info.test_mode = Some(TmcTestMode::from_bits(test));
         if location_table != 0 {
             info.location_table_before_encryption = Some(location_table);
+        }
+        self.try_decrypt_current_tmc();
+    }
+
+    /// Apply a known service key to the last TMC message, including one that
+    /// arrived before the encryption administration group.
+    fn try_decrypt_current_tmc(&mut self) {
+        let Some(message) = self.data.tmc else {
+            return;
+        };
+        if !message.location_encrypted {
+            return;
+        }
+        let Some(encid) = self.data.tmc_system.as_ref().and_then(|s| s.encryption_id) else {
+            return;
+        };
+        let Some(&key) = self.tmc_keys.get(&encid) else {
+            return;
+        };
+        if let Some(m) = self.data.tmc.as_mut() {
+            m.location = decrypt_tmc_location(message.location, key);
+            m.location_encrypted = false;
         }
     }
 
@@ -3633,6 +3686,25 @@ impl RdsDecoder {
 
     pub fn set_tmc_database(&mut self, db: Arc<TmcDatabase>) {
         self.tmc_db = Some(db);
+    }
+
+    /// Install one ISO 14819-6 service key for an ENCID (1..=31).
+    pub fn set_tmc_key(&mut self, encid: u8, key: u16) {
+        for pipeline in &mut self.pipelines {
+            pipeline.tmc_keys.insert(encid, key);
+            pipeline.try_decrypt_current_tmc();
+        }
+    }
+
+    pub fn set_tmc_keys(&mut self, keys: &[(u8, u16)]) {
+        for &(encid, key) in keys {
+            for pipeline in &mut self.pipelines {
+                pipeline.tmc_keys.insert(encid, key);
+            }
+        }
+        for pipeline in &mut self.pipelines {
+            pipeline.try_decrypt_current_tmc();
+        }
     }
 
     /// Current TMC event text from the external database, falling back to the
@@ -5475,6 +5547,38 @@ mod tests {
         assert_eq!(info.country_code(0, None), Some("de"));
         assert_eq!(pipeline.data.tmc_country_code(), Some("de"));
         assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+    }
+
+    #[test]
+    fn tmc_location_encryption_round_trip() {
+        let key = 0xf3d5;
+        assert_eq!(encrypt_tmc_location(0xc1a0, key), 0x85e9);
+        assert_eq!(decrypt_tmc_location(0x85e9, key), 0xc1a0);
+        for location in [0, 1, 0x1234, 0xffff, TMC_LOCATION_NONE] {
+            assert_eq!(
+                decrypt_tmc_location(encrypt_tmc_location(location, key), key),
+                location
+            );
+        }
+    }
+
+    #[test]
+    fn tmc_key_decrypts_existing_and_new_messages() {
+        let mut dec = RdsDecoder::new(48_000.0);
+        dec.pipelines[0].data.tmc_system = Some(TmcSystemInfo {
+            encrypted: Some(true),
+            encryption_id: Some(31),
+            ..Default::default()
+        });
+        dec.pipelines[0].data.tmc = Some(TmcMessage {
+            location: 0x85e9,
+            location_encrypted: true,
+            ..Default::default()
+        });
+        dec.set_tmc_key(31, 0xf3d5);
+        let message = dec.data().tmc.expect("TMC message");
+        assert_eq!(message.location, 0xc1a0);
+        assert!(!message.location_encrypted);
     }
 
     #[test]
