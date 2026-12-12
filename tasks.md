@@ -1,5 +1,27 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-12 — PRESET Opus and runtime priority
+
+Closed the last two live-PRESET gaps:
+
+- Added `channel::opus_apply_plan()` to classify Opus changes without a real
+  encoder: bitrate/bandwidth/FEC/DTX apply in place; application, rate,
+  channel and encoding changes require a fresh encoder.  `apply_preset_in_place`
+  now receives the pre-preset config and reaches the running encoder, and the
+  `OPUS_*` command path uses the same helper.
+- An application change recreates only the encoder and preserves queued PCM,
+  queue age and the RTP payload type, as C does.  Rate/channel changes keep the
+  existing flushing rebuild path because the queue layout changes.
+- The channel worker now applies preset `prio` changes to its running thread
+  with `pthread_setschedparam` (SCHED_FIFO for positive values, SCHED_OTHER for
+  zero).  A rejected change is reported once, retries are suppressed until the
+  requested value changes, and the old effective priority is retained.
+- `ChannelStatus.prio` stores the effective priority and is carried as extension
+  TLV 134 (C radiod has no priority status TLV).
+- Tests: pure Opus plan decisions, application rebuild preserving queued audio,
+  priority selection/rejection/recovery policy, and status reporting.  Full lib
+  suite: 524 passed, 1 ignored.
+
 ## 2026-12-12 — per-channel C beam weights in the complex filter
 
 Closed the remaining per-channel beam gap:

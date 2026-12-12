@@ -234,6 +234,8 @@ status_types! {
     RDS_AF = 132,
     // Rust extension: automatic beam-combiner coherence, 0..1.
     BEAM_COHERENCE = 133,
+    // Rust extension: effective channel worker priority (C has no TLV).
+    CHANNEL_PRIO = 134,
 }
 
 /// Demodulator kinds (`enum demod_type`).
@@ -796,6 +798,8 @@ pub struct ChannelStatus {
     pub sweep_start: f64,
     pub demod_type: DemodType,
     pub preset: String,
+    /// Effective realtime priority of the channel worker (not a C TLV).
+    pub prio: i32,
     pub filter_low: f32,
     pub filter_high: f32,
     pub kaiser_beta: f32,
@@ -897,6 +901,7 @@ impl Default for ChannelStatus {
             sweep_start: 0.0,
             demod_type: DemodType::Idle,
             preset: String::new(),
+            prio: 0,
             filter_low: 0.0,
             filter_high: 0.0,
             kaiser_beta: 0.0,
@@ -1024,6 +1029,7 @@ impl ChannelStatus {
                 StatusType::CLEAROPTS => self.options &= !t.as_u64(),
                 StatusType::OUTPUT_ERRORS => self.output_errors = t.as_u64(),
                 StatusType::MAXDELAY => self.maxdelay = t.as_i32(),
+                StatusType::CHANNEL_PRIO => self.prio = t.as_i32(),
                 StatusType::NOISE_DENSITY => self.n0 = dB2power(t.as_f32()),
                 StatusType::DEMOD_TYPE => {
                     self.demod_type = DemodType::from_i32(t.as_i32());
@@ -1462,6 +1468,9 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
     }
     // C sends these after the mode-specific section, even for spectrum.
     e.int64(StatusType::OUTPUT_METADATA_PACKETS, ch.metadata_packets);
+    // Rust extension: the priority retained by the worker after any rejected
+    // live change (C status has no priority TLV).
+    e.int(StatusType::CHANNEL_PRIO, ch.prio as i64);
     // Rust extension: RDS decoder state (codes above the C SWEEP_START).
     if let Some(rds) = &ch.rds {
         if rds.is_reportable() {
@@ -1604,6 +1613,7 @@ mod tests {
             output_samprate: 24000,
             kaiser_beta: 11.0,
             peak_deviation: 5000.0,
+            prio: 1,
             ..Default::default()
         };
         c.fm_snr = 10.0;
@@ -1613,6 +1623,7 @@ mod tests {
         decode_status(&bytes, &mut f2, &mut c2).unwrap();
         assert_eq!(c2.ssrc, 0x1234_5678);
         assert_eq!(c2.demod_type, DemodType::Fm);
+        assert_eq!(c2.prio, 1);
         assert!((c2.tune_freq - 100_100_000.0).abs() < 0.01);
         assert!((f2.frequency - 100_000_000.0).abs() < 0.01);
         assert!((f2.beam_coherence - 0.75).abs() < 1e-6);

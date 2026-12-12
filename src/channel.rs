@@ -623,6 +623,65 @@ fn build_opus_encoder(
     Ok((Some(opus), resampler, opus_rate, opus_channels))
 }
 
+/// Opus fields that `setup_opus()` can update without recreating the encoder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OpusFieldChanges {
+    pub bitrate: bool,
+    pub bandwidth: bool,
+    pub fec: bool,
+    pub dtx: bool,
+}
+
+impl OpusFieldChanges {
+    fn any(self) -> bool {
+        self.bitrate || self.bandwidth || self.fec || self.dtx
+    }
+}
+
+/// What a configuration change means for the running Opus encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpusApplyPlan {
+    /// No Opus-relevant field changed (or the new encoding is not Opus).
+    None,
+    /// Only fields that [`OpusEncoder`] can change in place.
+    InPlace(OpusFieldChanges),
+    /// libopus requires a fresh encoder (application, rate or channel layout).
+    Rebuild,
+}
+
+/// Classify an Opus configuration change without touching an encoder.
+///
+/// This mirrors `audio.c setup_opus()`: bitrate, bandwidth, FEC and DTX are
+/// applied with `OPUS_SET_*` controls on every output call, while a changed
+/// application destroys and recreates the encoder.  A sample-rate or channel
+/// change also recreates it because an Opus encoder is fixed at construction
+/// time.  Encoding changes are handled by their own rebuild path.
+pub(crate) fn opus_apply_plan(old: &ChannelConfig, new: &ChannelConfig) -> OpusApplyPlan {
+    if !matches!(new.encoding, Encoding::Opus | Encoding::OpusVoip) {
+        return OpusApplyPlan::None;
+    }
+    let was_opus = matches!(old.encoding, Encoding::Opus | Encoding::OpusVoip);
+    if !was_opus
+        || new.encoding != old.encoding
+        || new.opus_application != old.opus_application
+        || new.samprate != old.samprate
+        || new.channels != old.channels
+    {
+        return OpusApplyPlan::Rebuild;
+    }
+    let changes = OpusFieldChanges {
+        bitrate: new.opus_bitrate != old.opus_bitrate,
+        bandwidth: new.opus_bandwidth != old.opus_bandwidth,
+        fec: new.opus_fec != old.opus_fec,
+        dtx: new.opus_dtx != old.opus_dtx,
+    };
+    if changes.any() {
+        OpusApplyPlan::InPlace(changes)
+    } else {
+        OpusApplyPlan::None
+    }
+}
+
 /// Runtime state of one demodulator channel.
 pub struct ChannelRuntime {
     pub cfg: ChannelConfig,
@@ -641,6 +700,9 @@ pub struct ChannelRuntime {
     pub opus_rate: u32,
     pub opus_channels: u8,
     pub output_channels: u8,
+    /// Effective realtime priority of the worker thread.  A runtime change
+    /// that the kernel rejects leaves this at the old value; status reports it.
+    pub priority: i32,
     pub data_packet: Vec<u8>,
     pub samples: u64,
     pub input_samples: u64,
@@ -695,9 +757,10 @@ pub struct ChannelRuntime {
 /// changes, but this port also has to rebuild when a preset changes the
 /// encoder layout (`channels`, `encoding`), the secondary filter's blocking
 /// factor, the foreground decoder, or the spectrum analyzer's structural
-/// geometry.  The spectrum window/shape/overlap, RDS2/TMC settings, `dc-cut`
-/// and the ordinary gain/squelch/filter fields are applied in place by
-/// [`ChannelRuntime::apply_preset_in_place`].
+/// geometry.  The spectrum window/shape/overlap, RDS2/TMC settings, `dc-cut`,
+/// Opus encoder settings, `prio` and the ordinary gain/squelch/filter fields
+/// are applied in place by [`ChannelRuntime::apply_preset_in_place`] and the
+/// channel worker's priority sync.
 pub(crate) fn preset_needs_restart(old: &ChannelConfig, new: &ChannelConfig) -> bool {
     new.samprate != old.samprate
         || new.demod != old.demod
@@ -936,6 +999,7 @@ impl ChannelRuntime {
             opus_rate,
             opus_channels,
             output_channels: cfg.channels.max(1).min(2),
+            priority: cfg.prio,
             data_packet: Vec::new(),
             samples: 0,
             input_samples: 0,
@@ -1247,6 +1311,92 @@ impl ChannelRuntime {
         Ok(())
     }
 
+    /// Recreate just the Opus encoder while preserving queued PCM.
+    ///
+    /// `audio.c` destroys the encoder on an application change but leaves
+    /// `output.queue` and the RTP payload type alone; the next `send_output()`
+    /// builds a new encoder and encodes the already queued samples.  The queue
+    /// layout is valid only when the rate and channel count are unchanged, so
+    /// callers use the flushing [`Self::rebuild_output_encoder`] for those.
+    fn rebuild_opus_encoder_preserving_queue(&mut self) -> Result<()> {
+        let channels = self.output_channels.max(1);
+        let (opus, resampler, opus_rate, opus_channels) =
+            build_opus_encoder(&self.cfg, self.audio_rate, channels)?;
+        self.opus = opus;
+        self.resampler = resampler;
+        self.opus_rate = opus_rate;
+        self.opus_channels = opus_channels;
+        Ok(())
+    }
+
+    /// Apply every OPUS_* field that can change without a new encoder.
+    fn apply_opus_fields(&mut self, changes: OpusFieldChanges) -> Result<()> {
+        let bitrate = self.cfg.opus_bitrate;
+        let bandwidth = self.cfg.opus_bandwidth;
+        let fec = self.cfg.opus_fec > 0;
+        let dtx = self.cfg.opus_dtx;
+        let Some(enc) = &mut self.opus else {
+            return Ok(());
+        };
+        let mut first_error = None;
+        if changes.bitrate {
+            if let Err(e) = enc.set_bitrate(bitrate) {
+                first_error.get_or_insert(e);
+            }
+        }
+        if changes.bandwidth {
+            if let Err(e) = enc.set_bandwidth_code(bandwidth) {
+                first_error.get_or_insert(e);
+            }
+        }
+        if changes.fec {
+            if let Err(e) = enc.set_fec(fec) {
+                first_error.get_or_insert(e);
+            }
+        }
+        if changes.dtx {
+            if let Err(e) = enc.set_dtx(dtx) {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Apply preset/config-driven Opus changes to the running encoder.
+    ///
+    /// Returns true when the caller must rebuild the whole runtime (a rate,
+    /// channel or encoding change).  A changed application only needs a new
+    /// encoder, and that path deliberately keeps queued audio and the RTP
+    /// payload type, as `audio.c` does.
+    pub(crate) fn apply_opus_config(&mut self, old: &ChannelConfig) -> bool {
+        match opus_apply_plan(old, &self.cfg) {
+            OpusApplyPlan::None => false,
+            OpusApplyPlan::InPlace(changes) => {
+                if let Err(e) = self.apply_opus_fields(changes) {
+                    self.errors += 1;
+                    eprintln!("channel {:08x} opus update: {e}", self.ssrc);
+                }
+                false
+            }
+            OpusApplyPlan::Rebuild => {
+                if old.samprate != self.cfg.samprate
+                    || old.channels != self.cfg.channels
+                    || old.encoding != self.cfg.encoding
+                {
+                    return true;
+                }
+                if let Err(e) = self.rebuild_opus_encoder_preserving_queue() {
+                    self.errors += 1;
+                    eprintln!("channel {:08x} encoder rebuild: {e}", self.ssrc);
+                }
+                false
+            }
+        }
+    }
+
     /// Encode and transmit one demodulated block.  This follows
     /// audio.c `send_output()`: audio is queued until a full packet is
     /// available or `buffer`/maxdelay expires, packets are limited to
@@ -1496,6 +1646,7 @@ impl ChannelRuntime {
             } else {
                 self.cfg.preset.clone()
             },
+            prio: self.priority,
             filter_low: self.cfg.low,
             filter_high: self.cfg.high,
             kaiser_beta: self.cfg.kaiser_beta,
@@ -1986,6 +2137,7 @@ impl ChannelRuntime {
                 fec,
                 dtx,
             } => {
+                let old = self.cfg.clone();
                 if let Some(x) = bitrate {
                     self.cfg.opus_bitrate = x;
                 }
@@ -2001,32 +2153,10 @@ impl ChannelRuntime {
                 if let Some(x) = dtx {
                     self.cfg.opus_dtx = x;
                 }
-                if matches!(self.cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
-                    if application.is_some() {
-                        // Only OPUS_APPLICATION destroys the encoder in C;
-                        // the other fields are re-applied in place.
-                        if let Err(e) = self.rebuild_output_encoder(self.output_channels) {
-                            self.errors += 1;
-                            eprintln!("channel {:08x} encoder rebuild: {e}", self.ssrc);
-                        }
-                    } else if let Some(enc) = &mut self.opus {
-                        let result = if let Some(x) = bitrate {
-                            enc.set_bitrate(x)
-                        } else if let Some(x) = bandwidth {
-                            enc.set_bandwidth_code(x)
-                        } else if let Some(x) = fec {
-                            enc.set_fec(x != 0)
-                        } else if let Some(x) = dtx {
-                            enc.set_dtx(x)
-                        } else {
-                            Ok(())
-                        };
-                        if let Err(e) = result {
-                            self.errors += 1;
-                            eprintln!("channel {:08x} opus update: {e}", self.ssrc);
-                        }
-                    }
-                }
+                // Only OPUS_APPLICATION destroys the encoder in C; the other
+                // fields are re-applied in place.  A rate/channel change is
+                // handled by its own command path and asks for a restart.
+                return self.apply_opus_config(&old);
             }
             ChannelCommand::Restart => return true,
             ChannelCommand::Delete => self.deleted = true,
@@ -2035,9 +2165,13 @@ impl ChannelRuntime {
         false
     }
 
-    pub(crate) fn apply_preset_in_place(&mut self) {
+    pub(crate) fn apply_preset_in_place(&mut self, old: &ChannelConfig) {
         self.demod.apply_config(&self.cfg);
         self.refresh_filters_in_place();
+        // Opus settings reach the running encoder: bitrate/bandwidth/FEC/DTX
+        // in place, application with a fresh encoder that keeps queued audio.
+        // Rate/channel/encoding changes are handled by preset_needs_restart().
+        let _ = self.apply_opus_config(old);
         if let Some(out) = &mut self.out {
             let _ = out.set_ttl(self.cfg.ttl);
         }
@@ -2273,7 +2407,7 @@ mod stream_tests {
         if restart {
             rt.rebuild(spec, blocktime, &test_frontend(), None).unwrap();
         } else {
-            rt.apply_preset_in_place();
+            rt.apply_preset_in_place(&old);
         }
         restart
     }
@@ -2456,6 +2590,104 @@ mod stream_tests {
         assert_eq!(rt.status(&fe).rtp_pt, rt.rtp.payload_type);
     }
 
+    /// Opus changes are classified without constructing an encoder: live
+    /// fields stay in place, while application/rate/channel/encoding changes
+    /// require a fresh encoder.
+    #[test]
+    fn opus_apply_plan_distinguishes_in_place_from_rebuild() {
+        let base = ChannelConfig {
+            encoding: Encoding::Opus,
+            opus_application: 2049,
+            opus_bitrate: 24_000,
+            opus_bandwidth: 1105,
+            opus_fec: 0,
+            opus_dtx: false,
+            ..Default::default()
+        };
+        assert_eq!(opus_apply_plan(&base, &base), OpusApplyPlan::None);
+
+        let mut live = base.clone();
+        live.opus_bitrate = 48_000;
+        live.opus_bandwidth = 1103;
+        live.opus_fec = 10;
+        live.opus_dtx = true;
+        assert_eq!(
+            opus_apply_plan(&base, &live),
+            OpusApplyPlan::InPlace(OpusFieldChanges {
+                bitrate: true,
+                bandwidth: true,
+                fec: true,
+                dtx: true,
+            })
+        );
+
+        let mut application = base.clone();
+        application.opus_application = 2048;
+        assert_eq!(opus_apply_plan(&base, &application), OpusApplyPlan::Rebuild);
+
+        let mut rate = base.clone();
+        rate.samprate = 24_000;
+        assert_eq!(opus_apply_plan(&base, &rate), OpusApplyPlan::Rebuild);
+
+        let mut channels = base.clone();
+        channels.channels = 2;
+        assert_eq!(opus_apply_plan(&base, &channels), OpusApplyPlan::Rebuild);
+
+        let mut encoding = base.clone();
+        encoding.encoding = Encoding::OpusVoip;
+        assert_eq!(opus_apply_plan(&base, &encoding), OpusApplyPlan::Rebuild);
+
+        // Leaving Opus is the SetEncoding/restart path, not an encoder edit.
+        let mut pcm = base.clone();
+        pcm.encoding = Encoding::S16Be;
+        pcm.opus_bitrate = 48_000;
+        assert_eq!(opus_apply_plan(&base, &pcm), OpusApplyPlan::None);
+    }
+
+    /// An application change recreates the encoder but must not flush or drop
+    /// queued PCM, unlike the rate/channel rebuild path.
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_application_change_preserves_queued_audio() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.encoding = Encoding::Opus;
+        cfg.buffer = 4;
+        let mut rt = runtime_with(cfg);
+        // 20 ms at 12 kHz becomes 960 frames at Opus's 48 kHz.
+        rt.send(&vec![0.25f32; 240], false).unwrap();
+        assert!(!rt.out_queue.is_empty());
+        let queued = rt.out_queue.clone();
+        let old_app = rt.cfg.opus_application;
+        let new_app = if old_app == 2048 { 2049 } else { 2048 };
+
+        assert!(!rt.apply(
+            ChannelCommand::SetOpus {
+                bitrate: None,
+                bandwidth: None,
+                application: Some(new_app),
+                fec: None,
+                dtx: None,
+            },
+            0.02
+        ));
+        assert_eq!(rt.cfg.opus_application, new_app);
+        assert!(rt.opus.is_some());
+        assert_eq!(rt.out_queue, queued, "queued PCM must survive the rebuild");
+        assert_eq!(rt.packets, 0, "an application change must not flush early");
+    }
+
+    /// Status carries the priority actually retained by the worker, so a
+    /// rejected runtime change keeps reporting the old effective value.
+    #[test]
+    fn status_reports_the_effective_priority() {
+        let mut rt = linear_runtime();
+        rt.priority = 0;
+        assert_eq!(rt.status(&test_frontend()).prio, 0);
+        rt.priority = 1;
+        assert_eq!(rt.status(&test_frontend()).prio, 1);
+    }
+
     /// A 12 kHz linear channel resamples to 48 kHz for Opus at the same
     /// channel count as the encoder, and follows a channel-count change.
     #[cfg(feature = "opus")]
@@ -2603,8 +2835,9 @@ mod stream_tests {
              b-amp = 0.5\nb-phase = 180\n",
         )
         .unwrap();
+        let old = rt.cfg.clone();
         rt.cfg.apply_section(&dict, "beam2", 0.02);
-        rt.apply_preset_in_place();
+        rt.apply_preset_in_place(&old);
         assert!(rt.filter.beam);
         assert!((rt.filter.alpha - Complex32::new(0.0, 1.25)).norm() < 1e-6);
         assert!((rt.filter.beta - Complex32::new(0.0, 0.75)).norm() < 1e-6);
@@ -2612,8 +2845,9 @@ mod stream_tests {
         // A section that does not mention `beam` disables it, as C's
         // loadpreset() does.
         let off = Dictionary::parse("[plain]\ngain = 1\n").unwrap();
+        let old = rt.cfg.clone();
         rt.cfg.apply_section(&off, "plain", 0.02);
-        rt.apply_preset_in_place();
+        rt.apply_preset_in_place(&old);
         assert!(!rt.filter.beam);
     }
 
