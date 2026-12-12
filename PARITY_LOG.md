@@ -30,6 +30,11 @@ Working rules for this pass:
   machine, 500 Hz I/Q notch, pretrigger, resync/short-file rotation, `-E`,
   `-q`, `-Y`, shared-memory diagnostics and parser/state-machine/notch tests.
   Ordinary (non-`-W`) recording remains delegated to `pcmrecord`.
+- `2026-12-12` `wd-record` arrival-order diagnostics: `AudioStream` gained a
+  header-only raw-packet observation queue (`take_raw_packets`) so `wd_check()`
+  sees sequence/timestamp/queue errors before resequencing, matching C's
+  `input_loop()`; added the per-second `check_stream_skew()` status-clock log
+  and the missing `Start timesnap` / linear non-AGC `gain` xattrs.
 - `2026-12-11` removed the vendored `serverrs`/sdroxide stack: native
   serverrs drivers, raw-IQ decoders and SQLite persistence are gone. Hardware
   is now librtlsdr, SoapySDR, rtl_tcp, IQ files and the synthetic generator.
@@ -164,7 +169,7 @@ Working rules for this pass:
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 466 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 473 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -241,9 +246,10 @@ Remaining accepted gaps:
    `--sync-frequency`, `--sync-record`, PPS `--sync-pretrigger`, 500 Hz I/Q
    notch, `-E`/`-q`/`-Y`, and the C `/pcmrecord.bpsk-<pid>` diagnostic block.
    Non-WD recording still delegates to `pcmrecord`.  WD `--raw` keeps C's WAV
-   header, xattrs cover timing/drift fields and `/proc/net/udp` queue depths
-   feed diagnostics; remaining WD differences are reordered-packet diagnostics
-   and the stream-skew log line.  Obsolete `setfilt`,
+   header, xattrs cover timing/drift/`Start timesnap`/linear `gain`, sequence
+   and timestamp diagnostics run on raw socket arrival order (before
+   resequencing), `/proc/net/udp` queue depths feed diagnostics, and the
+   per-second stream-skew log follows C.  Obsolete `setfilt`,
    `set_xcvr`, `show-pkt`, `show-sig` are not ported.  `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 

@@ -13,7 +13,7 @@
 //! verbatim with `--raw`.  Opus decoding can be kept on with
 //! [`AudioStream::set_decode_opus_in_raw`] when a WAV fallback is needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,29 @@ pub struct AudioPacket {
     /// WAV/Raw files across a DTX/talkspurt marker).
     pub marker_gap: u32,
 }
+
+/// Metadata snapshot of one RTP datagram taken when it arrives on the socket,
+/// *before* [`AudioStream`] resequences it.
+///
+/// This is the cheap observation path used by `wd-record` for the C
+/// `wd_check()` sequence/timestamp diagnostics: it carries only header and
+/// length fields (no payload sample copy).  Consumers opt in with
+/// [`AudioStream::set_raw_observation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawRtpPacket {
+    pub source: SocketAddr,
+    pub ssrc: u32,
+    pub payload_type: u8,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub marker: bool,
+    /// Payload length after the RTP header and any padding bytes are removed.
+    pub payload_len: usize,
+}
+
+/// Upper bound for [`AudioStream`]'s raw-observation queue.  If a consumer
+/// falls behind, the oldest entries are dropped so memory stays bounded.
+pub const RAW_OBSERVATION_MAX: usize = 4096;
 
 /// Per-SSRC receive state.  A multicast group can carry several channels;
 /// each has its own RTP sequence/timestamp tracking and, for Opus, its own
@@ -119,6 +142,11 @@ pub struct AudioStream {
     /// Raw status datagrams received since the last `take_pending_status()`,
     /// for tools that republish metadata (`opusd`).
     pending_status: Vec<Vec<u8>>,
+    /// When enabled, queue a header-only snapshot of every RTP datagram in
+    /// true arrival order.  Used by `wd-record`; off by default so existing
+    /// consumers are unaffected.
+    observe_raw: bool,
+    raw_packets: VecDeque<RawRtpPacket>,
     pub last_error: Option<String>,
 }
 
@@ -203,12 +231,33 @@ impl AudioStream {
             channel: ChannelStatus::default(),
             status_channels: HashMap::new(),
             pending_status: Vec::new(),
+            observe_raw: false,
+            raw_packets: VecDeque::new(),
             last_error: None,
         }
     }
 
     pub fn socket(&self) -> &UdpReceiver {
         &self.recv
+    }
+
+    /// Enable or disable the header-only raw-arrival observation path.
+    ///
+    /// Disabling clears any queued observations.  This never changes the
+    /// packets delivered by [`recv`](Self::recv) or the state of the
+    /// resequencing queue.
+    pub fn set_raw_observation(&mut self, enabled: bool) {
+        self.observe_raw = enabled;
+        if !enabled {
+            self.raw_packets.clear();
+        }
+    }
+
+    /// Drain the RTP datagrams observed since the last call, in true arrival
+    /// order (before resequencing).  Returns an empty vector when
+    /// [`set_raw_observation`](Self::set_raw_observation) is off.
+    pub fn take_raw_packets(&mut self) -> Vec<RawRtpPacket> {
+        self.raw_packets.drain(..).collect()
     }
 
     /// Enable or disable exact-payload capture mode.
@@ -326,6 +375,20 @@ impl AudioStream {
         self.packets += 1;
         self.bytes += payload.len() as u64;
         self.ssrc = h.ssrc;
+        if self.observe_raw {
+            if self.raw_packets.len() >= RAW_OBSERVATION_MAX {
+                self.raw_packets.pop_front();
+            }
+            self.raw_packets.push_back(RawRtpPacket {
+                source: src,
+                ssrc: h.ssrc,
+                payload_type: h.payload_type,
+                sequence: h.seq,
+                timestamp: h.timestamp,
+                marker: h.marker,
+                payload_len: payload.len(),
+            });
+        }
         self.enqueue(h, src, payload.to_vec());
         Ok(self.drain_ready())
     }
@@ -946,6 +1009,78 @@ mod tests {
         }
         assert_eq!(seqs, vec![0, 1, 2]);
         assert_eq!(stream.sessions[&0xcccc].rtp.drops, 0);
+    }
+
+    /// `wd-check` style diagnostics must see datagrams in arrival order even
+    /// when the delivered audio is resequenced.  This is the contrast the C
+    /// `input_loop()` relies on: `wd_check()` runs on `recvfrom()` order,
+    /// while `send_*_queue()` later emits sender order.
+    #[test]
+    fn raw_observation_reports_arrival_order_before_resequencing() {
+        let mut stream = loopback_stream();
+        stream.set_raw_observation(true);
+        let dest = stream.socket().local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let payload = vec![0u8; 48];
+        let mut sender = crate::rtp::RtpSender::new(0xdddd, 116);
+        sender.prime(0);
+        let mut packet = Vec::new();
+        // Arrival order 0, 2, 1; sender/timestamp order 0, 1, 2.
+        for (seq, ts) in [(0u16, 0u32), (2, 480), (1, 240)] {
+            sender.seq = seq;
+            sender.timestamp = ts;
+            packet.clear();
+            sender.packet(&payload, 24, false, &mut packet);
+            tx.send_to(&packet, dest).unwrap();
+        }
+
+        let mut delivered = Vec::new();
+        let mut arrived = Vec::new();
+        for _ in 0..3 {
+            let p = stream
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .expect("packet");
+            delivered.push(p.sequence);
+            for raw in stream.take_raw_packets() {
+                assert_eq!(raw.ssrc, 0xdddd);
+                assert_eq!(raw.payload_len, payload.len());
+                arrived.push(raw.sequence);
+            }
+        }
+        assert_eq!(delivered, vec![0, 1, 2]);
+        assert_eq!(arrived, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn raw_observation_is_opt_in() {
+        let mut stream = loopback_stream();
+        let dest = stream.socket().local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sender = crate::rtp::RtpSender::new(0xeeee, 116);
+        sender.prime(0);
+        let payload = vec![0u8; 48];
+        let mut packet = Vec::new();
+        sender.packet(&payload, 24, false, &mut packet);
+        tx.send_to(&packet, dest).unwrap();
+        stream
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("packet");
+        assert!(stream.take_raw_packets().is_empty());
+
+        // Enabling after packets have already arrived only observes new ones.
+        stream.set_raw_observation(true);
+        packet.clear();
+        sender.packet(&payload, 24, false, &mut packet);
+        tx.send_to(&packet, dest).unwrap();
+        stream
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("packet");
+        let raw = stream.take_raw_packets();
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].sequence, 1);
     }
 
     #[test]
