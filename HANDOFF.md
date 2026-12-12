@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **519 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **521 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -119,8 +119,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   destination/source, sweep, quiet/verbose) and reports the tagged reply.
   `pcmsend`/`opussend` live capture uses runtime PortAudio input with an
   `arecord`/`parecord` fallback (WAV file mode is still available).
-  `monitor` retains repeated `-I` and positional groups; only the first is
-  played, and the limitation is reported explicitly.
+  `monitor` receives every repeated `-I`/`-d`/positional group on its own
+  thread and mixes them; sessions/rings are keyed by group+SSRC, and a failed
+  group is reported without stopping the others.  WAV output remains one
+  stream and records the first joined group's latched SSRC.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   RDS2 group type C containers with per-carrier state, status extension TLVs.
 - TMC: 3A LTN is the conditional-access authority; EAG supplies ENCID/LTNBE
@@ -153,9 +155,8 @@ sizes without a one-bin rotation.  RDS2 upper streams now decode group type C
 containers and expose per-carrier state; TMC encryption follows the 3A LTN
 while EAGs only update ENCID/LTNBE.
 
-Still open: RFT file reassembly/application-specific type C ODA semantics,
-PRESET-driven Opus encoder/thread priority changes, and `monitor` playing only
-one of multiple input groups.
+Still open: RFT file reassembly/application-specific type C ODA semantics and
+PRESET-driven Opus encoder/thread priority changes.
 
 ## Known accepted gaps
 
@@ -168,8 +169,10 @@ See `PARITY_LOG.md` open items. Highlights:
   not exposed by the Rust Opus wrapper.
 - `wd-record -x` is one-shot for files; with `--stdout`/`--exec` it still
   streams until the idle timeout because cat mode has no file length.
-- `monitor` accepts repeated `-I` and positional groups, but the current sink
-  plays only the first group and reports the rest.
+- `monitor` mixes all input groups for PortAudio/stdout/`--exec`/`-P`, but
+  WAV (`-o`) remains single-stream and records only the first group that
+  joined (one latched SSRC from it).  There is no explicit `--record-group`
+  selector yet.
 - `tune` follows C's short options where they conflict: `-s` is SSRC (not the
   status group) and numeric `-c` is the channel count; use `--status` and
   `--channel`/`--section` for the old port spellings.

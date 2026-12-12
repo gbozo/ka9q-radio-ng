@@ -744,7 +744,9 @@ impl SessionRing {
 struct SessionSlot {
     ring: AtomicPtr<SessionRing>,
     active: AtomicBool,
-    ssrc: AtomicU32,
+    /// Session key.  `monitor` uses `(input group << 32) | SSRC` so two
+    /// groups carrying the same SSRC still get independent rings.
+    ssrc: AtomicU64,
     /// Ring generation when this slot was last joined.  The callback skips a
     /// slot that joined during the current callback, so a reused slot cannot
     /// contribute stale/partially cleared audio for one buffer.
@@ -753,7 +755,7 @@ struct SessionSlot {
 
 #[derive(Default)]
 struct RegistryState {
-    map: HashMap<u32, usize>,
+    map: HashMap<u64, usize>,
     free: Vec<usize>,
     rings: Vec<Option<Arc<SessionRing>>>,
 }
@@ -799,7 +801,7 @@ impl SessionRings {
             .map(|_| SessionSlot {
                 ring: AtomicPtr::new(std::ptr::null_mut()),
                 active: AtomicBool::new(false),
-                ssrc: AtomicU32::new(0),
+                ssrc: AtomicU64::new(0),
                 ready_epoch: AtomicU64::new(0),
             })
             .collect::<Vec<_>>()
@@ -826,11 +828,12 @@ impl SessionRings {
         self.rate
     }
 
-    /// Attach `ssrc` to a slot and return its ring.  Reuses a free slot and
-    /// its lazily allocated ring when possible.
-    pub fn join(&self, ssrc: u32) -> Arc<SessionRing> {
+    /// Attach `session` to a slot and return its ring.  Reuses a free slot and
+    /// its lazily allocated ring when possible.  The key is normally an SSRC;
+    /// callers mixing several input groups can combine group and SSRC.
+    pub fn join(&self, session: u64) -> Arc<SessionRing> {
         let mut registry = self.registry.lock().expect("session registry");
-        if let Some(&index) = registry.map.get(&ssrc) {
+        if let Some(&index) = registry.map.get(&session) {
             self.slots[index].active.store(true, Ordering::Release);
             return registry.rings[index]
                 .as_ref()
@@ -854,17 +857,17 @@ impl SessionRings {
             .store(self.epoch.load(Ordering::Acquire), Ordering::Release);
         slot.ring
             .store(Arc::as_ptr(&ring).cast_mut(), Ordering::Release);
-        slot.ssrc.store(ssrc, Ordering::Relaxed);
+        slot.ssrc.store(session, Ordering::Relaxed);
         slot.active.store(true, Ordering::Release);
-        registry.map.insert(ssrc, index);
+        registry.map.insert(session, index);
         ring
     }
 
     /// Mark a session inactive.  The ring allocation is retained for reuse
     /// and stays valid for the callback until the stream is closed.
-    pub fn leave(&self, ssrc: u32) {
+    pub fn leave(&self, session: u64) {
         let mut registry = self.registry.lock().expect("session registry");
-        let Some(index) = registry.map.remove(&ssrc) else {
+        let Some(index) = registry.map.remove(&session) else {
             return;
         };
         let slot = &self.slots[index];
@@ -1149,7 +1152,7 @@ impl PortAudioOutput {
             self.first_write = Some(Instant::now());
         }
         if self.aux_ring.is_none() {
-            self.aux_ring = Some(self.rings.join(u32::MAX));
+            self.aux_ring = Some(self.rings.join(u64::MAX));
         }
         let scaled: Vec<f32> = if gain == 1.0 {
             samples.to_vec()

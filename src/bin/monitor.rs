@@ -1,4 +1,4 @@
-//! `monitor` — receive and play/record an audio RTP stream.
+//! `monitor` — receive and play/record audio RTP streams.
 //!
 //! Like the C version, the default output is the local sound card through
 //! PortAudio.  PortAudio is loaded at run time with `dlopen`, so the build has
@@ -6,26 +6,41 @@
 //! absent, `monitor` reports the error and falls back to `aplay`, then to a
 //! WAV file.  `--stdout`, `--exec` and `-P` keep the explicit stream outputs.
 //!
+//! Every `-d`/`-I`/positional group gets its own [`AudioStream`] and receive
+//! thread, so one group's socket, payload map, status beacons, source filter
+//! and RTP/decoder state never affect another.  Packets are multiplexed to
+//! the single decoding/mixing loop through a bounded channel.  A group that
+//! cannot be joined, or that keeps returning receive errors, is reported and
+//! taken out of service while the remaining groups continue.
+//!
 //! The PortAudio callback is the output clock.  Every session has its own
 //! bounded lock-free output ring, addressed by absolute output-frame position.
 //! The callback sums all active sessions at one global read pointer, leaves
-//! silence for any shortfall and advances the shared playout clock.  The
-//! receive loop resamples each accepted session to the configured output
-//! rate/channels and writes it into that SSRC's ring; `-p/--playout` is the
-//! per-session cushion used by `reset_playout()`.  A reset therefore abandons
-//! only that session's queued frames.
+//! silence for any shortfall and advances the shared playout clock.  Sessions
+//! are keyed by `(input group << 32) | SSRC`, so the same SSRC appearing on two
+//! groups cannot overwrite the other group's RTP/playout state.  The receive
+//! loop resamples each accepted session to the configured output rate/channels
+//! and writes it into that session's ring; `-p/--playout` is the per-session
+//! cushion used by `reset_playout()`.  A reset therefore abandons only that
+//! session's queued frames.
 //!
 //! `--stdout`, `--exec`, `-P` and the `aplay` fallback emit **decoded 16-bit
 //! little-endian PCM** at the configured `--rate`/`--channels` (default
 //! 48000 Hz stereo), the same format C `monitor`'s `-P pipe` output uses.
 //! An SSRC selected with `--ssrc` alone is mixed.  The WAV path (`-o`) instead
-//! records one latched session at its native rate/channel count and starts a
-//! new numbered file if the sender restarts with different parameters.
+//! records one latched session from the first input group that joined
+//! successfully, at its native rate/channel count, and starts a new numbered
+//! file if the sender restarts with different parameters.  WAV remains a
+//! single-stream format; use the mixed outputs to record several groups.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ka9q_radio::audio::WavWriter;
@@ -176,8 +191,7 @@ impl Sink {
 
 /// Preserve every input group in command-line order while dropping exact
 /// duplicates (C would open a separate receive thread per entry, including
-/// duplicates).  The current single-stream sink uses the first entry and
-/// reports the rest.
+/// duplicates).  Each retained group is received concurrently.
 fn dedup_groups(groups: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for group in groups {
@@ -186,6 +200,200 @@ fn dedup_groups(groups: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+/// Build the final group list: C `monitor` adds `[audio] input` before the
+/// command-line groups and then opens one receiver per entry.
+fn assemble_groups(config_input: Option<String>, command_line: Vec<String>) -> Vec<String> {
+    let mut groups = command_line;
+    if let Some(input) = config_input {
+        groups.insert(0, input);
+    }
+    dedup_groups(groups)
+}
+
+/// A session key that cannot collide between input groups.  Group 0 keeps the
+/// bare SSRC, preserving the single-group numbering used by diagnostics and
+/// tests.
+fn group_session_key(group: usize, ssrc: u32) -> u64 {
+    ((group as u64) << 32) | ssrc as u64
+}
+
+const INPUT_EVENT_QUEUE: usize = 256;
+const GROUP_MAX_CONSECUTIVE_ERRORS: u32 = 5;
+const GROUP_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupState {
+    Starting,
+    Active,
+    Idle,
+    Failed,
+    Stopped,
+}
+
+impl GroupState {
+    fn label(self) -> &'static str {
+        match self {
+            GroupState::Starting => "starting",
+            GroupState::Active => "receiving",
+            GroupState::Idle => "idle",
+            GroupState::Failed => "failed",
+            GroupState::Stopped => "stopped",
+        }
+    }
+}
+
+/// Health and packet accounting for one input group.  The receive thread never
+/// touches this directly; events from all groups are applied on the main
+/// thread, so a failure only changes that group's entry.
+struct GroupHealth {
+    spec: String,
+    state: GroupState,
+    packets: u64,
+    bytes: u64,
+    errors: u64,
+    last_ssrc: Option<u32>,
+    last_packet: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl GroupHealth {
+    fn new(spec: String) -> Self {
+        Self {
+            spec,
+            state: GroupState::Starting,
+            packets: 0,
+            bytes: 0,
+            errors: 0,
+            last_ssrc: None,
+            last_packet: None,
+            last_error: None,
+        }
+    }
+
+    fn record_packet(&mut self, ssrc: u32, payload_len: usize, now: Instant) {
+        self.packets = self.packets.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(payload_len as u64);
+        self.last_ssrc = Some(ssrc);
+        self.last_packet = Some(now);
+        self.state = GroupState::Active;
+    }
+
+    fn record_error(&mut self, message: &str) {
+        self.errors = self.errors.saturating_add(1);
+        self.last_error = Some(message.to_string());
+        if self.state == GroupState::Starting {
+            self.state = GroupState::Idle;
+        }
+    }
+
+    fn record_failed(&mut self, message: &str) {
+        self.record_error(message);
+        self.state = GroupState::Failed;
+    }
+
+    fn record_closed(&mut self) {
+        if self.state != GroupState::Failed {
+            self.state = GroupState::Stopped;
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(
+            self.state,
+            GroupState::Starting | GroupState::Active | GroupState::Idle
+        )
+    }
+
+    fn last_audio_age(&self) -> String {
+        match self.last_packet {
+            Some(at) => format!("{:.1}s ago", at.elapsed().as_secs_f64()),
+            None => "never".into(),
+        }
+    }
+}
+
+/// One item from a group receive thread.  `Failed` is terminal for that group;
+/// `Error` is a transient receive error that has not yet exhausted the retry
+/// threshold.
+enum InputEvent {
+    Packet {
+        group: usize,
+        packet: ka9q_radio::netaudio::AudioPacket,
+    },
+    Error {
+        group: usize,
+        message: String,
+    },
+    Failed {
+        group: usize,
+        message: String,
+    },
+    Closed {
+        group: usize,
+    },
+}
+
+/// Receive one group on its own thread.  `AudioStream` owns the socket, RTP
+/// per-SSRC state, payload map and status beacons, so serialising calls here
+/// keeps all of that per-group and lets other groups make progress while this
+/// socket waits for a packet.
+fn spawn_group_receiver(
+    index: usize,
+    mut stream: AudioStream,
+    tx: SyncSender<InputEvent>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut consecutive_errors = 0u32;
+        while !stop.load(Ordering::Relaxed) && !shutdown_requested() {
+            let result = stream.recv();
+            // `recv()` only polls status after a data datagram; do it here as
+            // well so payload maps and status channels stay fresh during
+            // status-only or quiet periods.
+            stream.poll_status();
+            match result {
+                Ok(Some(packet)) => {
+                    consecutive_errors = 0;
+                    if tx
+                        .send(InputEvent::Packet {
+                            group: index,
+                            packet,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let message = e.to_string();
+                    if tx
+                        .send(InputEvent::Error {
+                            group: index,
+                            message: message.clone(),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if consecutive_errors >= GROUP_MAX_CONSECUTIVE_ERRORS {
+                        let _ = tx.send(InputEvent::Failed {
+                            group: index,
+                            message,
+                        });
+                        return;
+                    }
+                    // Do not spin on a persistently failing socket.  The
+                    // sleep is short enough that other groups are unaffected.
+                    thread::sleep(GROUP_ERROR_BACKOFF);
+                }
+            }
+        }
+        let _ = tx.send(InputEvent::Closed { group: index });
+    })
 }
 
 /// Numbered continuation for a split recording: `monitor-1.wav` becomes
@@ -298,6 +506,7 @@ fn usage() {
 fn main() {
     let mut status = None;
     let mut groups: Vec<String> = Vec::new();
+    let mut config_input: Option<String> = None;
     let mut section = None;
     let mut iface = None;
     let mut rate = 48_000u32;
@@ -439,11 +648,13 @@ fn main() {
                 status = Some(d.get_string("global", "status", "radiod.local").to_string());
             }
             // C monitor adds the [audio] input group before command-line
-            // groups (`Mcast_address_text[Nfds++] = input`).
+            // groups (`Mcast_address_text[Nfds++] = input`).  Keep it
+            // separate until after the config fallback so an explicit
+            // command-line group still suppresses `[section] data`.
             if let Some(v) = d.get("audio", "input") {
-                groups.insert(0, v.to_string());
+                config_input = Some(v.to_string());
             }
-            if groups.is_empty() {
+            if groups.is_empty() && config_input.is_none() {
                 let sec = section.clone().unwrap_or_else(|| "default".into());
                 if let Some(v) = d.get(&sec, "data") {
                     groups.push(v.to_string());
@@ -521,47 +732,70 @@ fn main() {
     let status_dest = status
         .as_deref()
         .and_then(|s| ka9q_radio::multicast::parse_dest(s, ka9q_radio::DEFAULT_STAT_PORT).ok());
-    let groups = dedup_groups(groups);
-    let Some(data_spec) = groups.first().cloned() else {
+    let groups = assemble_groups(config_input, groups);
+    if groups.is_empty() {
         eprintln!("monitor: no data group; use -d GROUP, -I GROUP or a positional group");
         exit(2);
-    };
+    }
     if groups.len() > 1 {
-        eprintln!(
-            "monitor: {} input groups requested; this port currently plays only the first ({}).",
-            groups.len(),
-            data_spec
-        );
-        for extra in &groups[1..] {
-            eprintln!("monitor:   not listened to yet: {extra}");
+        eprintln!("monitor: receiving {} input groups:", groups.len());
+        for group in &groups {
+            eprintln!("monitor:   {group}");
         }
     }
-    let dest: SocketAddr =
-        match ka9q_radio::multicast::parse_dest(&data_spec, ka9q_radio::DEFAULT_RTP_PORT) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("monitor: {e}");
-                exit(1);
-            }
+
+    let mut health: Vec<GroupHealth> = groups
+        .iter()
+        .map(|spec| GroupHealth::new(spec.clone()))
+        .collect();
+    let mut joined: Vec<(usize, AudioStream)> = Vec::new();
+    for (index, spec) in groups.iter().enumerate() {
+        let dest: SocketAddr =
+            match ka9q_radio::multicast::parse_dest(spec, ka9q_radio::DEFAULT_RTP_PORT) {
+                Ok(d) => d,
+                Err(e) => {
+                    let message = e.to_string();
+                    health[index].record_failed(&message);
+                    eprintln!("monitor: group {spec}: {message}");
+                    continue;
+                }
+            };
+        let result = if let Some(source) = source_ip {
+            AudioStream::join_with_status_source(
+                dest,
+                status_dest,
+                Some(source),
+                iface.as_deref(),
+                rate,
+                channels,
+            )
+        } else {
+            AudioStream::join_with_status(dest, status_dest, iface.as_deref(), rate, channels)
         };
-    let mut stream = match if let Some(source) = source_ip {
-        AudioStream::join_with_status_source(
-            dest,
-            status_dest,
-            Some(source),
-            iface.as_deref(),
-            rate,
-            channels,
-        )
-    } else {
-        AudioStream::join_with_status(dest, status_dest, iface.as_deref(), rate, channels)
-    } {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("monitor: {e}");
-            exit(1);
+        match result {
+            Ok(stream) => {
+                health[index].state = GroupState::Starting;
+                joined.push((index, stream));
+            }
+            Err(e) => {
+                let message = e.to_string();
+                health[index].record_failed(&message);
+                eprintln!("monitor: group {spec}: {message}");
+            }
         }
-    };
+    }
+    if joined.is_empty() {
+        eprintln!("monitor: no input group could be joined");
+        exit(1);
+    }
+    let record_group = joined.first().map(|(index, _)| *index);
+    if health.iter().any(|group| group.state == GroupState::Failed) {
+        eprintln!(
+            "monitor: continuing with {} of {} input groups",
+            joined.len(),
+            groups.len()
+        );
+    }
 
     let mut sink = if stdout {
         Sink::RawStdout { softclip: [0.0; 2] }
@@ -639,6 +873,19 @@ fn main() {
     };
 
     install_shutdown_handlers();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<InputEvent>(INPUT_EVENT_QUEUE);
+    let mut receivers: Vec<JoinHandle<()>> = Vec::new();
+    for (index, stream) in joined {
+        receivers.push(spawn_group_receiver(
+            index,
+            stream,
+            tx.clone(),
+            stop.clone(),
+        ));
+    }
+    drop(tx);
+    let mut live_groups = receivers.len();
     let start = Instant::now();
     let mut packets = 0u64;
     let mut bytes = 0u64;
@@ -664,7 +911,8 @@ fn main() {
     let mut last_report = Instant::now();
     let mut paced_frames = 0u64;
     let paced_start = Instant::now();
-    loop {
+    let mut done = false;
+    'events: loop {
         if shutdown_requested() {
             break;
         }
@@ -673,103 +921,175 @@ fn main() {
                 break;
             }
         }
-        match stream.recv() {
-            Ok(Some(pkt)) => {
-                if let Some(want) = ssrc_filter {
-                    if pkt.ssrc != want {
-                        continue;
+        let first = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let mut event = first;
+        let mut drained = 0usize;
+        loop {
+            let ev = match event.take() {
+                Some(event) => event,
+                None => {
+                    if drained >= INPUT_EVENT_QUEUE {
+                        break;
                     }
-                }
-                if raw_sink {
-                    // C monitor's pipe/PortAudio path sums every (unmuted)
-                    // session at the configured DAC rate/channels.
-                    if !announced {
-                        announced = true;
-                        let target = if stdout {
-                            "stdout"
-                        } else if exec.is_some() {
-                            "the exec pipe"
-                        } else if pipe.is_some() {
-                            "the named pipe"
-                        } else {
-                            "PortAudio"
-                        };
-                        eprintln!(
-                            "monitor: mixing decoded audio ({} Hz, {} ch) into {}",
-                            rate, channels, target
-                        );
-                    }
-                    packets += 1;
-                    bytes += pkt.payload_len as u64;
-                    let mut mixed = mixer.as_mut().unwrap().push(&pkt);
-                    if gain != 1.0 {
-                        for s in &mut mixed {
-                            *s *= gain;
-                        }
-                    }
-                    if !mixed.is_empty() {
-                        if !portaudio {
-                            // Clock the raw/exec output like C's PortAudio
-                            // callback instead of dumping bursts as packets
-                            // arrive.  PortAudio has its own callback clock.
-                            paced_frames += (mixed.len() / channels.max(1) as usize) as u64;
-                            let due = paced_start
-                                + Duration::from_nanos(
-                                    paced_frames * 1_000_000_000 / rate.max(1) as u64,
-                                );
-                            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                                std::thread::sleep(wait);
-                            }
-                        }
-                        if sink.write(&mixed, rate, channels).is_err() {
+                    match rx.try_recv() {
+                        Ok(event) => event,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            live_groups = 0;
                             break;
                         }
                     }
-                } else {
-                    // A data group can carry several channels; latch one SSRC
-                    // so their audio is never interleaved into one WAV file.
-                    if let Some(want) = latched {
+                }
+            };
+            drained += 1;
+            match ev {
+                InputEvent::Packet { group, packet: pkt } => {
+                    health[group].record_packet(pkt.ssrc, pkt.payload_len, Instant::now());
+                    if let Some(want) = ssrc_filter {
                         if pkt.ssrc != want {
                             continue;
                         }
-                    } else {
-                        latched = Some(pkt.ssrc);
                     }
-                    packets += 1;
-                    bytes += pkt.payload_len as u64;
-                    // Fill network loss / sender discontinuities with silence
-                    // so the recorded timeline stays aligned with timestamps.
-                    if pkt.gap_samples > 0 {
-                        let silence = gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES);
-                        if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
-                            break;
+                    if raw_sink {
+                        // C monitor's pipe/PortAudio path sums every
+                        // (unmuted) session at the configured DAC
+                        // rate/channels.
+                        if !announced {
+                            announced = true;
+                            let target = if stdout {
+                                "stdout"
+                            } else if exec.is_some() {
+                                "the exec pipe"
+                            } else if pipe.is_some() {
+                                "the named pipe"
+                            } else {
+                                "PortAudio"
+                            };
+                            eprintln!(
+                                "monitor: mixing decoded audio ({} Hz, {} ch) into {}",
+                                rate, channels, target
+                            );
+                        }
+                        packets += 1;
+                        bytes += pkt.payload_len as u64;
+                        let key = group_session_key(group, pkt.ssrc);
+                        let mut mixed = mixer.as_mut().unwrap().push_keyed(key, &pkt);
+                        if gain != 1.0 {
+                            for s in &mut mixed {
+                                *s *= gain;
+                            }
+                        }
+                        if !mixed.is_empty() {
+                            if !portaudio {
+                                // Clock the raw/exec output like C's
+                                // PortAudio callback instead of dumping
+                                // bursts as packets arrive.  PortAudio has
+                                // its own callback clock.
+                                paced_frames += (mixed.len() / channels.max(1) as usize) as u64;
+                                let due = paced_start
+                                    + Duration::from_nanos(
+                                        paced_frames * 1_000_000_000 / rate.max(1) as u64,
+                                    );
+                                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                                    std::thread::sleep(wait);
+                                }
+                            }
+                            if sink.write(&mixed, rate, channels).is_err() {
+                                break 'events;
+                            }
+                        }
+                    } else {
+                        // WAV is a single-stream format.  Record the first
+                        // group that joined; other groups continue to be
+                        // received and counted but are not interleaved into
+                        // the file.
+                        if Some(group) != record_group {
+                            continue;
+                        }
+                        // A data group can carry several channels; latch one
+                        // SSRC so their audio is never interleaved into one
+                        // WAV file.
+                        if let Some(want) = latched {
+                            if pkt.ssrc != want {
+                                continue;
+                            }
+                        } else {
+                            latched = Some(pkt.ssrc);
+                        }
+                        packets += 1;
+                        bytes += pkt.payload_len as u64;
+                        // Fill network loss / sender discontinuities with
+                        // silence so the recorded timeline stays aligned with
+                        // timestamps.
+                        if pkt.gap_samples > 0 {
+                            let silence =
+                                gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES);
+                            if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
+                                break 'events;
+                            }
+                        }
+                        if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
+                            break 'events;
                         }
                     }
-                    if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
-                        break;
+                    if show_status && packets % 50 == 0 {
+                        eprintln!(
+                            "monitor: group {} ssrc {:08x} pt {} {} Hz {} ch {} samples",
+                            health[group].spec,
+                            pkt.ssrc,
+                            pkt.payload_type,
+                            pkt.rate,
+                            pkt.channels,
+                            pkt.samples.len()
+                        );
+                    }
+                    if let Some(max) = max_packets {
+                        if packets >= max {
+                            done = true;
+                        }
                     }
                 }
-                if show_status && packets % 50 == 0 {
+                InputEvent::Error { group, message } => {
+                    health[group].record_error(&message);
                     eprintln!(
-                        "monitor: ssrc {:08x} pt {} {} Hz {} ch {} samples",
-                        pkt.ssrc,
-                        pkt.payload_type,
-                        pkt.rate,
-                        pkt.channels,
-                        pkt.samples.len()
+                        "monitor: group {} receive error: {}",
+                        health[group].spec, message
                     );
                 }
-                if let Some(max) = max_packets {
-                    if packets >= max {
-                        break;
+                InputEvent::Failed { group, message } => {
+                    health[group].record_failed(&message);
+                    live_groups = live_groups.saturating_sub(1);
+                    eprintln!(
+                        "monitor: group {} failed: {}; {} other group(s) still running",
+                        health[group].spec, message, live_groups
+                    );
+                    if Some(group) == record_group && !raw_sink {
+                        eprintln!(
+                            "monitor: WAV recording stopped with its input group; -o records only the first available group"
+                        );
+                    }
+                    if live_groups == 0 {
+                        done = true;
+                    }
+                }
+                InputEvent::Closed { group } => {
+                    health[group].record_closed();
+                    live_groups = live_groups.saturating_sub(1);
+                    if live_groups == 0 {
+                        done = true;
                     }
                 }
             }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("monitor: {e}");
-                break;
+            if done {
+                break 'events;
             }
+        }
+        if live_groups == 0 {
+            break;
         }
         // Start PortAudio once enough audio is buffered, even when packets
         // arrive slowly; a no-op for the pipe/stdout/WAV sinks.
@@ -781,11 +1101,28 @@ fn main() {
             last_report = Instant::now();
             if packets > 0 {
                 eprintln!(
-                    "monitor: {} packets, {} bytes, {:.1} kb/s, ssrc {:08x}",
+                    "monitor: {} packets, {} bytes, {:.1} kb/s",
                     packets,
                     bytes,
                     bytes as f64 * 8.0 / start.elapsed().as_secs_f64().max(0.001) / 1000.0,
-                    stream.ssrc
+                );
+            }
+            for (index, group) in health.iter().enumerate() {
+                if group.packets == 0 && group.state != GroupState::Failed {
+                    continue;
+                }
+                eprintln!(
+                    "monitor: group[{}] {}: {} ({} packets, {} bytes, last audio {}, ssrc {})",
+                    index,
+                    group.spec,
+                    group.state.label(),
+                    group.packets,
+                    group.bytes,
+                    group.last_audio_age(),
+                    group
+                        .last_ssrc
+                        .map(|ssrc| format!("{ssrc:08x}"))
+                        .unwrap_or_else(|| "-".into()),
                 );
             }
             if let Some(stats) = sink.audio_stats() {
@@ -802,6 +1139,33 @@ fn main() {
                 );
             }
         }
+    }
+    stop.store(true, Ordering::Relaxed);
+    drop(rx);
+    for receiver in receivers {
+        let _ = receiver.join();
+    }
+    for group in &mut health {
+        if group.is_live() {
+            group.state = GroupState::Stopped;
+        }
+    }
+    for (index, group) in health.iter().enumerate() {
+        if group.packets == 0 && group.state == GroupState::Starting {
+            continue;
+        }
+        eprintln!(
+            "monitor: group[{}] {}: {} ({} packets, {} bytes, last ssrc {})",
+            index,
+            group.spec,
+            group.state.label(),
+            group.packets,
+            group.bytes,
+            group
+                .last_ssrc
+                .map(|ssrc| format!("{ssrc:08x}"))
+                .unwrap_or_else(|| "-".into()),
+        );
     }
     let final_stats = sink.audio_stats();
     let _ = sink.finish();
@@ -832,6 +1196,58 @@ mod tests {
             "239.0.0.1:5004".into(),
         ]);
         assert_eq!(groups, vec!["239.0.0.1:5004", "239.0.0.2:5004"]);
+    }
+
+    #[test]
+    fn config_input_precedes_repeated_command_line_groups() {
+        let groups = assemble_groups(
+            Some("239.0.0.9:5004".into()),
+            vec![
+                "239.0.0.1:5004".into(),
+                "239.0.0.2:5004".into(),
+                "239.0.0.1:5004".into(),
+            ],
+        );
+        assert_eq!(
+            groups,
+            vec!["239.0.0.9:5004", "239.0.0.1:5004", "239.0.0.2:5004"]
+        );
+    }
+
+    #[test]
+    fn session_keys_keep_same_ssrc_distinct_across_groups() {
+        let ssrc = 0xDEAD_BEEFu32;
+        assert_eq!(group_session_key(0, ssrc), ssrc as u64);
+        let first = group_session_key(1, ssrc);
+        let second = group_session_key(2, ssrc);
+        assert_ne!(first, second);
+        assert_ne!(first, ssrc as u64);
+        // The group index is the high word and the SSRC stays intact.
+        assert_eq!((first >> 32) as usize, 1);
+        assert_eq!(first as u32, ssrc);
+    }
+
+    #[test]
+    fn a_failed_group_does_not_change_another_groups_health() {
+        let now = Instant::now();
+        let mut health = vec![
+            GroupHealth::new("239.0.0.1:5004".into()),
+            GroupHealth::new("239.0.0.2:5004".into()),
+        ];
+        health[0].record_packet(0x1111, 100, now);
+        health[1].record_failed("network unreachable");
+        assert_eq!(health[0].state, GroupState::Active);
+        assert!(health[0].is_live());
+        assert_eq!(health[0].packets, 1);
+        assert_eq!(health[1].state, GroupState::Failed);
+        assert!(!health[1].is_live());
+        assert_eq!(health[1].last_error.as_deref(), Some("network unreachable"));
+
+        // The healthy group keeps accepting packets after the failure.
+        health[0].record_packet(0x1111, 200, now);
+        assert_eq!(health[0].packets, 2);
+        assert_eq!(health[0].bytes, 300);
+        assert_eq!(health[0].state, GroupState::Active);
     }
 
     #[test]

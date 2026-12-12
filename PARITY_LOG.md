@@ -26,6 +26,23 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` monitor multi-group input: every configured `-d`/`-I`/
+  positional group is now joined and received on its own thread, then
+  multiplexed to the existing decode/mix loop over a bounded channel.
+  `AudioStream` already owns a group's socket, RTP reorder/SSRC state,
+  payload map, status beacons and source filtering, so those stay independent
+  per group.  The mixer and PortAudio ring registry are keyed by
+  `(group << 32) | SSRC`, preventing a repeated SSRC on two groups from
+  sharing a session/ring/playout cursor.  A group whose join fails, or whose
+  data socket returns five consecutive errors, is marked failed and removed
+  from service while the remaining groups keep playing; group packet/byte/
+  last-SSRC/last-audio health is reported periodically and at shutdown.
+  `--stdout`, `--exec`, `-P`, `aplay` and PortAudio mix all healthy groups.
+  WAV (`-o`) remains single-stream: it records the first group that joined
+  and latches one SSRC from that group.  Tests cover config+CLI group
+  assembly, group/SSRC key isolation, simultaneous packets from two groups
+  with the same SSRC (legacy and clocked ring paths), and failure isolation
+  in the health tracker.
 - `2026-12-12` per-channel complex beam weights: the main downconverter now
   applies C's `filter.c` complex->complex beam synthesis for channels with
   `beam = yes`.  `a-amp`/`a-phase` and `b-amp`/`b-phase` are converted by
@@ -94,9 +111,9 @@ Working rules for this pass:
   `arecord`/`parecord` fallback, while WAV file mode is unchanged.
   `wd-record -x` without `-W` now asks `pcmrecord` for a one-shot length limit
   (`--one-shot`) instead of segmenting.  `monitor` retains repeated `-I` and
-  positional groups and reports the current single-stream limitation.
-  Tests cover option parsing, one-shot file accounting, group retention and
-  the capture fallback argv.
+  positional groups (all groups are now received; see the multi-group entry
+  above).  Tests cover option parsing, one-shot file accounting, group
+  retention and the capture fallback argv.
 - `2026-12-12` RDS2 type C and TMC conditional access:
   RDS2 streams 1-3 are no longer parsed as bare version-A/B groups.  Their
   block 1 high byte is the IEC 62106-2 group type C Function Header; FH=00
