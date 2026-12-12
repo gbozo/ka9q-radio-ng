@@ -26,6 +26,14 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` monitor PortAudio per-session playout clock: each SSRC now
+  carries C's `wptr`/`qlen` state against the callback frame clock.  RTP
+  timestamp jumps move the write cursor and insert silence or trim newest
+  frames; restart/marker resets place the cursor at `playout + Output_time`;
+  queues outside C's 0..1.5 s window reset with a fresh cushion.  Diagnostics
+  (`wptr`, queue/drift frames, resets, inserted/dropped frames, callback
+  quantum/drift) are exposed without hardware, and the mixer keeps the legacy
+  gap/queue path for pipes and stdout.
 - `2026-12-12` native `wd-record` WSPRDaemon path: minute/PPS sync state
   machine, 500 Hz I/Q notch, pretrigger, resync/short-file rotation, `-E`,
   `-q`, `-Y`, shared-memory diagnostics and parser/state-machine/notch tests.
@@ -135,9 +143,10 @@ Working rules for this pass:
    now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
    mixing, exact payloads and deterministic control selection. Remaining:
    F16 WAV uses C's nonstandard format, locale grouping is approximate, and
-   the PortAudio clock now drives monitor mixing; backward RTP timestamps and
-   a 1.5 s queue bound cover the main drift cases, but C's exact per-session
-   wptr callback-time adjustment is not replicated.
+   monitor's PortAudio path now carries per-session `wptr`/`qlen` correction
+   against the callback clock (timestamp jumps, markers/restarts, 1.5 s queue
+   resets).  The one mixed S16 ring cannot discard one session's already-mixed
+   frames on reset, so old audio may play once after a large-queue reset.
 4. Front-end backends: native librtlsdr, libhackrf, libairspy, libairspyhf,
    libbladeRF and libhydrasdr paths exist; SDRplay/RX-888/ELAD still use
    SoapySDR.
@@ -230,9 +239,14 @@ Remaining accepted gaps:
    is the clock (bounded S16 ring, silence on underrun, drop-oldest overrun).
    `-L` lists devices, `-R` selects by index/name or the default, and
    stdout/exec/named-pipe/WAV remain available; PortAudio failure falls back
-   to `aplay` and then WAV.  Remaining difference: C adjusts each session's
-   write pointer on long-term clock drift; this port keeps a simpler
-   per-session queue plus the shared callback-clock ring.  control/powers/
+   to `aplay` and then WAV.  Each session now tracks C's `wptr` against the
+   callback clock (`Output_time` plus the elapsed part of the current
+   callback), with timestamp-jump silence/trim, marker/restart cushion
+   resets, and C's 0..1.5 s queue bounds; per-session queue/drift/reset and
+   inserted/dropped frames are exposed for non-hardware tests.  Remaining
+   difference is architectural: C gives every session its own ring, while
+   this port mixes into one S16 ring, so a reset cannot remove that session's
+   already-mixed frames.  control/powers/
    metadump P3 CLI details remain.  C-style rotator `aprs` is now available as
    `aprs-rotator`; the original `aprs` binary keeps the AFSK decoder role.
 7. `cwd` is ported.  `wd-record` now has a native WSPRDaemon path

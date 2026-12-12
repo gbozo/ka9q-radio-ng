@@ -6,12 +6,162 @@
 //! hardware and timing dependencies so it can be unit-tested; the PortAudio
 //! callback (or the monitor's wall-clock pacer for pipe/stdout) consumes the
 //! frames it produces.
+//!
+//! For the PortAudio path the mixer also carries C `monitor`'s per-session
+//! `wptr`/`rptr` playout accounting.  The callback owns the read clock; each
+//! session keeps a write cursor in output frames.  RTP timestamp jumps move
+//! the write cursor, markers/restarts put it back at `playout + Output_time`,
+//! and a queue outside C's 0..1.5 s window is reset instead of accumulating
+//! unbounded latency.  The accounting is independent of the audio device so
+//! tests can drive it with a manual clock.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::audio::LinearResampler;
 use crate::netaudio::{AudioPacket, MAX_GAP_FRAMES};
+use crate::portaudio::OutputClock;
+
+/// C `monitor.h`'s `BUFFERSIZE`, in interleaved output samples.  C compares a
+/// queue depth in frames against `BUFFERSIZE/2`; keep the same number for the
+/// early/trim counters.
+const C_BUFFERSIZE: i64 = 1 << 18;
+
+/// Per-session playout counters, matching the useful parts of C `sess_t`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayoutStats {
+    /// Next write position in output frames, C `sp->wptr`.
+    pub wptr: Option<u64>,
+    /// Frames still to be played, C `qlen(sp)`.
+    pub queue_frames: i64,
+    /// `queue_frames - playout`: positive means the sender ran ahead of the
+    /// callback clock, negative means it fell behind.
+    pub drift_frames: i64,
+    /// Number of `reset_playout()` calls (restart, marker, or bad queue).
+    pub resets: u64,
+    /// Queue observations above C `BUFFERSIZE/2`.
+    pub earlies: u64,
+    /// Queue observations below zero.
+    pub lates: u64,
+    /// Frames discarded by reset/trim/overrun handling.
+    pub dropped_frames: u64,
+    /// Silence frames inserted by reset/refill/timestamp-gap handling.
+    pub inserted_frames: u64,
+}
+
+/// C `sess_t` write-pointer state for one input session, in output-rate
+/// frames.  Pending audio itself stays in [`MixSession::pending`]; this
+/// struct owns the clock-relative position and diagnostics.
+#[derive(Debug, Clone)]
+struct SessionPlayout {
+    playout_frames: u64,
+    wptr: Option<u64>,
+    next_timestamp: Option<u32>,
+    next_seq: Option<u16>,
+    last_timestamp: Option<u32>,
+    last_queue: i64,
+    resets: u64,
+    earlies: u64,
+    lates: u64,
+    dropped_frames: u64,
+    inserted_frames: u64,
+    consec_earlies: u32,
+    consec_lates: u32,
+    consec_out_of_order: u32,
+}
+
+impl SessionPlayout {
+    fn new(playout_frames: usize) -> Self {
+        Self {
+            playout_frames: playout_frames as u64,
+            wptr: None,
+            next_timestamp: None,
+            next_seq: None,
+            last_timestamp: None,
+            last_queue: 0,
+            resets: 0,
+            earlies: 0,
+            lates: 0,
+            dropped_frames: 0,
+            inserted_frames: 0,
+            consec_earlies: 0,
+            consec_lates: 0,
+            consec_out_of_order: 0,
+        }
+    }
+
+    /// C `qlen(sp)`: write cursor minus the callback read position, including
+    /// the part of the current callback buffer already consumed.
+    fn queue_len(&self, clock: &dyn OutputClock) -> i64 {
+        let Some(wptr) = self.wptr else {
+            return 0;
+        };
+        let rptr = clock
+            .frames_played()
+            .saturating_add(clock.frames_in_callback());
+        (wptr as i128 - rptr as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+
+    /// C `reset_playout()`: place the write cursor `playout` frames after the
+    /// callback's current read position.  The caller supplies the pending
+    /// queue so stale audio is abandoned and the playout cushion materialized.
+    fn reset(
+        &mut self,
+        clock: &dyn OutputClock,
+        pending: &mut VecDeque<f32>,
+        out_ch: usize,
+    ) -> usize {
+        let old_q = self.queue_len(clock);
+        let pending_frames = pending.len() / out_ch;
+        pending.clear();
+        self.resets = self.resets.saturating_add(1);
+        self.wptr = Some(self.playout_frames.saturating_add(clock.frames_played()));
+        self.inserted_frames = self.inserted_frames.saturating_add(self.playout_frames);
+        pending.extend(std::iter::repeat(0.0).take(self.playout_frames as usize * out_ch));
+        self.consec_earlies = 0;
+        self.consec_lates = 0;
+        self.last_queue = self.queue_len(clock);
+        // C abandons everything beyond the fresh playout cushion.  Pending
+        // frames are a subset of qlen; use the larger logical count so the
+        // diagnostic still reports abandoned audio that has already entered
+        // the shared mixed ring.
+        let abandoned = if old_q > self.playout_frames as i64 {
+            (old_q - self.playout_frames as i64) as usize
+        } else {
+            0
+        };
+        pending_frames.max(abandoned)
+    }
+
+    fn adjust_wptr(&mut self, delta: i64) {
+        let Some(wptr) = self.wptr else {
+            return;
+        };
+        let adjusted = (wptr as i128 + delta as i128).clamp(0, u64::MAX as i128);
+        self.wptr = Some(adjusted as u64);
+    }
+
+    fn advance(&mut self, frames: usize) {
+        if let Some(wptr) = self.wptr {
+            self.wptr = Some(wptr.saturating_add(frames as u64));
+        }
+    }
+
+    fn stats(&self, clock: &dyn OutputClock) -> PlayoutStats {
+        let queue_frames = self.queue_len(clock);
+        PlayoutStats {
+            wptr: self.wptr,
+            queue_frames,
+            drift_frames: queue_frames - self.playout_frames as i64,
+            resets: self.resets,
+            earlies: self.earlies,
+            lates: self.lates,
+            dropped_frames: self.dropped_frames,
+            inserted_frames: self.inserted_frames,
+        }
+    }
+}
 
 /// Per-session state for the raw (stdout/exec/pipe/PortAudio) mixer.
 struct MixSession {
@@ -21,9 +171,42 @@ struct MixSession {
     /// Interleaved samples already converted to the output rate/channels.
     pending: VecDeque<f32>,
     last_seen: Instant,
-    /// Most recent RTP timestamp.  A backward jump means the sender restarted;
-    /// discard the old queued audio rather than mixing two timelines.
+    /// Legacy (no callback clock) timestamp tracking.
     last_timestamp: Option<u32>,
+    playout: SessionPlayout,
+}
+
+impl MixSession {
+    fn new(in_rate: u32, in_ch: u8, out_rate: u32, out_ch: usize, playout_frames: usize) -> Self {
+        Self {
+            in_rate,
+            in_ch,
+            resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
+            pending: VecDeque::new(),
+            last_seen: Instant::now(),
+            last_timestamp: None,
+            playout: SessionPlayout::new(playout_frames),
+        }
+    }
+
+    fn frames(&self, out_ch: usize) -> usize {
+        self.pending.len() / out_ch
+    }
+
+    fn push_silence(&mut self, frames: usize, out_ch: usize) {
+        self.pending
+            .extend(std::iter::repeat(0.0).take(frames.saturating_mul(out_ch)));
+    }
+
+    /// Trim the newest queued frames, mirroring a backward `wptr` move that
+    /// overwrites audio already written but not yet played.
+    fn drop_newest(&mut self, frames: usize, out_ch: usize) -> usize {
+        let samples = frames.saturating_mul(out_ch);
+        let keep = self.pending.len().saturating_sub(samples);
+        let dropped = (self.pending.len() - keep) / out_ch;
+        self.pending.truncate(keep);
+        dropped
+    }
 }
 
 /// Resamples every accepted session to the configured output format and sums
@@ -32,9 +215,11 @@ struct MixSession {
 pub struct RawMixer {
     rate: u32,
     channels: usize,
-    /// Minimum frames buffered before mixing, from C `-p/--playout`.
+    /// Minimum frames buffered before mixing, from C `-p/--playout`.  For the
+    /// PortAudio path this is also the per-session cushion used by resets.
     playout_frames: usize,
     sessions: HashMap<u32, MixSession>,
+    clock: Option<Arc<dyn OutputClock>>,
 }
 
 impl RawMixer {
@@ -44,15 +229,22 @@ impl RawMixer {
             channels: channels.max(1) as usize,
             playout_frames: 0,
             sessions: HashMap::new(),
+            clock: None,
         }
     }
 
     pub fn set_playout_ms(&mut self, ms: f64) {
         self.playout_frames = if ms > 0.0 {
-            (ms / 1000.0 * self.rate as f64).round() as usize * self.channels
+            (ms / 1000.0 * self.rate as f64).round() as usize
         } else {
             0
         };
+    }
+
+    /// Attach the PortAudio callback clock.  Without it the mixer keeps the
+    /// legacy wall/packet-paced pending queue used by pipe/stdout/WAV.
+    pub fn set_output_clock(&mut self, clock: Arc<dyn OutputClock>) {
+        self.clock = Some(clock);
     }
 
     pub fn rate(&self) -> u32 {
@@ -69,13 +261,45 @@ impl RawMixer {
     pub fn buffered_frames(&self) -> usize {
         self.sessions
             .values()
-            .map(|s| s.pending.len() / self.channels)
+            .map(|s| s.frames(self.channels))
             .min()
             .unwrap_or(0)
     }
 
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Per-session `wptr`/`qlen` diagnostics.  Before a packet arrives the
+    /// session does not exist and returns `None`.
+    pub fn session_playout(&self, ssrc: u32) -> Option<PlayoutStats> {
+        self.sessions.get(&ssrc).map(|s| self.stats_for(s))
+    }
+
+    /// All session diagnostics, sorted by SSRC for stable status output.
+    pub fn session_stats(&self) -> Vec<(u32, PlayoutStats)> {
+        let mut stats: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|(&ssrc, session)| (ssrc, self.stats_for(session)))
+            .collect();
+        stats.sort_by_key(|(ssrc, _)| *ssrc);
+        stats
+    }
+
+    fn stats_for(&self, session: &MixSession) -> PlayoutStats {
+        match &self.clock {
+            Some(clock) => session.playout.stats(clock.as_ref()),
+            None => {
+                let queue_frames = session.frames(self.channels) as i64;
+                PlayoutStats {
+                    wptr: None,
+                    queue_frames,
+                    drift_frames: queue_frames,
+                    ..PlayoutStats::default()
+                }
+            }
+        }
     }
 
     /// Convert one packet to the output format, add any lost-frame silence
@@ -85,54 +309,30 @@ impl RawMixer {
         let out_ch = self.channels;
         let in_rate = pkt.rate.max(1);
         let in_ch = pkt.channels.max(1);
-        let entry = self.sessions.entry(pkt.ssrc).or_insert_with(|| MixSession {
-            in_rate,
-            in_ch,
-            resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
-            pending: VecDeque::new(),
-            last_seen: Instant::now(),
-            last_timestamp: None,
-        });
-        if entry.in_rate != in_rate || entry.in_ch != in_ch {
-            // Sender restarted with a different format: start clean so the
-            // old rate's samples are not replayed at the new one.
-            *entry = MixSession {
-                in_rate,
-                in_ch,
-                resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
-                pending: VecDeque::new(),
-                last_seen: Instant::now(),
-                last_timestamp: None,
-            };
+        let in_frames = pkt.samples.len() / in_ch as usize;
+
+        // Sender restarted with a different format: start clean so the old
+        // rate's samples are not replayed at the new one.
+        if self
+            .sessions
+            .get(&pkt.ssrc)
+            .is_some_and(|s| s.in_rate != in_rate || s.in_ch != in_ch)
+        {
+            self.sessions.remove(&pkt.ssrc);
         }
+        let playout_frames = self.playout_frames;
+        let clock = self.clock.clone();
+        let entry = self
+            .sessions
+            .entry(pkt.ssrc)
+            .or_insert_with(|| MixSession::new(in_rate, in_ch, out_rate, out_ch, playout_frames));
         entry.last_seen = Instant::now();
-        if let Some(previous) = entry.last_timestamp {
-            let delta = pkt.timestamp.wrapping_sub(previous) as i32;
-            if delta < 0 {
-                // C's restart/old-sequence path resets the playout pointer.
-                entry.pending.clear();
-                entry.resampler = LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch);
-            }
+
+        match clock.as_deref() {
+            Some(clock) => clocked_packet(entry, pkt, clock, in_rate, in_frames, out_rate, out_ch),
+            None => legacy_packet(entry, pkt, out_rate, out_ch),
         }
-        entry.last_timestamp = Some(pkt.timestamp);
-        if pkt.gap_samples > 0 {
-            let frames = (pkt.gap_samples.min(MAX_GAP_FRAMES) as f64 * out_rate as f64
-                / in_rate as f64)
-                .round() as usize;
-            entry
-                .pending
-                .extend(std::iter::repeat(0.0).take(frames * out_ch));
-        }
-        for s in entry.resampler.process(&pkt.samples) {
-            entry.pending.push_back(s);
-        }
-        // Bound latency if a session somehow runs far ahead of the others.
-        // C resets a playout queue above 1.5 s; dropping the oldest samples
-        // keeps the output clock from accumulating unbounded delay.
-        let cap = 3 * out_rate as usize / 2 * out_ch;
-        while entry.pending.len() > cap {
-            entry.pending.pop_front();
-        }
+
         self.mix_available()
     }
 
@@ -143,10 +343,17 @@ impl RawMixer {
             .sessions
             .values()
             .filter(|s| s.pending.len() >= out_ch)
-            .map(|s| s.pending.len() / out_ch)
+            .map(|s| s.frames(out_ch))
             .min()
             .unwrap_or(0);
-        let need = (self.playout_frames / out_ch).max(1);
+        let need = if self.clock.is_some() {
+            // With a callback clock the per-session reset already
+            // materializes the playout cushion; there is no reason to batch
+            // packets behind a second gate.
+            1
+        } else {
+            self.playout_frames.max(1)
+        };
         if frames < need {
             return Vec::new();
         }
@@ -173,10 +380,154 @@ impl RawMixer {
     }
 }
 
+/// Legacy pending-queue path: no callback clock, so keep the old timestamp
+/// reset, gap padding and 1.5 s bound unchanged.
+fn legacy_packet(entry: &mut MixSession, pkt: &AudioPacket, out_rate: u32, out_ch: usize) {
+    let in_rate = pkt.rate.max(1);
+    let in_ch = pkt.channels.max(1);
+    if let Some(previous) = entry.last_timestamp {
+        let delta = pkt.timestamp.wrapping_sub(previous) as i32;
+        if delta < 0 {
+            // C's restart/old-sequence path resets the playout pointer.
+            entry.pending.clear();
+            entry.resampler = LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch);
+        }
+    }
+    entry.last_timestamp = Some(pkt.timestamp);
+    if pkt.gap_samples > 0 {
+        let frames = (pkt.gap_samples.min(MAX_GAP_FRAMES) as f64 * out_rate as f64 / in_rate as f64)
+            .round() as usize;
+        entry.push_silence(frames, out_ch);
+    }
+    for s in entry.resampler.process(&pkt.samples) {
+        entry.pending.push_back(s);
+    }
+    // Bound latency if a session somehow runs far ahead of the others.
+    // C resets a playout queue above 1.5 s; dropping the oldest samples
+    // keeps the output clock from accumulating unbounded delay.
+    let cap = 3 * out_rate as usize / 2;
+    let max_samples = cap.max(1) * out_ch;
+    while entry.pending.len() > max_samples {
+        entry.pending.pop_front();
+    }
+}
+
+/// PortAudio-clock path: C `monitor`'s per-session `wptr`/`qlen` correction.
+fn clocked_packet(
+    entry: &mut MixSession,
+    pkt: &AudioPacket,
+    clock: &dyn OutputClock,
+    in_rate: u32,
+    in_frames: usize,
+    out_rate: u32,
+    out_ch: usize,
+) {
+    let seq_diff = entry
+        .playout
+        .next_seq
+        .map(|next| pkt.sequence.wrapping_sub(next) as i16)
+        .unwrap_or(0);
+    if seq_diff < 0 {
+        entry.playout.consec_out_of_order = entry.playout.consec_out_of_order.saturating_add(1);
+    } else {
+        entry.playout.consec_out_of_order = 0;
+    }
+    let first_packet = entry.playout.next_timestamp.is_none();
+    let restart =
+        first_packet || pkt.marker || (seq_diff < 0 && entry.playout.consec_out_of_order >= 6);
+
+    if restart {
+        // First packet, marker, or a resynchronization: C sets
+        // next_timestamp to this packet and calls reset_playout().
+        entry.playout.next_timestamp = Some(pkt.timestamp);
+        let dropped = entry.playout.reset(clock, &mut entry.pending, out_ch);
+        entry.playout.dropped_frames = entry.playout.dropped_frames.saturating_add(dropped as u64);
+    } else if seq_diff > 0 {
+        // Give up on the missing packets and jump to the current timestamp.
+        // C does not advance wptr for a plain sequence gap.
+        entry.playout.next_timestamp = Some(pkt.timestamp);
+    }
+
+    entry.playout.next_seq = Some(pkt.sequence.wrapping_add(1));
+    entry.playout.last_timestamp = Some(pkt.timestamp);
+
+    // A timestamp discontinuity relative to the previous packet moves the
+    // write cursor by the equivalent number of output frames.  Forward jumps
+    // materialize silence; backward jumps trim the newest queued frames.
+    if let Some(expected) = entry.playout.next_timestamp {
+        let jump = pkt.timestamp.wrapping_sub(expected) as i32;
+        if jump != 0 {
+            let adjust = (jump as i64 * out_rate as i64) / in_rate as i64;
+            entry.playout.adjust_wptr(adjust);
+            if adjust > 0 {
+                entry.push_silence(adjust as usize, out_ch);
+                entry.playout.inserted_frames =
+                    entry.playout.inserted_frames.saturating_add(adjust as u64);
+            } else if adjust < 0 {
+                let dropped = entry.drop_newest((-adjust) as usize, out_ch);
+                entry.playout.dropped_frames =
+                    entry.playout.dropped_frames.saturating_add(dropped as u64);
+            }
+        }
+    }
+    entry.playout.next_timestamp = Some(pkt.timestamp.wrapping_add(in_frames as u32));
+
+    // Limit the queue before adding the current packet, exactly where C runs
+    // its qlen() checks.  Underrun/late (q<0) and overrun/early (q>1.5 s)
+    // both reset to a fresh playout cushion.
+    let q = entry.playout.queue_len(clock);
+    entry.playout.last_queue = q;
+    let max_q = 3 * out_rate as i64 / 2;
+    let mut reset = false;
+    if q < 0 {
+        entry.playout.lates = entry.playout.lates.saturating_add(1);
+        entry.playout.consec_lates = entry.playout.consec_lates.saturating_add(1);
+        entry.playout.consec_earlies = 0;
+        reset = true;
+    } else if q > max_q {
+        entry.playout.earlies = entry.playout.earlies.saturating_add(1);
+        entry.playout.consec_earlies = entry.playout.consec_earlies.saturating_add(1);
+        entry.playout.consec_lates = 0;
+        reset = true;
+    } else if q > C_BUFFERSIZE / 2 {
+        entry.playout.earlies = entry.playout.earlies.saturating_add(1);
+        entry.playout.consec_earlies = entry.playout.consec_earlies.saturating_add(1);
+        entry.playout.consec_lates = 0;
+    } else {
+        entry.playout.consec_lates = 0;
+        entry.playout.consec_earlies = 0;
+    }
+    if !reset && (entry.playout.consec_lates > 6 || entry.playout.consec_earlies > 6) {
+        reset = true;
+    }
+    if reset {
+        let dropped = entry.playout.reset(clock, &mut entry.pending, out_ch);
+        entry.playout.dropped_frames = entry.playout.dropped_frames.saturating_add(dropped as u64);
+    }
+
+    let output = entry.resampler.process(&pkt.samples);
+    let output_frames = output.len() / out_ch;
+    entry.pending.extend(output);
+    entry.playout.advance(output_frames);
+
+    // Safety bound for a sender that somehow bypasses the qlen checks.
+    let cap = (3 * out_rate as usize / 2).max(1);
+    let max_samples = cap.saturating_mul(out_ch);
+    if entry.pending.len() > max_samples {
+        let drop_samples = entry.pending.len() - max_samples;
+        entry.pending.drain(..drop_samples);
+        entry.playout.dropped_frames = entry
+            .playout
+            .dropped_frames
+            .saturating_add((drop_samples / out_ch) as u64);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rtp::Encoding;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn raw_packet(ssrc: u32, rate: u32, channels: u8, frames: usize, value: f32) -> AudioPacket {
         AudioPacket {
@@ -195,6 +546,44 @@ mod tests {
             gap_samples: 0,
             marker_gap: 0,
         }
+    }
+
+    #[derive(Default)]
+    struct ManualClock {
+        frames: AtomicU64,
+        partial: AtomicU64,
+        quantum: AtomicU64,
+    }
+
+    impl ManualClock {
+        fn set(&self, frames: u64, partial: u64, quantum: u64) {
+            self.frames.store(frames, Ordering::Relaxed);
+            self.partial.store(partial, Ordering::Relaxed);
+            self.quantum.store(quantum, Ordering::Relaxed);
+        }
+    }
+
+    impl OutputClock for ManualClock {
+        fn frames_played(&self) -> u64 {
+            self.frames.load(Ordering::Relaxed)
+        }
+
+        fn frames_in_callback(&self) -> u64 {
+            self.partial.load(Ordering::Relaxed)
+        }
+
+        fn callback_quantum(&self) -> u64 {
+            self.quantum.load(Ordering::Relaxed)
+        }
+    }
+
+    fn clocked_mixer(playout_ms: f64) -> (RawMixer, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::default());
+        clock.set(0, 0, 960);
+        let mut m = RawMixer::new(48_000, 2);
+        m.set_playout_ms(playout_ms);
+        m.set_output_clock(clock.clone());
+        (m, clock)
     }
 
     #[test]
@@ -238,17 +627,9 @@ mod tests {
     fn raw_mixer_sums_sessions() {
         let mut m = RawMixer::new(48_000, 2);
         for ssrc in [0x11, 0x22] {
-            m.sessions.insert(
-                ssrc,
-                MixSession {
-                    in_rate: 48_000,
-                    in_ch: 2,
-                    resampler: LinearResampler::new(48_000, 48_000, 2, 2),
-                    pending: VecDeque::from(vec![0.25f32; 16]),
-                    last_seen: Instant::now(),
-                    last_timestamp: None,
-                },
-            );
+            m.sessions
+                .insert(ssrc, MixSession::new(48_000, 2, 48_000, 2, 0));
+            m.sessions.get_mut(&ssrc).unwrap().pending = VecDeque::from(vec![0.25f32; 16]);
         }
         let out = m.mix_available();
         assert_eq!(out.len(), 16);
@@ -283,5 +664,167 @@ mod tests {
         let out = m.push(&raw_packet(1, 48_000, 2, 960, 0.25));
         assert_eq!(out.len(), 1920 * 2);
         assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn playout_timestamp_jump_advances_wptr_and_inserts_silence() {
+        let (mut m, _clock) = clocked_mixer(0.0);
+        let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
+        first.timestamp = 1_000;
+        first.sequence = 10;
+        m.push(&first);
+        let after_first = m.session_playout(1).unwrap();
+        // First packet resets wptr to the playout cushion (0 here).
+        assert_eq!(after_first.wptr, Some(480));
+
+        // Contiguous sequence, but the timestamp jumps forward by 240 input
+        // frames.  C advances wptr by the same number of output frames and
+        // the missing time becomes silence.
+        let mut jumped = raw_packet(1, 48_000, 2, 480, -0.25);
+        jumped.timestamp = 1_000 + 480 + 240;
+        jumped.sequence = 11;
+        m.push(&jumped);
+        let stats = m.session_playout(1).unwrap();
+        assert_eq!(stats.wptr, Some(480 + 240 + 480));
+        assert_eq!(stats.inserted_frames, 240);
+        assert_eq!(stats.resets, 1);
+    }
+
+    #[test]
+    fn playout_marker_resets_to_playout_plus_callback_time() {
+        let (mut m, clock) = clocked_mixer(100.0);
+        clock.set(10_000, 0, 960);
+        let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
+        first.timestamp = 1_000;
+        m.push(&first);
+        assert_eq!(
+            m.session_playout(1).unwrap().wptr,
+            Some(10_000 + 4_800 + 480)
+        );
+
+        clock.set(10_100, 0, 960);
+        let mut marker = raw_packet(1, 48_000, 2, 480, -0.25);
+        marker.timestamp = 99_999;
+        marker.marker = true;
+        m.push(&marker);
+        let stats = m.session_playout(1).unwrap();
+        assert_eq!(stats.resets, 2);
+        assert_eq!(stats.wptr, Some(10_100 + 4_800 + 480));
+        // Each reset inserted one 100 ms cushion.
+        assert_eq!(stats.inserted_frames, 4_800 * 2);
+    }
+
+    #[test]
+    fn playout_negative_jump_trims_newest_frames() {
+        let clock = ManualClock::default();
+        clock.set(0, 0, 960);
+        let mut session = MixSession::new(48_000, 2, 48_000, 2, 0);
+        let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
+        first.timestamp = 1_000;
+        first.sequence = 1;
+        clocked_packet(&mut session, &first, &clock, 48_000, 480, 48_000, 2);
+
+        let mut second = raw_packet(1, 48_000, 2, 480, 0.25);
+        second.timestamp = 1_480;
+        second.sequence = 2;
+        clocked_packet(&mut session, &second, &clock, 48_000, 480, 48_000, 2);
+        assert_eq!(session.frames(2), 960);
+
+        // The next packet overlaps by 240 input frames.  C moves wptr back,
+        // overwriting the newest queued frames.
+        let mut overlap = raw_packet(1, 48_000, 2, 480, -0.25);
+        overlap.timestamp = 1_960 - 240;
+        overlap.sequence = 3;
+        clocked_packet(&mut session, &overlap, &clock, 48_000, 480, 48_000, 2);
+        let stats = session.playout.stats(&clock);
+        assert_eq!(stats.dropped_frames, 240);
+        assert_eq!(session.frames(2), 960 - 240 + 480);
+    }
+
+    #[test]
+    fn playout_queue_overrun_resets_and_refills() {
+        let (mut m, clock) = clocked_mixer(0.0);
+        clock.set(0, 0, 960);
+        // Push more than 1.5 s without the callback advancing.
+        let mut reset = false;
+        for seq in 0..200u16 {
+            let mut p = raw_packet(1, 48_000, 2, 480, 0.1);
+            p.timestamp = seq as u32 * 480;
+            p.sequence = seq;
+            m.push(&p);
+            let stats = m.session_playout(1).unwrap();
+            assert!(stats.queue_frames <= 48_000 * 3 / 2 + 480);
+            if stats.resets > 1 {
+                reset = true;
+            }
+        }
+        assert!(reset, "queue overrun did not reset the playout pointer");
+        let stats = m.session_playout(1).unwrap();
+        assert!(stats.earlies > 0);
+        assert_eq!(stats.lates, 0);
+        assert!(stats.dropped_frames > 0);
+    }
+
+    #[test]
+    fn playout_late_session_refills_with_playout_silence() {
+        let (mut m, clock) = clocked_mixer(100.0);
+        clock.set(0, 0, 960);
+        let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
+        first.timestamp = 0;
+        first.sequence = 1;
+        m.push(&first);
+        assert_eq!(m.session_playout(1).unwrap().resets, 1);
+
+        // The callback runs far ahead of the sender: qlen goes negative.
+        clock.set(10_000, 0, 960);
+        let mut late = raw_packet(1, 48_000, 2, 480, -0.25);
+        late.timestamp = 480;
+        late.sequence = 2;
+        m.push(&late);
+        let stats = m.session_playout(1).unwrap();
+        assert_eq!(stats.resets, 2);
+        assert!(stats.lates > 0);
+        // Reset put wptr at playout + callback time, then the packet advanced.
+        assert_eq!(stats.wptr, Some(10_000 + 4_800 + 480));
+    }
+
+    #[test]
+    fn playout_consecutive_earlies_trigger_c_drift_reset() {
+        // At 192 kHz C's BUFFERSIZE/2 threshold (131072 frames, 0.68 s) is
+        // below the 1.5 s hard bound, so the seven-consecutive-early counter
+        // is reachable.
+        let clock = Arc::new(ManualClock::default());
+        clock.set(0, 0, 480);
+        let mut m = RawMixer::new(192_000, 2);
+        m.set_playout_ms(0.0);
+        m.set_output_clock(clock);
+        for seq in 0..400u16 {
+            let mut p = raw_packet(1, 192_000, 2, 480, 0.0);
+            p.timestamp = seq as u32 * 480;
+            p.sequence = seq;
+            m.push(&p);
+        }
+        let stats = m.session_playout(1).unwrap();
+        assert!(stats.resets >= 2, "consecutive earlies did not reset");
+        assert!(stats.earlies >= 7);
+        assert!(stats.wptr.unwrap() < 131_072, "reset kept a stale wptr");
+    }
+
+    #[test]
+    fn playout_queue_len_subtracts_partial_callback_buffer() {
+        let (mut m, clock) = clocked_mixer(0.0);
+        clock.set(1_000, 0, 960);
+        let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
+        first.timestamp = 0;
+        first.sequence = 1;
+        m.push(&first);
+        let whole = m.session_playout(1).unwrap().queue_frames;
+        assert_eq!(whole, 480);
+
+        // C's qlen subtracts the frames elapsed inside the current callback.
+        clock.set(1_000, 100, 960);
+        let partial = m.session_playout(1).unwrap().queue_frames;
+        assert_eq!(partial, 380);
+        assert_eq!(m.session_playout(1).unwrap().drift_frames, 380);
     }
 }

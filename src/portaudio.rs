@@ -16,7 +16,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_ulong, c_void};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use libloading::Library;
@@ -330,6 +330,41 @@ impl Drop for Api {
     }
 }
 
+/// Monotonic nanoseconds since the first lookup.  Used only for the
+/// callback-time/interpolation side of the playout clock; the audio callback
+/// remains lock-free and allocation-free.
+fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
+/// Read side of the PortAudio frame clock.
+///
+/// C `monitor` keeps a global `Output_time` plus `Last_callback_time`; its
+/// `qlen()` subtracts the frames elapsed since the callback started so a
+/// session's queue depth is measured against the sound card, not merely
+/// against the last completed callback.  [`PlaybackClock`] implements the
+/// production version.  Tests and the pipe/stdout mixer can provide a manual
+/// clock with the same semantics.
+pub trait OutputClock: Send + Sync {
+    /// Frames the device has consumed at the start of the current callback
+    /// (C `Output_time`).
+    fn frames_played(&self) -> u64;
+
+    /// Frames consumed since that callback started, clamped to one callback
+    /// quantum (C's `Pa_GetStreamTime() - Last_callback_time` term).
+    fn frames_in_callback(&self) -> u64;
+
+    /// Frames per callback (C `Callback_quantum`); 0 when unknown.
+    fn callback_quantum(&self) -> u64 {
+        0
+    }
+}
+
 /// Shared callback clock.  The callback is the authoritative frame clock;
 /// the receive thread can use [`frames_played`](Self::frames_played) for
 /// playout/buffer accounting without touching the audio stream.
@@ -339,25 +374,47 @@ pub struct PlaybackClock {
     callbacks: AtomicU64,
     silent_frames: AtomicU64,
     last_dac_delay_us: AtomicU64,
+    quantum: AtomicU64,
+    callback_start_ns: AtomicU64,
+    first_callback_ns: AtomicU64,
+    sample_rate: AtomicU64,
 }
 
 impl PlaybackClock {
-    fn tick(&self, frames: usize, played_frames: usize, dac_delay: f64) {
-        self.frames.fetch_add(frames as u64, Ordering::Relaxed);
-        self.callbacks.fetch_add(1, Ordering::Relaxed);
-        self.silent_frames.fetch_add(
-            frames.saturating_sub(played_frames) as u64,
-            Ordering::Relaxed,
-        );
+    fn set_sample_rate(&self, rate: u32) {
+        self.sample_rate.store(rate as u64, Ordering::Relaxed);
+    }
+
+    /// Called at the beginning of a callback, before samples are read.
+    fn begin_callback(&self, frames: usize, dac_delay: f64) {
+        let now = monotonic_ns();
+        if self.first_callback_ns.load(Ordering::Relaxed) == 0 {
+            self.first_callback_ns.store(now.max(1), Ordering::Relaxed);
+        }
+        self.callback_start_ns.store(now.max(1), Ordering::Release);
+        self.quantum.store(frames as u64, Ordering::Release);
         if dac_delay.is_finite() && dac_delay >= 0.0 {
             self.last_dac_delay_us
                 .store((dac_delay * 1e6) as u64, Ordering::Relaxed);
         }
     }
 
+    /// Called when the callback has finished filling its buffer.
+    fn finish_callback(&self, frames: usize, played_frames: usize) {
+        self.frames.fetch_add(frames as u64, Ordering::Release);
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+        self.silent_frames.fetch_add(
+            frames.saturating_sub(played_frames) as u64,
+            Ordering::Relaxed,
+        );
+        // Between callbacks the read pointer is exactly `frames`; only an
+        // active callback has an interpolated elapsed portion.
+        self.callback_start_ns.store(0, Ordering::Release);
+    }
+
     /// Frames the sound card has consumed since the stream started.
     pub fn frames_played(&self) -> u64 {
-        self.frames.load(Ordering::Relaxed)
+        self.frames.load(Ordering::Acquire)
     }
 
     pub fn callbacks(&self) -> u64 {
@@ -374,6 +431,43 @@ impl PlaybackClock {
             0 => None,
             v => Some(v),
         }
+    }
+
+    /// Difference between the frames the callback has consumed and the frames
+    /// the nominal sample rate predicts for the elapsed stream time.  Positive
+    /// means the device callback clock is ahead of wall time (or the mixer is
+    /// falling behind); negative the reverse.  This is diagnostic only.
+    pub fn clock_drift_frames(&self) -> i64 {
+        let first = self.first_callback_ns.load(Ordering::Relaxed);
+        let rate = self.sample_rate.load(Ordering::Relaxed);
+        if first == 0 || rate == 0 {
+            return 0;
+        }
+        let elapsed = monotonic_ns().saturating_sub(first);
+        let expected = (elapsed as u128 * rate as u128 / 1_000_000_000) as i64;
+        self.frames_played() as i64 - expected
+    }
+}
+
+impl OutputClock for PlaybackClock {
+    fn frames_played(&self) -> u64 {
+        self.frames.load(Ordering::Acquire)
+    }
+
+    fn frames_in_callback(&self) -> u64 {
+        let quantum = self.quantum.load(Ordering::Acquire);
+        let start = self.callback_start_ns.load(Ordering::Acquire);
+        let rate = self.sample_rate.load(Ordering::Relaxed);
+        if quantum == 0 || start == 0 || rate == 0 {
+            return 0;
+        }
+        let elapsed = monotonic_ns().saturating_sub(start);
+        let frames = (elapsed as u128 * rate as u128 / 1_000_000_000) as u64;
+        frames.min(quantum)
+    }
+
+    fn callback_quantum(&self) -> u64 {
+        self.quantum.load(Ordering::Acquire)
     }
 }
 
@@ -657,6 +751,10 @@ pub struct PlaybackStats {
     pub dropped_samples: u64,
     pub overruns: u64,
     pub dac_delay_us: Option<u64>,
+    /// Callback frames relative to the nominal sample-rate clock.
+    pub clock_drift_frames: i64,
+    /// Most recent callback quantum in frames, when known.
+    pub callback_quantum: u64,
 }
 
 /// A running (or pre-filled, not yet started) PortAudio output stream.
@@ -719,6 +817,7 @@ impl PortAudioOutput {
             .max(1024);
         let (producer, consumer) = PlaybackRing::new(ring_frames, channels);
         let clock = Arc::new(PlaybackClock::default());
+        clock.set_sample_rate(rate);
         let mut state = Box::new(CallbackState {
             ring: consumer,
             clock: Arc::clone(&clock),
@@ -882,6 +981,8 @@ impl PortAudioOutput {
             dropped_samples: self.producer.dropped_samples(),
             overruns: self.producer.overruns(),
             dac_delay_us: self.clock.last_dac_delay_us(),
+            clock_drift_frames: self.clock.clock_drift_frames(),
+            callback_quantum: self.clock.callback_quantum(),
         }
     }
 }
@@ -929,14 +1030,18 @@ unsafe extern "C" fn pa_callback(
     }
     let channels = state.ring.channels();
     let samples = frames.saturating_mul(channels);
-    let out = std::slice::from_raw_parts_mut(output as *mut f32, samples);
-    let played = state.ring.read_f32(out);
     let dac_delay = if time_info.is_null() {
         0.0
     } else {
         (*time_info).output_buffer_dac_time - (*time_info).current_time
     };
-    state.clock.tick(frames, played / channels, dac_delay);
+    // Start the callback clock before reading, so producers measuring queue
+    // depth while this buffer plays see the elapsed portion (C's
+    // Last_callback_time).
+    state.clock.begin_callback(frames, dac_delay);
+    let out = std::slice::from_raw_parts_mut(output as *mut f32, samples);
+    let played = state.ring.read_f32(out);
+    state.clock.finish_callback(frames, played / channels);
     PA_CONTINUE
 }
 
@@ -1038,13 +1143,17 @@ mod tests {
     #[test]
     fn playout_clock_counts_callbacks_and_silence() {
         let clock = PlaybackClock::default();
+        clock.set_sample_rate(48_000);
         assert_eq!(clock.frames_played(), 0);
-        clock.tick(960, 960, 0.02);
-        clock.tick(960, 480, 0.021);
+        clock.begin_callback(960, 0.02);
+        clock.finish_callback(960, 960);
+        clock.begin_callback(960, 0.021);
+        clock.finish_callback(960, 480);
         assert_eq!(clock.frames_played(), 1920);
         assert_eq!(clock.callbacks(), 2);
         assert_eq!(clock.silent_frames(), 480);
         assert_eq!(clock.last_dac_delay_us(), Some(21_000));
+        assert_eq!(clock.callback_quantum(), 960);
     }
 
     #[test]
