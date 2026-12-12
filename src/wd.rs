@@ -80,6 +80,200 @@ pub fn read_udp_queue_stats(dest: SocketAddr) -> Option<UdpQueueStats> {
 }
 
 // ---------------------------------------------------------------------------
+// RTP arrival-order diagnostics
+// ---------------------------------------------------------------------------
+
+/// A signed RTP sequence-number jump, as logged by C's `wd_check()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqAnomaly {
+    pub expected: u16,
+    pub received: u16,
+    /// `received - expected` interpreted as `int16_t`, as C prints it.
+    pub delta: i16,
+}
+
+/// An RTP timestamp jump, as logged by C's `wd_check()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TsAnomaly {
+    pub expected: u32,
+    pub received: u32,
+    pub delta: u32,
+}
+
+/// Per-SSRC expected sequence/timestamp state for `wd_check()`.
+///
+/// The first datagram initializes the state without reporting an error, just
+/// like C's `session_errors_init` guard.  Callers feed packets in *raw arrival
+/// order* so a reordered but ultimately recoverable stream still reports the
+/// modems' view of the network.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpChecker {
+    next_seq: Option<u16>,
+    next_ts: Option<u32>,
+    initialized: bool,
+}
+
+impl RtpChecker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn next_seq(&self) -> Option<u16> {
+        self.next_seq
+    }
+
+    pub fn next_ts(&self) -> Option<u32> {
+        self.next_ts
+    }
+
+    /// Observe one datagram and return any sequence/timestamp anomalies.
+    /// `frames` is the number of sample frames in the payload, which advances
+    /// the expected timestamp exactly as C's `wd_check()` does.
+    pub fn observe(&mut self, sequence: u16, timestamp: u32, frames: u32) -> RtpAnomalies {
+        let mut out = RtpAnomalies::default();
+        if self.initialized {
+            if let Some(expected) = self.next_seq {
+                if sequence != expected {
+                    out.sequence = Some(SeqAnomaly {
+                        expected,
+                        received: sequence,
+                        delta: sequence.wrapping_sub(expected) as i16,
+                    });
+                }
+            }
+            if let Some(expected) = self.next_ts {
+                if timestamp != expected {
+                    out.timestamp = Some(TsAnomaly {
+                        expected,
+                        received: timestamp,
+                        delta: timestamp.wrapping_sub(expected),
+                    });
+                }
+            }
+        }
+        self.next_seq = Some(sequence.wrapping_add(1));
+        self.next_ts = Some(timestamp.wrapping_add(frames));
+        self.initialized = true;
+        out
+    }
+}
+
+/// Anomalies reported for one datagram.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpAnomalies {
+    pub sequence: Option<SeqAnomaly>,
+    pub timestamp: Option<TsAnomaly>,
+}
+
+// ---------------------------------------------------------------------------
+// Stream skew (C `check_stream_skew()`)
+// ---------------------------------------------------------------------------
+
+/// C `check_stream_skew()`'s active-stream window: one billion ns.
+pub const STREAM_SKEW_ACTIVE_NS: i64 = 1_000_000_000;
+
+/// One session's status snapshot for the once-per-second stream-skew log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSkewSample {
+    pub ssrc: u32,
+    pub sample_rate: u32,
+    /// Status `clocktime` in nanoseconds since the GPS epoch.
+    pub clocktime_ns: i64,
+    /// Status `time_snap` RTP timestamp.
+    pub time_snap: u32,
+    /// Time since the session last received data, in nanoseconds.
+    pub idle_ns: i64,
+}
+
+/// One active stream's skew, as C logs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSkew {
+    pub ssrc: u32,
+    pub time_snap: u32,
+    pub stream_start_ns: i64,
+    pub skew_ms: i64,
+}
+
+/// Absolute time of RTP timestamp zero implied by a status beacon:
+/// `clocktime - time_snap * 1e9 / samprate`, with C's integer division.
+pub fn stream_start_ns(clocktime_ns: i64, time_snap: u32, sample_rate: u32) -> Option<i64> {
+    if sample_rate == 0 {
+        return None;
+    }
+    Some(clocktime_ns - (time_snap as i64 * 1_000_000_000 / sample_rate as i64))
+}
+
+/// C's `check_stream_skew()` per-second calculation.
+///
+/// Only streams that have a sample rate and were active within one second are
+/// considered; the earliest stream start becomes the reference and every
+/// returned `skew_ms` is non-negative.  The caller decides how to log the
+/// `>= 20 ms` warning cases.
+pub fn compute_stream_skews(samples: &[StreamSkewSample]) -> Vec<StreamSkew> {
+    let min_start = samples
+        .iter()
+        .filter(|s| s.sample_rate > 0 && s.idle_ns < STREAM_SKEW_ACTIVE_NS)
+        .filter_map(|s| stream_start_ns(s.clocktime_ns, s.time_snap, s.sample_rate))
+        .min();
+    let Some(min_start) = min_start else {
+        return Vec::new();
+    };
+    samples
+        .iter()
+        .filter(|s| s.sample_rate > 0 && s.idle_ns < STREAM_SKEW_ACTIVE_NS)
+        .filter_map(|s| {
+            let start = stream_start_ns(s.clocktime_ns, s.time_snap, s.sample_rate)?;
+            Some(StreamSkew {
+                ssrc: s.ssrc,
+                time_snap: s.time_snap,
+                stream_start_ns: start,
+                skew_ms: (start - min_start) / 1_000_000,
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Extended-attribute formatting (C `wd-record.c`)
+// ---------------------------------------------------------------------------
+
+/// C `calculated_starting_timesnap()`: the first sample's absolute time in
+/// nanoseconds since the Unix epoch.
+///
+/// Note that C adds `UNIX_EPOCH` but not `GPS_UTC_OFFSET` here; this value is
+/// written directly by the `Start timesnap` xattr.
+pub fn calculated_starting_timesnap(
+    clocktime_ns: i64,
+    time_snap: u32,
+    sample_rate: u32,
+    rtp_timestamp: u32,
+) -> Option<i64> {
+    if sample_rate == 0 {
+        return None;
+    }
+    let delta = rtp_timestamp.wrapping_sub(time_snap) as i32 as i64;
+    Some(
+        clocktime_ns
+            + crate::GPS_EPOCH_UNIX * 1_000_000_000
+            + 1_000_000_000 * delta / sample_rate as i64,
+    )
+}
+
+/// Format the C `Start timesnap` xattr value (`"%.6f s"`).
+pub fn start_timesnap_xattr(ns: i64) -> String {
+    format!("{:.6} s", ns as f64 / 1.0e9)
+}
+
+/// Format the C linear non-AGC `gain` xattr (`voltage2dB`, `"%.3f"`).
+pub fn gain_xattr(gain_ratio: f32) -> String {
+    format!("{:.3}", crate::util::voltage2dB(gain_ratio))
+}
+
+// ---------------------------------------------------------------------------
 // Command line
 // ---------------------------------------------------------------------------
 
@@ -722,6 +916,10 @@ pub struct WdSyncMachine {
     pub wd_file_time_ns: i64,
     pub file_time_ns: i64,
     pub start_ts: u32,
+    /// C `starting_offset`: samples of zero padding before the first real
+    /// sample (non-WD `-L` recording).  Always zero in WSPRDaemon mode, but
+    /// kept so the xattr rules match C exactly.
+    pub starting_offset: i64,
 }
 
 impl WdSyncMachine {
@@ -748,6 +946,7 @@ impl WdSyncMachine {
             wd_file_time_ns: 0,
             file_time_ns: 0,
             start_ts: 0,
+            starting_offset: 0,
         }
     }
 
@@ -1402,6 +1601,143 @@ mod tests {
         assert_eq!(d.pps_consecutive, (seconds - 1) as u64);
         // The tenth consecutive edge is what C needs to move sync_start_ts.
         assert!(edges[9].consecutive >= 10);
+    }
+
+    #[test]
+    fn rtp_checker_reports_raw_arrival_order_not_delivery_order() {
+        let mut checker = RtpChecker::new();
+        // First datagram initializes the expected values without an error.
+        assert_eq!(checker.observe(0, 0, 240), RtpAnomalies::default());
+        // Datagram 2 arrives before 1: both sequence and timestamp jump.
+        let a = checker.observe(2, 480, 240);
+        let seq = a.sequence.expect("sequence jump");
+        assert_eq!((seq.expected, seq.received, seq.delta), (1, 2, 1));
+        let ts = a.timestamp.expect("timestamp jump");
+        assert_eq!((ts.expected, ts.received, ts.delta), (240, 480, 240));
+        // The late datagram 1 is then reported too, which is exactly what C's
+        // arrival-order wd_check() sees even though the audio is resequenced.
+        let a = checker.observe(1, 240, 240);
+        let seq = a.sequence.expect("late sequence");
+        assert_eq!((seq.expected, seq.received, seq.delta), (3, 1, -2));
+        let ts = a.timestamp.expect("late timestamp");
+        // C prints the unsigned wrapping difference: 240 - 720.
+        assert_eq!(
+            (ts.expected, ts.received, ts.delta),
+            (720, 240, 240u32.wrapping_sub(720))
+        );
+
+        // In sender/delivery order the same packets are clean.
+        let mut ordered = RtpChecker::new();
+        for (seq, timestamp) in [(0u16, 0u32), (1, 240), (2, 480)] {
+            assert_eq!(
+                ordered.observe(seq, timestamp, 240),
+                RtpAnomalies::default()
+            );
+        }
+    }
+
+    #[test]
+    fn rtp_checker_handles_sequence_and_timestamp_wrap() {
+        let mut checker = RtpChecker::new();
+        checker.observe(u16::MAX, u32::MAX - 99, 100);
+        let a = checker.observe(0, 0, 100);
+        assert!(a.sequence.is_none(), "0 follows 65535");
+        assert!(a.timestamp.is_none(), "0 follows 2^32-100 + 100");
+        let a = checker.observe(5, 200, 100);
+        assert_eq!(a.sequence.unwrap().delta, 4);
+        assert_eq!(a.timestamp.unwrap().delta, 100);
+    }
+
+    #[test]
+    fn stream_skew_uses_clocktime_and_timesnap_like_c() {
+        // start = clocktime - time_snap * 1e9 / samprate.
+        assert_eq!(
+            stream_start_ns(1_000_000_000_000, 16_000, 16_000),
+            Some(999_000_000_000)
+        );
+        // C's integer division truncates.
+        assert_eq!(stream_start_ns(0, 1, 3), Some(-333_333_333),);
+        assert_eq!(stream_start_ns(0, 1, 0), None);
+
+        let samples = [
+            // 1 ms ahead of the reference below.
+            StreamSkewSample {
+                ssrc: 0x11,
+                sample_rate: 16_000,
+                clocktime_ns: 1_000_000_000_000,
+                time_snap: 16_000,
+                idle_ns: 0,
+            },
+            // Earliest stream start: becomes the zero-skew reference.
+            StreamSkewSample {
+                ssrc: 0x22,
+                sample_rate: 16_000,
+                clocktime_ns: 1_000_000_000_000,
+                time_snap: 32_000,
+                idle_ns: 0,
+            },
+            // Idle streams are not logged, even with an earlier start.
+            StreamSkewSample {
+                ssrc: 0x33,
+                sample_rate: 16_000,
+                clocktime_ns: 1_000_000_000_000,
+                time_snap: 1_000_000,
+                idle_ns: STREAM_SKEW_ACTIVE_NS,
+            },
+            // A stream without a sample rate is ignored.
+            StreamSkewSample {
+                ssrc: 0x44,
+                sample_rate: 0,
+                clocktime_ns: 1,
+                time_snap: 1,
+                idle_ns: 0,
+            },
+        ];
+        let out = compute_stream_skews(&samples);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].ssrc, 0x11);
+        assert_eq!(out[0].skew_ms, 1_000);
+        assert_eq!(out[1].ssrc, 0x22);
+        assert_eq!(out[1].skew_ms, 0);
+        // C logs >= 20 ms at level 0, everything else at level 1.
+        assert!(out[0].skew_ms >= 20);
+        assert!(out[1].skew_ms < 20);
+    }
+
+    #[test]
+    fn stream_skew_with_no_active_streams_is_empty() {
+        let samples = [StreamSkewSample {
+            ssrc: 1,
+            sample_rate: 48_000,
+            clocktime_ns: 1,
+            time_snap: 1,
+            idle_ns: STREAM_SKEW_ACTIVE_NS + 1,
+        }];
+        assert!(compute_stream_skews(&samples).is_empty());
+    }
+
+    #[test]
+    fn starting_timesnap_and_xattr_format_match_c() {
+        let clocktime = 1_000_000_000i64;
+        let ns = calculated_starting_timesnap(clocktime, 1_000, 1_000, 1_500).unwrap();
+        assert_eq!(
+            ns,
+            clocktime + crate::GPS_EPOCH_UNIX * 1_000_000_000 + 500_000_000
+        );
+        // A previous RTP timestamp wraps the signed difference: 900 - 1500 is
+        // -600 samples, i.e. 600 ms at 1 kHz.
+        let earlier = calculated_starting_timesnap(clocktime, 1_000, 1_000, 900).unwrap();
+        assert_eq!(earlier, ns - 600_000_000);
+        assert_eq!(calculated_starting_timesnap(clocktime, 1_000, 0, 1), None);
+
+        assert_eq!(
+            start_timesnap_xattr(crate::GPS_EPOCH_UNIX * 1_000_000_000 + 500_000_000),
+            "315964800.500000 s"
+        );
+        assert_eq!(gain_xattr(1.0), "0.000");
+        assert_eq!(gain_xattr(10.0), "20.000");
+        assert_eq!(gain_xattr(0.1), "-20.000");
+        assert_eq!(gain_xattr(0.0), "-inf");
     }
 
     #[test]

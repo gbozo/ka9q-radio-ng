@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **466 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **473 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -100,8 +100,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - Packetd nonblocking per-SSRC sessions, RTCP SR/RR/BYE, SAP/Avahi.
 - Ogg Opus recording with standard silence packet gap padding.
 - `wd-record` native WSPRDaemon path: `-W` minute state machine, PPS sync
-  (`--sync-*`), 500 Hz I/Q notch, resync/short files, `-E`/`-q`/`-Y` and the
-  C shared-memory diagnostic block.  Non-`-W` recording still uses pcmrecord.
+  (`--sync-*`), 500 Hz I/Q notch, resync/short files, `-E`/`-q`/`-Y`, the
+  C shared-memory diagnostic block, raw-arrival RTP diagnostics before
+  resequencing, and the per-second `check_stream_skew()` log.  Non-`-W`
+  recording still uses pcmrecord.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   status extension TLVs.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
@@ -131,10 +133,12 @@ See `PARITY_LOG.md` open items. Highlights:
   overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.
 - `if_power_max` has no C status TLV.
-- WD `--raw` now keeps C's WAV header, the xattr set includes timing/drift
-  fields, and `/proc/net/udp` queue depths feed the diagnostics.  WD
-  diagnostics still observe pcmrecord-style reordered packets and the
-  stream-skew log line is not ported.
+- WD `--raw` now keeps C's WAV header, the xattr set includes timing/drift,
+  `Start timesnap` and linear non-AGC `gain` fields, sequence/timestamp
+  diagnostics use raw socket arrival order, `/proc/net/udp` queue depths feed
+  the diagnostics, and the per-second stream-skew log follows C.  The
+  non-WD `starting offset` xattr remains zero (as in C's WD path); non-`-W`
+  recording still delegates to `pcmrecord`.
 - PortAudio now resets on backward RTP timestamps and bounds per-session
   queues at C's 1.5 s, but does not replicate C's exact per-session `wptr`
   callback-time correction.

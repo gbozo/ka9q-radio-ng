@@ -18,14 +18,14 @@ use std::time::Instant;
 
 use ka9q_radio::audio::{encode_pcm, stream_wav_header, WavSampleFormat, WavWriter};
 use ka9q_radio::control::{channel_snr, ControlClient};
-use ka9q_radio::netaudio::{AudioPacket, AudioStream};
+use ka9q_radio::netaudio::{AudioPacket, AudioStream, RawRtpPacket};
 use ka9q_radio::record::{exec_substitute, payload_frame_bytes, ExecVars};
 use ka9q_radio::rtp::Encoding;
 use ka9q_radio::status::{ChannelStatus, DemodType, StatusType};
 use ka9q_radio::util::{gps_time_ns, install_shutdown_handlers, shutdown_requested, unix_time_ns};
 use ka9q_radio::wd::{
-    self, parse_wd_args, period_secs, PpsDetector, SyncDiag, SyncState, WdArgs, WdEvent,
-    WdSyncMachine, SYNC_DIAG_MAGIC, SYNC_DIAG_VERSION,
+    self, parse_wd_args, period_secs, PpsDetector, RtpChecker, SyncDiag, SyncState, WdArgs,
+    WdEvent, WdSyncMachine, SYNC_DIAG_MAGIC, SYNC_DIAG_VERSION,
 };
 use ka9q_radio::{DEFAULT_RTP_PORT, DEFAULT_STAT_PORT};
 
@@ -367,34 +367,65 @@ struct Session {
     machine: WdSyncMachine,
     start_seq: u16,
     last_active: Instant,
+    /// C `last_active` as GPS nanoseconds, for `check_stream_skew()` idle.
+    last_active_ns: i64,
     // C `wd_check()` bookkeeping.
-    next_seq: Option<u16>,
-    next_ts: Option<u32>,
+    rtp_check: RtpChecker,
     last_filter_drops: i32,
-    errors_init: bool,
     wrong_mode_warned: bool,
     max_tx_queue: u32,
     max_rx_queue: u32,
     max_drops: u32,
     last_queue_check: Instant,
+    // Latest status snapshot used by the skew log and xattrs.
+    clocktime_ns: i64,
+    time_snap: u32,
+    gain: f32,
+    agc: bool,
+    demod_type: DemodType,
+    /// C `start_timesnap`, nanoseconds since the Unix epoch.
+    start_timesnap: i64,
 }
 
 impl Session {
     fn new(pkt: &AudioPacket, status: &ChannelStatus, args: &WdArgs) -> Self {
+        Self::from_status(
+            pkt.ssrc,
+            pkt.source,
+            pkt.sequence,
+            status,
+            pkt.rate.max(1),
+            pkt.channels.max(1),
+            pkt.encoding,
+            args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_status(
+        ssrc: u32,
+        source: SocketAddr,
+        start_seq: u16,
+        status: &ChannelStatus,
+        fallback_rate: u32,
+        fallback_channels: u8,
+        fallback_encoding: Encoding,
+        args: &WdArgs,
+    ) -> Self {
         let rate = if status.output_samprate > 0 {
             status.output_samprate as u32
         } else {
-            pkt.rate.max(1)
+            fallback_rate.max(1)
         };
         let channels = if (1..=2).contains(&status.output_channels) {
             status.output_channels as u8
         } else {
-            pkt.channels.max(1)
+            fallback_channels.max(1)
         };
         let encoding = if status.output_encoding != Encoding::NoEncoding {
             status.output_encoding
         } else {
-            pkt.encoding
+            fallback_encoding
         };
         let mut machine = WdSyncMachine::new(
             args.length_limit,
@@ -404,30 +435,35 @@ impl Session {
         );
         machine.substantial_secs = args.substantial_file_time;
         Self {
-            ssrc: pkt.ssrc,
+            ssrc,
             rate: rate.max(1),
             channels: channels.max(1),
             encoding,
             freq_hz: status.tune_freq,
             demod: status.demod_type.name().to_string(),
             description: String::new(),
-            source: pkt.source,
+            source,
             multicast: SocketAddr::from(([0, 0, 0, 0], 0)),
             center_hz: status.tune_freq.round() as i64,
             sink: None,
             path: PathBuf::new(),
             machine,
-            start_seq: pkt.sequence,
+            start_seq,
             last_active: Instant::now(),
-            next_seq: None,
-            next_ts: None,
+            last_active_ns: gps_time_ns() as i64,
+            rtp_check: RtpChecker::new(),
             last_filter_drops: status.filter_drops,
-            errors_init: false,
             wrong_mode_warned: false,
             max_tx_queue: 0,
             max_rx_queue: 0,
             max_drops: 0,
             last_queue_check: Instant::now(),
+            clocktime_ns: status.clocktime,
+            time_snap: status.rtp_timesnap,
+            gain: status.gain,
+            agc: status.agc,
+            demod_type: status.demod_type,
+            start_timesnap: 0,
         }
     }
 
@@ -435,6 +471,11 @@ impl Session {
         self.freq_hz = status.tune_freq;
         self.demod = status.demod_type.name().to_string();
         self.center_hz = status.tune_freq.round() as i64;
+        self.clocktime_ns = status.clocktime;
+        self.time_snap = status.rtp_timesnap;
+        self.gain = status.gain;
+        self.agc = status.agc;
+        self.demod_type = status.demod_type;
     }
 
     fn open_file(
@@ -444,11 +485,20 @@ impl Session {
         status: Option<&ChannelStatus>,
         now_ns: i64,
         file_time_ns: i64,
+        start_ts: u32,
     ) -> io::Result<()> {
         if self.sink.is_some() {
             return Ok(());
         }
         self.start_seq = pkt.sequence;
+        if let Some(ns) = wd::calculated_starting_timesnap(
+            self.clocktime_ns,
+            self.time_snap,
+            self.rate.max(1),
+            start_ts,
+        ) {
+            self.start_timesnap = ns;
+        }
         let ext = if args.raw { "raw" } else { "wav" };
         let stream_mode = args.catmode || args.command.is_some();
         if stream_mode {
@@ -671,6 +721,9 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
     // PCM is decoded into `samples`; keep the exact payload too for `--raw`.
     stream.set_raw_payload(true);
     stream.set_decode_opus_in_raw(false);
+    // Feed `wd_check()` from the true socket arrival order, before
+    // AudioStream's resequencing changes what the recorder sees.
+    stream.set_raw_observation(true);
     install_shutdown_handlers();
 
     let logger = Logger::new(args);
@@ -696,12 +749,73 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
     } else {
         None
     };
+    let mut last_skew_clock_ns: i64 = 0;
 
     loop {
         if shutdown_requested() {
             break;
         }
-        match stream.recv() {
+        let received = stream.recv();
+
+        // C calls wd_check() from input_loop() as each datagram is read from
+        // the socket, before its own resequencing queue.  Do the same here.
+        let raw_packets = stream.take_raw_packets();
+        for raw in &raw_packets {
+            if args.ssrc != 0 && raw.ssrc != args.ssrc {
+                continue;
+            }
+            if let Some(ip) = source_ip {
+                if raw.source.ip() != ip {
+                    continue;
+                }
+            }
+            // C only checks sessions created from status beacons.
+            let Some(status) = stream.status_channels.get(&raw.ssrc).cloned() else {
+                continue;
+            };
+            let info = stream.map.get(raw.payload_type);
+            let fallback_rate = if info.samprate > 0 {
+                info.samprate
+            } else {
+                stream.rate.max(1)
+            };
+            let fallback_channels = if info.channels > 0 {
+                info.channels
+            } else {
+                stream.channels.max(1)
+            };
+            let fallback_encoding = if info.encoding != Encoding::NoEncoding {
+                info.encoding
+            } else {
+                stream.encoding
+            };
+            let description = stream.frontend.description.clone();
+            let session = sessions.entry(raw.ssrc).or_insert_with(|| {
+                let mut s = Session::from_status(
+                    raw.ssrc,
+                    raw.source,
+                    raw.sequence,
+                    &status,
+                    fallback_rate,
+                    fallback_channels,
+                    fallback_encoding,
+                    args,
+                );
+                s.multicast = dest;
+                s.description = description.clone();
+                s
+            });
+            session.update_status(&status);
+            session.description = description;
+            wd_check_raw(session, raw, &status, &mut diag, &logger);
+            session.last_active = Instant::now();
+            session.last_active_ns = gps_time_ns() as i64;
+        }
+        if args.wd_mode {
+            log_stream_skew(&sessions, &mut last_skew_clock_ns, &logger);
+        }
+
+        match received {
             Ok(Some(pkt)) => {
                 if args.ssrc != 0 && pkt.ssrc != args.ssrc {
                     continue;
@@ -748,8 +862,6 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                 session.update_status(&status);
                 session.description = stream.frontend.description.clone();
 
-                wd_check(session, &pkt, &status, &mut diag, &logger);
-
                 if is_sync {
                     bpsk_state_machine(
                         session,
@@ -764,11 +876,13 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                     );
                     if !args.sync_record {
                         session.last_active = Instant::now();
+                        session.last_active_ns = gps_time_ns() as i64;
                         continue;
                     }
                 }
                 if args.no_output {
                     session.last_active = Instant::now();
+                    session.last_active_ns = gps_time_ns() as i64;
                     continue;
                 }
 
@@ -788,9 +902,14 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                             start_ts,
                             file_time_ns,
                         } => {
-                            if let Err(e) =
-                                session.open_file(args, &pkt, Some(&status), now_ns, file_time_ns)
-                            {
+                            if let Err(e) = session.open_file(
+                                args,
+                                &pkt,
+                                Some(&status),
+                                now_ns,
+                                file_time_ns,
+                                start_ts,
+                            ) {
                                 logger.log(
                                     0,
                                     &format!("SSRC {} cannot open recording: {e}", pkt.ssrc),
@@ -835,6 +954,7 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                     }
                 }
                 session.last_active = Instant::now();
+                session.last_active_ns = gps_time_ns() as i64;
                 if args.max_length > 0.0
                     && !sessions.is_empty()
                     && sessions.values().all(|s| s.machine.complete)
@@ -892,9 +1012,66 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn wd_check(
+/// Payload frames using the status-derived channel/encoding, matching C's
+/// `buffer_size / framesize` in `wd_check()`.
+fn raw_packet_frames(session: &Session, raw: &RawRtpPacket) -> u32 {
+    if let Some(fb) = payload_frame_bytes(session.encoding, session.channels) {
+        if fb > 0 {
+            return (raw.payload_len / fb) as u32;
+        }
+    }
+    0
+}
+
+/// C `check_stream_skew()`: about once per status-second, log each active
+/// stream's start-time skew.  `last_clock_ns` carries the previous status
+/// clocktime so this runs at ~1 Hz, not on every datagram.
+fn log_stream_skew(sessions: &HashMap<u32, Session>, last_clock_ns: &mut i64, logger: &Logger) {
+    let Some(latest) = sessions
+        .values()
+        .map(|s| s.clocktime_ns)
+        .filter(|&t| t > 0)
+        .max()
+    else {
+        return;
+    };
+    if *last_clock_ns != 0 && latest.saturating_sub(*last_clock_ns) < 1_000_000_000 {
+        return;
+    }
+    *last_clock_ns = latest;
+
+    let now_gps = gps_time_ns() as i64;
+    let samples: Vec<wd::StreamSkewSample> = sessions
+        .values()
+        .filter(|s| s.rate > 0 && s.clocktime_ns > 0)
+        .map(|s| wd::StreamSkewSample {
+            ssrc: s.ssrc,
+            sample_rate: s.rate,
+            clocktime_ns: s.clocktime_ns,
+            time_snap: s.time_snap,
+            idle_ns: now_gps.saturating_sub(s.last_active_ns),
+        })
+        .collect();
+
+    for skew in wd::compute_stream_skews(&samples) {
+        // C uses level 0 for >= 20 ms and level 1 otherwise.
+        let level = if skew.skew_ms >= 20 { 0 } else { 1 };
+        logger.log(
+            level,
+            &format!(
+                "SSRC {:8}: snap: {} skew: {:4} ms stream start: {}",
+                skew.ssrc,
+                skew.time_snap,
+                skew.skew_ms,
+                ka9q_radio::dump::format_gps_time(skew.stream_start_ns)
+            ),
+        );
+    }
+}
+
+fn wd_check_raw(
     session: &mut Session,
-    pkt: &AudioPacket,
+    raw: &RawRtpPacket,
     status: &ChannelStatus,
     diag: &mut Option<DiagShm>,
     logger: &Logger,
@@ -914,51 +1091,38 @@ fn wd_check(
         " (tx {} rx {} drops {})",
         session.max_tx_queue, session.max_rx_queue, session.max_drops
     );
-    let expected_seq = session.next_seq;
-    if session.errors_init {
-        if let Some(expected) = expected_seq {
-            if pkt.sequence != expected {
-                if let Some(d) = diag {
-                    d.update(|s| s.seq_errors += 1);
-                }
-                logger.log(
-                    0,
-                    &format!(
-                        "Weird rtp.seq: expected {}, received {} (delta {}) on SSRC {}{queue_text}",
-                        expected,
-                        pkt.sequence,
-                        pkt.sequence.wrapping_sub(expected) as i16,
-                        pkt.ssrc
-                    ),
-                );
-            }
-        }
-    }
-    session.next_seq = Some(pkt.sequence.wrapping_add(1));
 
-    let frames = packet_frames(pkt) as u32;
-    if session.errors_init {
-        if let Some(expected) = session.next_ts {
-            if pkt.timestamp != expected {
-                if let Some(d) = diag {
-                    d.update(|s| s.ts_errors += 1);
-                }
-                logger.log(
-                    0,
-                    &format!(
-                        "Weird rtp.timestamp: expected {}, received {} (delta {}) on SSRC {}{queue_text}",
-                        expected,
-                        pkt.timestamp,
-                        pkt.timestamp.wrapping_sub(expected),
-                        pkt.ssrc
-                    ),
-                );
-            }
+    let frames = raw_packet_frames(session, raw);
+    let first_check = !session.rtp_check.is_initialized();
+    let anomalies = session
+        .rtp_check
+        .observe(raw.sequence, raw.timestamp, frames);
+    if let Some(a) = anomalies.sequence {
+        if let Some(d) = diag {
+            d.update(|s| s.seq_errors += 1);
         }
+        logger.log(
+            0,
+            &format!(
+                "Weird rtp.seq: expected {}, received {} (delta {}) on SSRC {}{queue_text}",
+                a.expected, a.received, a.delta, raw.ssrc
+            ),
+        );
     }
-    session.next_ts = Some(pkt.timestamp.wrapping_add(frames));
+    if let Some(a) = anomalies.timestamp {
+        if let Some(d) = diag {
+            d.update(|s| s.ts_errors += 1);
+        }
+        logger.log(
+            0,
+            &format!(
+                "Weird rtp.timestamp: expected {}, received {} (delta {}) on SSRC {}{queue_text}",
+                a.expected, a.received, a.delta, raw.ssrc
+            ),
+        );
+    }
 
-    if session.errors_init && session.last_filter_drops != status.filter_drops {
+    if !first_check && session.last_filter_drops != status.filter_drops {
         let delta = (status.filter_drops - session.last_filter_drops).max(0) as u64;
         if let Some(d) = diag {
             d.update(|s| s.dropped_blocks += delta);
@@ -967,12 +1131,11 @@ fn wd_check(
             0,
             &format!(
                 "Weird block_drops: expected {}, received {} on SSRC {}{queue_text}",
-                session.last_filter_drops, status.filter_drops, pkt.ssrc
+                session.last_filter_drops, status.filter_drops, raw.ssrc
             ),
         );
     }
     session.last_filter_drops = status.filter_drops;
-    session.errors_init = true;
     if let Some(d) = diag {
         d.update(|s| s.updated_ns = gps_time_ns());
     }
@@ -1162,9 +1325,22 @@ fn write_wd_xattrs(path: &Path, session: &Session, args: &WdArgs) {
         set("unixstarttime", &format!("{sec}.{nsec:09}"));
         set("Start RTP timestamp", &session.machine.start_ts.to_string());
         set("Start RTP seq", &session.start_seq.to_string());
+        set(
+            "Start timesnap",
+            &wd::start_timesnap_xattr(session.start_timesnap),
+        );
         set("Pretrigger", &args.sync_pretrigger.to_string());
         if !session.description.is_empty() {
             set("description", &session.description);
+        }
+        if session.machine.starting_offset != 0 {
+            set(
+                "starting offset",
+                &session.machine.starting_offset.to_string(),
+            );
+        }
+        if session.demod_type == DemodType::Linear && !session.agc {
+            set("gain", &wd::gain_xattr(session.gain));
         }
         set(
             "samples written",
