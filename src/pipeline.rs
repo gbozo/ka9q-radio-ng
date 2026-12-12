@@ -1134,7 +1134,21 @@ fn send_status(
         .saturating_add(destinations.len() as u64);
     let mut failures = 0u64;
     for addr in destinations {
-        let failed = if let Some(s) = &runtime.out {
+        // The metadata group belongs on radiod's metadata socket (its own
+        // interface/TTL); channel:5006 belongs on the channel data socket.
+        // Using the data socket for both loses the split-interface metadata
+        // path that C preserves.
+        let failed = if addr == *metadata_addr {
+            if let Some(s) = global {
+                s.send_to(&fe_packet, &addr).is_err()
+            } else if let Some(s) = &runtime.status_out {
+                s.send_to(&fe_packet, &addr).is_err()
+            } else if let Some(s) = &runtime.out {
+                s.send_to(&fe_packet, &addr).is_err()
+            } else {
+                false
+            }
+        } else if let Some(s) = &runtime.out {
             s.send_to(&fe_packet, &addr).is_err()
         } else if let Some(s) = &runtime.status_out {
             s.send_to(&fe_packet, &addr).is_err()

@@ -381,7 +381,8 @@ RDS2.  Remaining findings are tracked in HANDOFF.
 8. Real-input filter bin selection, RTP epoch, static startup LO, C control
    port 5006, fresh poll responses, raw tool payloads, squelch-tail/poll
    cadence, DNS gating, Avahi, TTL-0 loopback and IGMP output joins now match C.
-   A dedicated metadata socket for split data/status interfaces is still absent.
+   Metadata status copies use radiod's dedicated metadata socket/interface;
+   channel:5006 status uses the channel data socket.
 9. Convergence audit found no remaining P0/P1 issues.  Residual P2s:
    per-sender receiver payload maps, full RDS databases/rdsd, two-device live
    beam coherence, SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting,
