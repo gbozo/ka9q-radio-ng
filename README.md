@@ -62,9 +62,9 @@ cargo build --release --no-default-features
 The native RTL-SDR path is loaded at run time with `dlopen` (no build-time
 library), and SoapySDR is also opened at run time.  HackRF (`hardware =
 hackrf`) and Airspy (`hardware = airspy`) have native libhackrf/libairspy
-paths with SoapySDR fallback.  Airspy HF+ uses a native libairspyhf path and
-BladeRF uses native libbladeRF.  HydraSDR, ELAD, RX-888, Pluto, SDRplay,
-Lime, Fobos and Funcube are supported through SoapySDR when `hardware = soapy`.
+paths with SoapySDR fallback.  Airspy HF+ uses a native libairspyhf path, BladeRF uses native libbladeRF and
+HydraSDR uses native libhydrasdr.  ELAD, RX-888, Pluto, SDRplay, Lime, Fobos
+and Funcube are supported through SoapySDR when `hardware = soapy`.
 `hardware = beam` combines two coherent IQ files using the same complex
 `a-amp`/`a-phase` and `b-amp`/`b-phase` weights as C; `spur = 14.074m,...`
 enables the input-FFT coherent spur notches.
@@ -160,8 +160,8 @@ format as the C tools.
 | IQ file (WAV/raw) | Built in |
 | `rtl_tcp` | Built in TCP client |
 | RTL-SDR | `dlopen("librtlsdr.so.0")` |
-| Airspy, Airspy HF+, HackRF, BladeRF | Native `libairspy`/`libairspyhf`/`libhackrf`/`libbladeRF` |
-| HydraSDR, ELAD, RX-888, PlutoSDR, SDRplay, LimeSDR, Fobos, Funcube | `dlopen("libSoapySDR.so")` |
+| Airspy, Airspy HF+, HackRF, BladeRF, HydraSDR | Native `libairspy`/`libairspyhf`/`libhackrf`/`libbladeRF`/`libhydrasdr` |
+| ELAD, RX-888, PlutoSDR, SDRplay, LimeSDR, Fobos, Funcube | `dlopen("libSoapySDR.so")` |
 
 Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
 `device = driver=airspy,serial=...`.

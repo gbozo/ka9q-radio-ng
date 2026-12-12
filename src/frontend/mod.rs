@@ -10,6 +10,7 @@ pub mod beam;
 pub mod bladerf;
 pub mod file;
 pub mod hackrf;
+pub mod hydrasdr;
 pub mod librtlsdr;
 pub mod rtl_tcp;
 pub mod sig_gen;
@@ -183,6 +184,18 @@ pub struct FrontendConfig {
     pub airspyhf_att: bool,
     pub airspyhf_lna: bool,
     pub airspyhf_lib_dsp: bool,
+    /// Native HydraSDR stage gains and AGC settings.
+    pub hydrasdr_lna: Option<u8>,
+    pub hydrasdr_rf: Option<u8>,
+    pub hydrasdr_mixer: Option<u8>,
+    pub hydrasdr_filter: Option<u8>,
+    pub hydrasdr_vga: Option<u8>,
+    pub hydrasdr_gainstep: Option<u32>,
+    pub hydrasdr_linearity: bool,
+    pub hydrasdr_lna_agc: bool,
+    pub hydrasdr_rf_agc: bool,
+    pub hydrasdr_mixer_agc: bool,
+    pub hydrasdr_filter_agc: bool,
     /// Coherent spur frequencies to notch in the input FFT (Hz).
     pub spurs: Vec<f64>,
     /// Two-input coherent file beamformer (`hardware = beam`).
@@ -247,6 +260,17 @@ impl Default for FrontendConfig {
             airspyhf_att: false,
             airspyhf_lna: false,
             airspyhf_lib_dsp: true,
+            hydrasdr_lna: None,
+            hydrasdr_rf: None,
+            hydrasdr_mixer: None,
+            hydrasdr_filter: None,
+            hydrasdr_vga: None,
+            hydrasdr_gainstep: None,
+            hydrasdr_linearity: false,
+            hydrasdr_lna_agc: false,
+            hydrasdr_rf_agc: false,
+            hydrasdr_mixer_agc: false,
+            hydrasdr_filter_agc: false,
             spurs: Vec::new(),
             beam_a: None,
             beam_b: None,
@@ -499,6 +523,27 @@ impl FrontendConfig {
             cfg.airspyhf_att = get("hf-att", false);
             cfg.airspyhf_lna = get("hf-lna", false);
             cfg.airspyhf_lib_dsp = get("lib-dsp", true);
+        }
+        if hardware == "hydrasdr" {
+            let gain = |key: &str| dict.get(&hardware, key).and_then(|s| s.parse::<u8>().ok());
+            let flag = |key: &str| {
+                dict.get(&hardware, key)
+                    .map(crate::config::parse_bool)
+                    .unwrap_or(false)
+            };
+            cfg.hydrasdr_lna = gain("lna-gain");
+            cfg.hydrasdr_rf = gain("rf-gain");
+            cfg.hydrasdr_mixer = gain("mixer-gain");
+            cfg.hydrasdr_filter = gain("filter-gain");
+            cfg.hydrasdr_vga = gain("vga-gain");
+            cfg.hydrasdr_gainstep = dict
+                .get(&hardware, "gainstep")
+                .and_then(|s| s.parse::<u32>().ok());
+            cfg.hydrasdr_linearity = flag("linearity");
+            cfg.hydrasdr_lna_agc = flag("lna-agc");
+            cfg.hydrasdr_rf_agc = flag("rf-agc");
+            cfg.hydrasdr_mixer_agc = flag("mixer-agc");
+            cfg.hydrasdr_filter_agc = flag("filter-agc");
         }
         if let Some(list) = dict
             .get(&hardware, "spurs")
@@ -790,6 +835,13 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
+        "hydrasdr" => match hydrasdr::HydraSdrSource::open(cfg) {
+            Ok(source) => Ok(Box::new(source)),
+            Err(e) => {
+                eprintln!("hydrasdr: native driver unavailable ({e}); falling back to SoapySDR");
+                Ok(Box::new(soapy::SoapySource::open(cfg)?))
+            }
+        },
         "hackrf" => match hackrf::HackRfSource::open(cfg) {
             Ok(source) => Ok(Box::new(source)),
             Err(e) => {
@@ -797,8 +849,9 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
-        "soapy" | "funcube" | "hydrasdr" | "elad" | "rx888" | "pluto" | "sdrplay" | "lime"
-        | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
+        "soapy" | "funcube" | "elad" | "rx888" | "pluto" | "sdrplay" | "lime" | "fobos" => {
+            Ok(Box::new(soapy::SoapySource::open(cfg)?))
+        }
         other => Err(Error::config(format!(
             "unknown hardware '{other}' (use sig_gen, file, rtl_tcp, rtlsdr or soapy)"
         ))),
