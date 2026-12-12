@@ -45,7 +45,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `hydrasdr.c` | `src/frontend/hydrasdr.rs` (runtime `libhydrasdr` INT16 IQ; Soapy fallback) |
 | `soapy.c` | `src/frontend/soapy.rs` (runtime `dlopen`) |
 | `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
-| two-input beam (C `filter.c` weights) | `src/frontend/beam.rs` (`hardware = beam`, two IQ/WAV files; `hardware = beam-live`, two live sources) |
+| two-input beam (C `filter.c` weights) | `src/dsp/filter.rs` per-channel complex->complex weights; `src/frontend/beam.rs` (`hardware = beam`, two IQ/WAV files; `hardware = beam-live`, two live sources) |
 
 ## User programs
 
@@ -113,13 +113,14 @@ Everything on the wire is intentionally compatible:
    `serverrs` native drivers have been removed.
    Coherent spur notches are applied in the shared input FFT; two-file beam
    combining and the live two-front-end `beam-live` source live in
-   `src/frontend/beam.rs`.  Both beam paths support signed per-input sample
-   delays and optional `coherence = auto` block-correlation tracking of the
-   slow B-to-A complex gain, with the latest coherence in the status
-   extensions.  C's `filter.c` beam path is per-channel frequency-domain
-   weighting on one dual-real-channel stream (Fobos direct sampling), not two
-   independently opened devices; the Rust live path applies the equivalent
-   constant complex weights in the time domain and rejects unequal
+   `src/frontend/beam.rs`.  C's `filter.c` per-channel frequency-domain
+   weighting on one dual-real-channel stream is applied by the ordinary
+   complex->complex filter in `src/dsp/filter.rs`; real-input/real-output
+   filters ignore `beam`, as in C.  Both external beam paths support signed
+   per-input sample delays and optional `coherence = auto` block-correlation
+   tracking of the slow B-to-A complex gain, with the latest coherence in the
+   status extensions.  The Rust live path applies the equivalent constant
+   complex weights in the time domain and rejects unequal
    rates/frequencies instead of resampling.  A shared reference clock/LO is
    still required for true phase coherence.
 4. **Aux decoders.**  APRS/AX.25 and Bell 202 AFSK are native (`ax25.rs`,

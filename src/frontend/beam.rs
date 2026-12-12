@@ -32,9 +32,9 @@
 //! ```
 //!
 //! applied to two equal-rate complex baseband streams after per-input level
-//! normalisation.  The weights are therefore shared by every channel; C's
-//! per-channel `beam` weights in the single-input filter remain parsed but
-//! unused.
+//! normalisation.  The weights are therefore shared by every channel; the
+//! ordinary single-input filter applies C's per-channel `beam` weights
+//! separately in its complex->complex path (`src/dsp/filter.rs`).
 //!
 //! Both beam sources also support fixed signed sample delays (`a-delay`,
 //! `b-delay`) and an optional `coherence = auto` mode.  Auto mode estimates
