@@ -3707,6 +3707,33 @@ impl RdsDecoder {
         }
     }
 
+    /// Replace the whole ISO 14819-6 key table (a live preset may remove keys
+    /// as well as add them).
+    pub fn replace_tmc_keys(&mut self, keys: &[(u8, u16)]) {
+        for pipeline in &mut self.pipelines {
+            pipeline.tmc_keys.clear();
+        }
+        self.set_tmc_keys(keys);
+    }
+
+    /// Look up one configured service key (used by live-config tests and
+    /// diagnostics).
+    pub fn tmc_key(&self, encid: u8) -> Option<u16> {
+        self.pipelines
+            .first()
+            .and_then(|p| p.tmc_keys.get(&encid).copied())
+    }
+
+    /// Remove the external TMC event/location tables.
+    pub fn clear_tmc_database(&mut self) {
+        self.tmc_db = None;
+    }
+
+    /// True when an external TMC event/location database is installed.
+    pub fn has_tmc_database(&self) -> bool {
+        self.tmc_db.is_some()
+    }
+
     /// Current TMC event text from the external database, falling back to the
     /// built-in ISO subset.
     pub fn tmc_event_text(&self) -> Option<String> {

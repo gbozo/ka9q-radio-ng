@@ -189,6 +189,27 @@ impl SpectrumDemod {
         }
     }
 
+    /// Apply the live-safe spectrum settings.  `spectrum.c` watches
+    /// window/shape/overlap/avg and regenerates the window or changes the
+    /// averaging on the fly; RBW, bin count and crossover change the
+    /// downconverter rate and FFT plan, so those are handled by a runtime
+    /// rebuild ([`crate::channel::preset_needs_restart`]).
+    pub fn apply_config(&mut self, cfg: &ChannelConfig) {
+        let window_changed = cfg.spectrum_window != self.window_type;
+        let shape_changed = cfg.spectrum_shape != self.shape;
+        if window_changed || shape_changed {
+            self.window = analysis_window(cfg.spectrum_window, self.fft_n, cfg.spectrum_shape);
+            self.window_type = cfg.spectrum_window;
+            self.shape = cfg.spectrum_shape;
+            self.noise_bw_bins = noise_bandwidth(&self.window);
+        }
+        self.overlap = cfg.spectrum_overlap.clamp(0.0, 0.95);
+        self.avg_target = cfg.spectrum_avg.max(1);
+        self.crossover = cfg.spectrum_crossover;
+        self.rbw_override = cfg.spectrum_rbw;
+        self.update_noise_bw();
+    }
+
     pub fn is_narrowband(&self) -> bool {
         !self.wideband
     }
@@ -590,6 +611,18 @@ impl SpectrumDemod {
     pub fn fft_n(&self) -> usize {
         self.fft_n
     }
+    pub fn window_type(&self) -> WindowType {
+        self.window_type
+    }
+    pub fn shape(&self) -> f32 {
+        self.shape
+    }
+    pub fn overlap(&self) -> f32 {
+        self.overlap
+    }
+    pub fn avg_target(&self) -> i32 {
+        self.avg_target
+    }
     pub fn noise_bw(&self) -> f32 {
         self.noise_bw
     }
@@ -685,6 +718,41 @@ mod tests {
             d.process(&block, 0.0);
         }
         assert_eq!(d.bins().len(), 256);
+    }
+
+    /// A preset that changes only window/shape/overlap/avg must update the
+    /// running analyzer in place: the FFT size stays fixed, but the window
+    /// coefficients and averaging/overlap parameters follow the new config.
+    #[test]
+    fn apply_config_updates_live_spectrum_fields() {
+        let cfg = ChannelConfig {
+            demod: DemodType::Spectrum,
+            samprate: 24000,
+            spectrum_avg: 1,
+            spectrum_bin_count: 256,
+            spectrum_window: WindowType::Hann,
+            spectrum_shape: 7.0,
+            spectrum_overlap: 0.0,
+            ..Default::default()
+        };
+        let mut d = SpectrumDemod::new(&cfg, 0.02, 24000);
+        let fft_n = d.fft_n();
+        let old_noise_bw = d.noise_bw();
+
+        let mut next = cfg.clone();
+        next.spectrum_window = WindowType::BlackmanHarris;
+        next.spectrum_shape = 2.5;
+        next.spectrum_overlap = 0.5;
+        next.spectrum_avg = 4;
+        d.apply_config(&next);
+
+        assert_eq!(d.fft_n(), fft_n, "FFT geometry must not change in place");
+        assert_eq!(d.window_type(), WindowType::BlackmanHarris);
+        assert_eq!(d.shape(), 2.5);
+        assert_eq!(d.overlap(), 0.5);
+        assert_eq!(d.avg_target(), 4);
+        assert_eq!(d.window.len(), fft_n);
+        assert_ne!(d.noise_bw(), old_noise_bw);
     }
 
     #[test]

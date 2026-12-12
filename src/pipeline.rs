@@ -615,11 +615,7 @@ pub fn spawn_channel(
                             for cmd in req.commands {
                                 if let ChannelCommand::SetPreset(ref p) = cmd {
                                     if presets.section(p).is_some() {
-                                        let old_rate = runtime.cfg.samprate;
-                                        let old_demod = runtime.cfg.demod;
-                                        let old_channels = runtime.cfg.channels;
-                                        let old_encoding = runtime.cfg.encoding;
-                                        let old_filter2 = runtime.cfg.filter2;
+                                        let old_cfg = runtime.cfg.clone();
                                         runtime.cfg.preset = p.to_string();
                                         runtime.cfg.apply_section(&presets, p, blocktime);
                                         // modes.c quantises every applied
@@ -647,15 +643,14 @@ pub fn spawn_channel(
                                                 }
                                             }
                                         }
-                                        // C restarts the demod only when the
-                                        // rate or demod type changes; other
-                                        // preset fields are applied live.
-                                        if runtime.cfg.samprate != old_rate
-                                            || runtime.cfg.demod != old_demod
-                                            || runtime.cfg.channels != old_channels
-                                            || runtime.cfg.encoding != old_encoding
-                                            || runtime.cfg.filter2 != old_filter2
-                                        {
+                                        // Structural preset fields rebuild the
+                                        // runtime; everything else (gain,
+                                        // filters, TTL/update, RDS2/TMC and
+                                        // linear dc-cut) is applied live.
+                                        if crate::channel::preset_needs_restart(
+                                            &old_cfg,
+                                            &runtime.cfg,
+                                        ) {
                                             restart = true;
                                         } else {
                                             runtime.apply_preset_in_place();

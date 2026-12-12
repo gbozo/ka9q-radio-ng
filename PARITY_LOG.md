@@ -26,6 +26,35 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` live-PRESET reconfiguration: `pipeline.rs` now classifies a
+  preset through `channel::preset_needs_restart()` instead of its old
+  rate/demod/channels/encoding/filter2 list.  In-place presets reach the
+  running demod: `LinearDemod::apply_config` updates the `dc-cut` high-pass
+  coefficient, `WfmDemod::apply_config` toggles the 66.5/71.25/76 kHz RDS2
+  carriers and reloads/replaces TMC CSV tables and ISO 14819-6 service keys,
+  and `SpectrumDemod::apply_config` regenerates the window and applies
+  shape/overlap/avg.  Structural spectrum fields (`resolution-bw`/`bin-count`/
+  `crossover`) rebuild the runtime so the downconverter rate, filter and FFT
+  plan match the new geometry.  TTL/update/lifetime retain their existing
+  in-place behaviour.  Classification:
+  - live: `freq`, `shift`, `low`, `high`, `kaiser-beta`,
+    `filter2-kaiser-beta`, `gain`, `headroom`, `threshold`,
+    `recovery-rate`, `hang-time`, squelch fields, AGC/PLL/square/envelope/
+    threshold-extend, tone/de-emphasis, `ttl`, `update`/`status-interval`,
+    `lifetime`, `buffer`, `pacing`, sweep fields, `dc-cut`, `rds2`,
+    `tmc-key`, `tmc-events`, `tmc-locations`, `window`, `spectrum-shape`,
+    `spectrum-overlap`, `spectrum-avg`, and `data` (destination applied in
+    place).
+  - restart: `demod`, `samprate`, `channels`, `encoding`, `filter2`
+    blocking, `decoder`, and structural spectrum `resolution-bw`/
+    `bin-count`/`crossover`; enabling ISB without stereo/filter2 also
+    rebuilds so the setup is forced like `new_inner()`.
+  - not changed by this pass: `prio` still only takes effect when the worker
+    thread starts, and PRESET-driven Opus encoder changes are not applied by
+    `apply_preset_in_place()` (the OPUS_* commands still update the encoder).
+  Tests cover RDS2/TMC-only, spectrum window/shape/overlap and `dc-cut`
+  presets reaching the running demod, plus RBW/bin-count rebuilding with the
+  expected narrowband FFT size and output rate.
 - `2026-12-12` WD stream-skew trigger during status-only periods:
   `AudioStream::recv_with_status()` polls the data and status descriptors
   together; `wd-record` refreshes existing sessions from `status_channels`, so

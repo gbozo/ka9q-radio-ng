@@ -119,6 +119,14 @@ impl LinearDemod {
         self.pll_enabled = cfg.pll;
         self.square = cfg.square;
         self.bw = (cfg.high - cfg.low).abs().max(1.0);
+        // `dc-cut` is just a one-pole high-pass coefficient in linear.c; a
+        // preset can change it without recreating the demodulator.  Keep the
+        // accumulated DC estimate so the transition does not bump the audio.
+        self.dc_alpha = if cfg.dc_cut <= 0.0 {
+            0.0
+        } else {
+            1.0 - (-2.0 * std::f32::consts::PI * cfg.dc_cut / self.fs as f32).exp()
+        };
         self.headroom = cfg.headroom;
         self.threshold = cfg.threshold;
         self.recovery = cfg.recovery_rate;
@@ -417,6 +425,11 @@ impl LinearDemod {
     pub fn gain(&self) -> f32 {
         self.gain_state as f32
     }
+
+    /// Current one-pole DC-block coefficient (0 disables the high-pass).
+    pub fn dc_cut_alpha(&self) -> f32 {
+        self.dc_alpha
+    }
 }
 
 fn energy_slice(buf: &[Complex32]) -> f32 {
@@ -456,6 +469,26 @@ mod tests {
         let out = d.process(&block, 0.0);
         assert_eq!(out.samples.len(), 240);
         assert!(out.samples.iter().any(|x| x.abs() > 0.1));
+    }
+
+    /// A preset that changes only `dc-cut` must update the running
+    /// demodulator's high-pass coefficient instead of waiting for a rebuild.
+    #[test]
+    fn apply_config_updates_dc_cut_in_place() {
+        let mut c = cfg();
+        c.dc_cut = 0.0;
+        let mut d = LinearDemod::new(&c, 0.02);
+        assert_eq!(d.dc_cut_alpha(), 0.0);
+
+        c.dc_cut = 100.0;
+        d.apply_config(&c);
+        let expected = 1.0 - (-2.0 * std::f32::consts::PI * 100.0 / 12000.0).exp();
+        assert!((d.dc_cut_alpha() - expected).abs() < 1e-6);
+
+        // Turning it off disables the high-pass just as loadpreset() would.
+        c.dc_cut = 0.0;
+        d.apply_config(&c);
+        assert_eq!(d.dc_cut_alpha(), 0.0);
     }
 
     #[test]

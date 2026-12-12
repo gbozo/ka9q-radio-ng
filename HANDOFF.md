@@ -124,10 +124,16 @@ spectrum poll destinations, Opus `OUTPUT_SAMPLES`, preset TTL/update,
 `FIRST_LO`, dynamic-channel defaults, RTP re-priming, `GAIN`/AGC semantics,
 Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
 
+Live PRESET reconfiguration is now split explicitly: `preset_needs_restart()`
+rebuilds only for demod/rate/channel/encoding/filter2/decoder changes and the
+structural spectrum geometry (`resolution-bw`, `bin-count`, `crossover`);
+window/shape/overlap/avg, RDS2/TMC keys and tables, `dc-cut`, TTL/update and
+the ordinary gain/squelch/filter fields reach the running demod in place.
+
 Still open: per-channel C `beam` weights on ordinary dual-I/Q channels, full
-RDS2 version-C/extra-stream semantics, live-preset updates for spectrum/RDS
-geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing, and the
-larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
+RDS2 version-C/extra-stream semantics, narrowband spectrum publish cadence,
+TMC EAG/LTN clearing, PRESET-driven Opus encoder/thread-priority changes, and
+the larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
 
 ## Known accepted gaps
 

@@ -8,6 +8,9 @@
 //! the L+R mono component, one for the 19 kHz pilot, one for the 38 kHz L-R
 //! subcarrier, and one for the 57 kHz RDS subcarrier.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use num_complex::Complex32;
 
 use super::rds::{RdsData, RdsDecoder, TmcDatabase};
@@ -86,6 +89,41 @@ impl WfmFilter {
     }
 }
 
+/// Load the optional ISO 14819-2/3 CSV tables, logging (but not failing the
+/// channel) when a configured file cannot be read.
+fn load_tmc_database(cfg: &ChannelConfig) -> Option<Arc<TmcDatabase>> {
+    match (&cfg.tmc_events, &cfg.tmc_locations) {
+        (Some(events), Some(locations)) => match TmcDatabase::load(events, locations) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(e) => {
+                eprintln!(
+                    "wfm: cannot load TMC tables {} / {}: {e}",
+                    events.display(),
+                    locations.display()
+                );
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+/// Build one RDS decoder with the current TMC database, service keys and
+/// tuned frequency.
+fn make_rds_decoder(
+    audio_rate: u32,
+    cfg: &ChannelConfig,
+    tmc_db: Option<&Arc<TmcDatabase>>,
+) -> RdsDecoder {
+    let mut r = RdsDecoder::new(audio_rate as f32);
+    if let Some(db) = tmc_db {
+        r.set_tmc_database(db.clone());
+    }
+    r.set_tuned_frequency_mhz(Some((cfg.freq / 1e6) as f32));
+    r.set_tmc_keys(&cfg.tmc_keys);
+    r
+}
+
 pub struct WfmDemod {
     fs_in: u32,
     audio_rate: u32,
@@ -117,6 +155,13 @@ pub struct WfmDemod {
     rds3: Option<RdsDecoder>,
     rds4_filter: Option<WfmFilter>,
     rds4: Option<RdsDecoder>,
+    /// Paths and loaded tables of the optional external TMC databases.  They
+    /// are compared on each live update so a preset only reloads when the
+    /// configured files actually change.
+    tmc_events: Option<PathBuf>,
+    tmc_locations: Option<PathBuf>,
+    tmc_db: Option<Arc<TmcDatabase>>,
+    tmc_keys: Vec<(u8, u16)>,
     stereo_enable: bool,
     /// Last output channel count, used for squelch-close silence blocks.
     squelch_channels: u8,
@@ -179,29 +224,8 @@ impl WfmDemod {
         // The discriminator output is in cycles/sample, so the audio filters
         // and this gain stay in the same units as wfm.c.
         let output_gain = 2.0 * cfg.headroom * fs_in as f32 / bw;
-        let tmc_db = match (&cfg.tmc_events, &cfg.tmc_locations) {
-            (Some(events), Some(locations)) => match TmcDatabase::load(events, locations) {
-                Ok(db) => Some(std::sync::Arc::new(db)),
-                Err(e) => {
-                    eprintln!(
-                        "wfm: cannot load TMC tables {} / {}: {e}",
-                        events.display(),
-                        locations.display()
-                    );
-                    None
-                }
-            },
-            _ => None,
-        };
-        let make_rds = || {
-            let mut r = RdsDecoder::new(audio as f32);
-            if let Some(db) = &tmc_db {
-                r.set_tmc_database(db.clone());
-            }
-            r.set_tuned_frequency_mhz(Some((cfg.freq / 1e6) as f32));
-            r.set_tmc_keys(&cfg.tmc_keys);
-            r
-        };
+        let tmc_db = load_tmc_database(cfg);
+        let make_rds = || make_rds_decoder(audio_rate, cfg, tmc_db.as_ref());
         let rds = Some(make_rds());
         let rds2 = cfg.rds2.then(|| make_rds());
         let rds3 = cfg.rds2.then(|| make_rds());
@@ -235,6 +259,10 @@ impl WfmDemod {
             rds3,
             rds4_filter,
             rds4,
+            tmc_events: cfg.tmc_events.clone(),
+            tmc_locations: cfg.tmc_locations.clone(),
+            tmc_db,
+            tmc_keys: cfg.tmc_keys.clone(),
             stereo_enable: cfg.channels != 1,
             squelch_channels: if cfg.channels == 1 { 1 } else { 2 },
             stats: DemodStats::default(),
@@ -261,9 +289,10 @@ impl WfmDemod {
         }
     }
 
-    /// Update live parameters in place: squelch, de-emphasis, output gain and
-    /// the filter-bank Kaiser beta.  Channel-count changes still rebuild the
-    /// runtime because they change the payload/encoder layout.
+    /// Update live parameters in place: squelch, de-emphasis, output gain,
+    /// the filter-bank Kaiser beta, RDS2 carriers and the TMC key/table
+    /// configuration.  Channel-count changes still rebuild the runtime
+    /// because they change the payload/encoder layout.
     pub fn apply_config(&mut self, cfg: &ChannelConfig) {
         self.bw = (cfg.high - cfg.low).abs().max(1.0);
         self.output_gain = 2.0 * cfg.headroom * self.fs_in as f32 / self.bw;
@@ -292,6 +321,99 @@ impl WfmDemod {
         {
             f.set_kaiser_beta(cfg.kaiser_beta);
         }
+
+        let db_changed =
+            cfg.tmc_events != self.tmc_events || cfg.tmc_locations != self.tmc_locations;
+        if db_changed {
+            self.tmc_events = cfg.tmc_events.clone();
+            self.tmc_locations = cfg.tmc_locations.clone();
+            self.tmc_db = load_tmc_database(cfg);
+        }
+        if cfg.rds2 && self.rds2.is_none() {
+            self.enable_rds2(cfg);
+        } else if !cfg.rds2 && self.rds2.is_some() {
+            self.disable_rds2();
+        }
+        if db_changed {
+            for r in [
+                &mut self.rds,
+                &mut self.rds2,
+                &mut self.rds3,
+                &mut self.rds4,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                match &self.tmc_db {
+                    Some(db) => r.set_tmc_database(db.clone()),
+                    None => r.clear_tmc_database(),
+                }
+            }
+        }
+        if cfg.tmc_keys != self.tmc_keys {
+            self.tmc_keys = cfg.tmc_keys.clone();
+            for r in [
+                &mut self.rds,
+                &mut self.rds2,
+                &mut self.rds3,
+                &mut self.rds4,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                r.replace_tmc_keys(&cfg.tmc_keys);
+            }
+        }
+    }
+
+    /// Add the three extra RDS2 carriers (66.5, 71.25 and 76 kHz) to a
+    /// running filter bank.  Existing RDS state is left untouched.
+    fn enable_rds2(&mut self, cfg: &ChannelConfig) {
+        let spec = self.composite.spec();
+        let make_filter = |hz: f64| {
+            let mut f = WfmFilter::new(
+                spec,
+                self.audio_len,
+                self.audio_rate as f64,
+                -RDS_BW,
+                RDS_BW,
+                cfg.kaiser_beta,
+                false,
+            );
+            if let Some((shift, fine)) =
+                FilterOutput::compute_tuning(spec.points, self.fs_in as f64, hz)
+            {
+                f.set_tuning(shift, fine);
+            }
+            f
+        };
+        let rds2_filter = make_filter(RDS2_HZ);
+        let rds3_filter = make_filter(RDS2B_HZ);
+        let rds4_filter = make_filter(RDS3_HZ);
+        let db = self.tmc_db.as_ref();
+        let rds2 = make_rds_decoder(self.audio_rate, cfg, db);
+        let rds3 = make_rds_decoder(self.audio_rate, cfg, db);
+        let rds4 = make_rds_decoder(self.audio_rate, cfg, db);
+        self.rds2_filter = Some(rds2_filter);
+        self.rds3_filter = Some(rds3_filter);
+        self.rds4_filter = Some(rds4_filter);
+        self.rds2 = Some(rds2);
+        self.rds3 = Some(rds3);
+        self.rds4 = Some(rds4);
+    }
+
+    fn disable_rds2(&mut self) {
+        self.rds2_filter = None;
+        self.rds3_filter = None;
+        self.rds4_filter = None;
+        self.rds2 = None;
+        self.rds3 = None;
+        self.rds4 = None;
+    }
+
+    /// True when the optional 66.5/71.25/76 kHz carriers are running.
+    pub fn rds2_enabled(&self) -> bool {
+        self.rds2.is_some()
     }
 
     pub fn process(&mut self, baseband: &[Complex32], n0: f32) -> DemodBlock {
@@ -580,6 +702,71 @@ mod tests {
             symbols.push(if raw { -1.0 } else { 1.0 });
         }
         symbols
+    }
+
+    /// A live preset that changes only `rds2`/`tmc-key` must update the
+    /// running filter bank and every RDS decoder, including removing keys
+    /// that the new preset no longer lists.
+    #[test]
+    fn apply_config_toggles_rds2_and_replaces_tmc_keys() {
+        let mut cfg = ChannelConfig {
+            demod: DemodType::Wfm,
+            samprate: 256_000,
+            channels: 2,
+            ..Default::default()
+        };
+        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+        assert!(!d.rds2_enabled());
+        assert!(d.rds2_filter.is_none());
+
+        cfg.rds2 = true;
+        cfg.tmc_keys = vec![(31, 0xf3d5)];
+        d.apply_config(&cfg);
+        assert!(d.rds2_enabled());
+        assert!(d.rds2_filter.is_some() && d.rds3_filter.is_some() && d.rds4_filter.is_some());
+        assert_eq!(d.rds().unwrap().tmc_key(31), Some(0xf3d5));
+        assert_eq!(d.rds2.as_ref().unwrap().tmc_key(31), Some(0xf3d5));
+
+        cfg.rds2 = false;
+        cfg.tmc_keys = vec![(7, 0x1234)];
+        d.apply_config(&cfg);
+        assert!(!d.rds2_enabled());
+        assert!(d.rds2_filter.is_none() && d.rds3_filter.is_none() && d.rds4_filter.is_none());
+        assert_eq!(d.rds().unwrap().tmc_key(31), None);
+        assert_eq!(d.rds().unwrap().tmc_key(7), Some(0x1234));
+    }
+
+    /// Changing the TMC CSV paths reloads the tables and installs/removes them
+    /// on the running decoders.
+    #[test]
+    fn apply_config_reloads_tmc_tables() {
+        let dir = std::env::temp_dir().join(format!("ka9q-wfm-tmc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = dir.join("events.csv");
+        let locations = dir.join("locations.csv");
+        std::fs::write(&events, "5,queue\n").unwrap();
+        std::fs::write(&locations, "10,Main St\n").unwrap();
+
+        let mut cfg = ChannelConfig {
+            demod: DemodType::Wfm,
+            samprate: 256_000,
+            channels: 2,
+            ..Default::default()
+        };
+        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+        assert!(!d.rds().unwrap().has_tmc_database());
+
+        cfg.tmc_events = Some(events);
+        cfg.tmc_locations = Some(locations);
+        d.apply_config(&cfg);
+        assert!(d.rds().unwrap().has_tmc_database());
+
+        cfg.tmc_events = None;
+        cfg.tmc_locations = None;
+        d.apply_config(&cfg);
+        assert!(!d.rds().unwrap().has_tmc_database());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
