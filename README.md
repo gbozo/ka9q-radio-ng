@@ -12,7 +12,7 @@ programs:
 |---------|---------|
 | `radiod` | Multichannel downconverter/demodulator daemon |
 | `control` | Tune/configure channels, interactive and one-shot |
-| `monitor` | Receive/record an audio RTP stream (WAV, stdout, or `--exec` player) |
+| `monitor` | Receive/play an audio RTP stream (PortAudio, WAV, stdout, or `--exec` player) |
 | `pcmrecord` | Record PCM/Opus RTP to WAV, Ogg Opus, raw stdout, or a child process |
 | `pcmcat` | Pipe an RTP PCM stream to stdout or a player |
 | `pcmsend` | Send a WAV file as PCM over RTP |
@@ -68,6 +68,12 @@ and Funcube are supported through SoapySDR when `hardware = soapy`.
 `hardware = beam` combines two coherent IQ files using the same complex
 `a-amp`/`a-phase` and `b-amp`/`b-phase` weights as C; `spur = 14.074m,...`
 enables the input-FFT coherent spur notches.
+
+`monitor` also opens `libportaudio.so.2` at run time, so no PortAudio
+development package is needed to build.  `monitor -L` lists output devices,
+`-R INDEX|NAME` selects one, and the default output device is used when `-R`
+is absent.  If PortAudio or the requested device is unavailable, monitor
+reports the error and falls back to `aplay`, then to a WAV file.
 
 ## Quick start (synthetic front end)
 
@@ -172,8 +178,10 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   the C version.
 * FFT planning is dynamic (`rustfft`), so there is no FFTW wisdom file.  The
   `fft-gen` tool measures the same sizes and writes `fft.log`.
-* Audio playback is delegated to a player (`monitor --exec 'aplay ...'`) or a
-  WAV file instead of linking PortAudio.
+* Audio playback uses PortAudio when `libportaudio.so.2` is available at run
+  time (`monitor -R`, `-L`, `-p`, `-b`), with `monitor --exec 'aplay ...'`,
+  `-P`, stdout or a WAV file as explicit alternatives.  If PortAudio is
+  missing, monitor falls back to `aplay` and then to WAV.
 * Optional RTCP SR/SDES reports and SAP/SDP announcements are available with
   `[global] rtcp = yes` and `[global] sap = yes`.
 * `[global] prio = N` opts into SCHED_FIFO priorities and

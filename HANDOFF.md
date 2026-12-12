@@ -113,7 +113,11 @@ See `PARITY_LOG.md` open items. Highlights:
   live two-front-end combiner.
 - SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.
-- Monitor pipe mixing is packet-arrival driven rather than PortAudio-clocked.
+- Monitor playback now defaults to a runtime `dlopen` PortAudio output; the
+  callback is the clock and pulls mixed S16 samples from a bounded ring
+  (silence on underrun, drop-oldest on overrun).  Per-session wptr-style
+  clock-drift correction is simpler than C's; PortAudio failure falls back to
+  `aplay`, then WAV.
 - Spectrum wideband prefers the raw A/D ring and only reconstructs from
   overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.

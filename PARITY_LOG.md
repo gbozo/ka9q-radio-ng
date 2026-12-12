@@ -128,7 +128,8 @@ Working rules for this pass:
    now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
    mixing, exact payloads and deterministic control selection. Remaining:
    F16 WAV uses C's nonstandard format, locale grouping is approximate, and
-   monitor pipe mixing is packet-arrival driven rather than PortAudio-clocked.
+   the PortAudio clock now drives monitor mixing, but per-session wptr
+   adjustments on long-term clock drift are simpler than C's.
 4. Front-end backends: librtlsdr and SoapySDR only; the per-device native
    drivers and their calibrated gain tables were removed with `serverrs`.
    SoapySDR gain/attenuation now depends on the vendor module, and
@@ -150,11 +151,11 @@ Working rules for this pass:
 9. Convergence audit found no remaining P0/P1 issues.  Residual P2s:
    per-sender receiver payload maps, full RDS databases/rdsd, beam combining,
    SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting,
-   packet-arrival-driven monitor mixing, full in-place command updates, extra
-   status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
-   (monitor option names, pcmrecord short-option meanings, opusd option
-   subset).
-10. Tests: 415 lib tests plus all bin/integration targets pass.
+   per-session clock-drift tracking in monitor, full in-place command
+   updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
+   tool CLI details (monitor option names, pcmrecord short-option meanings,
+   opusd option subset).
+10. Tests: 427 lib tests plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -212,11 +213,16 @@ Remaining accepted gaps:
    stream on retune and falls back to /dev/null after filename failures.
    Remaining Ogg difference is exact comment tag text/numbering.
 6. monitor accepts the C option names for rate/channels/device/playout/gain/
-   config, supports `-P` named-pipe output and `--source` SSM filtering, and
-   paces stdout/exec output by wall clock.  It still has no PortAudio backend
-   (use `-R` with `aplay`, `-P`, or `--exec`).  control/powers/metadump P3 CLI
-   details remain.  C-style rotator `aprs` is now available as `aprs-rotator`;
-   the original `aprs` binary keeps the AFSK decoder role.
+   config and blocksize, supports `-P` named-pipe output and `--source` SSM
+   filtering, and now uses a runtime `dlopen` PortAudio output whose callback
+   is the clock (bounded S16 ring, silence on underrun, drop-oldest overrun).
+   `-L` lists devices, `-R` selects by index/name or the default, and
+   stdout/exec/named-pipe/WAV remain available; PortAudio failure falls back
+   to `aplay` and then WAV.  Remaining difference: C adjusts each session's
+   write pointer on long-term clock drift; this port keeps a simpler
+   per-session queue plus the shared callback-clock ring.  control/powers/
+   metadump P3 CLI details remain.  C-style rotator `aprs` is now available as
+   `aprs-rotator`; the original `aprs` binary keeps the AFSK decoder role.
 7. `cwd` is ported.  `wd-record` is available as a WSPRDaemon option shim over
    `pcmrecord`; its database/sync/notch-only features remain separate work.
    Obsolete `setfilt`, `set_xcvr`, `show-pkt`, `show-sig` are not ported.
