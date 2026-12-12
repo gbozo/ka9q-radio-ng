@@ -510,6 +510,8 @@ struct Session {
     /// DTX/talkspurt gap that the RTP receiver suppresses at a marker bit.
     rtp_end_timestamp: Option<u32>,
     raw_warned: bool,
+    /// Writing to `/dev/null` after a filename/permission failure.
+    null: bool,
     last_active: Instant,
 }
 
@@ -552,6 +554,7 @@ impl Session {
             last_sender_ns: sender_ns,
             rtp_end_timestamp: None,
             raw_warned: false,
+            null: false,
             last_active: Instant::now(),
         }
     }
@@ -648,13 +651,39 @@ impl Session {
             ext,
         );
         if let Some(parent) = final_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("pcmrecord: {}: {e}", parent.display());
+            }
         }
         // pcmrecord.c writes `<name>.tmp` and renames when the file closes, so
         // consumers never see a partially written recording under its final
-        // name.
-        let write_path = PathBuf::from(format!("{}.tmp", final_path.display()));
+        // name.  If that path is unusable, retry unique names and finally
+        // redirect to /dev/null rather than stopping the SSRC.
+        let mut write_path = PathBuf::from(format!("{}.tmp", final_path.display()));
         let _ = std::fs::remove_file(&write_path);
+        let mut null = false;
+        if File::create(&write_path).is_err() {
+            let mut chosen = None;
+            for n in 1..10 {
+                let candidate = PathBuf::from(format!("{}.tmp{}", final_path.display(), n));
+                if File::create(&candidate).is_ok() {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            match chosen {
+                Some(path) => write_path = path,
+                None => {
+                    eprintln!(
+                        "pcmrecord: cannot create {}; writing ssrc {:08x} to /dev/null",
+                        final_path.display(),
+                        self.ssrc
+                    );
+                    write_path = PathBuf::from("/dev/null");
+                    null = true;
+                }
+            }
+        }
         let sink = match self.format {
             RecordFormat::Raw => FileSink::Raw {
                 file: File::create(&write_path)?,
@@ -692,8 +721,13 @@ impl Session {
         } else {
             eprintln!("pcmrecord: writing {}", final_path.display());
         }
-        self.path = final_path;
-        self.tmp_path = Some(write_path);
+        self.path = if null {
+            PathBuf::from("/dev/null")
+        } else {
+            final_path
+        };
+        self.tmp_path = if null { None } else { Some(write_path) };
+        self.null = null;
         self.sink = Some(sink);
         if plan.pad_frames > 0 {
             self.write_leading_silence(plan.pad_frames)?;
@@ -944,6 +978,12 @@ impl Session {
         let Some(sink) = self.sink.take() else {
             return Ok(());
         };
+        if self.null {
+            sink.finish()?;
+            self.seg_frames = 0;
+            self.remaining_frames = None;
+            return Ok(());
+        }
         let path = self.path.clone();
         let tmp = self.tmp_path.take().unwrap_or_else(|| path.clone());
         sink.finish()?;

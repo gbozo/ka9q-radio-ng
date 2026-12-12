@@ -206,9 +206,9 @@ Remaining accepted gaps:
    the remaining receiver gap is stream-specific behaviour that C's monitor
    derives from its PortAudio clock.
 5. pcmrecord splits WAV/Raw at segment budgets, writes C's extended S16
-   `fmt`/`fact` chunks, uses C's EOS silence packet and restarts the Ogg
-   logical stream on retune.  Remaining Ogg difference is exact comment tag
-   text/numbering.
+   `fmt`/`fact` chunks, uses C's EOS silence packet, restarts the Ogg logical
+   stream on retune and falls back to /dev/null after filename failures.
+   Remaining Ogg difference is exact comment tag text/numbering.
 6. monitor accepts the C option names for rate/channels/device/playout/gain/
    config, supports `-P` named-pipe output and `--source` SSM filtering, and
    paces stdout/exec output by wall clock.  It still has no PortAudio backend
