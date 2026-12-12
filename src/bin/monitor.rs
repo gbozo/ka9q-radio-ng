@@ -534,7 +534,10 @@ fn main() {
         let device = audio_device.as_deref().unwrap_or("");
         let pa_playout = if playout_set { playout_ms } else { 100.0 };
         let frames_per_buffer = blocksize.unwrap_or(960);
-        match PortAudioOutput::open(device, rate, channels, frames_per_buffer, pa_playout, 2.0) {
+        // The mixer owns the per-session playout cushion now (C's
+        // `reset_playout()` places each session at `Output_time + playout`).
+        // Do not also prefill the shared ring, or the two cushions stack.
+        match PortAudioOutput::open(device, rate, channels, frames_per_buffer, 0.0, 2.0) {
             Ok(out) => {
                 eprintln!(
                     "monitor: playing through PortAudio device {} ({} Hz, {} ch, {} frame blocks, {:.0} ms playout)",
@@ -580,10 +583,13 @@ fn main() {
     let raw_sink = sink.is_mixed();
     let mut mixer = if raw_sink {
         let mut m = RawMixer::new(rate, channels);
-        // PortAudio is clocked by its callback and the pre-filled S16 ring;
-        // the wall-clock pipe/stdout path keeps its own playout gate.
-        if !portaudio {
-            m.set_playout_ms(playout_ms);
+        // The same playout value is the mixer's per-session cushion on the
+        // PortAudio path and its wall-clock gate for pipes/stdout.  Attach
+        // the callback clock so per-session wptr/qlen corrections track the
+        // sound card rather than packet arrival.
+        m.set_playout_ms(playout_ms);
+        if let Sink::PortAudio(out) = &sink {
+            m.set_output_clock(out.clock());
         }
         Some(m)
     } else {

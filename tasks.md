@@ -1,5 +1,25 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-12 — monitor per-session PortAudio playout clock
+
+Closed the remaining PortAudio parity gap from C `monitor-data.c`:
+
+- `playout` is now the mixer's per-session cushion on the PortAudio path, not
+  a separate ring prefill.  `reset_playout()` puts `wptr` at
+  `playout + Output_time` and materializes that much silence.
+- Timestamp jumps move `wptr` by `jump * DAC_samprate / samprate`: forward
+  jumps insert silence, backward jumps trim the newest queued frames.
+- Markers, first packets, format changes and out-of-order bursts reset the
+  session; `qlen` below 0 or above 1.5 s resets to a fresh cushion.
+- `qlen` subtracts the elapsed portion of the current PortAudio callback, using
+  the same `Output_time`/`Last_callback_time` split as C.
+- Exposed per-session `wptr`, queue/drift frames, resets, early/late counts,
+  inserted/dropped frames, and callback quantum/drift for hardware-free tests.
+- Legacy pipe/stdout/WAV mixing keeps the existing gap padding and 1.5 s
+  oldest-drop bound.  Remaining difference: one shared mixed ring cannot
+  abandon a single session's already-mixed frames on reset the way C's
+  per-session rings can.
+
 ## 2026-12-11 — fresh convergence audit fixes
 
 A new five-way audit compared the port against upstream C `d6fde79d`.  The

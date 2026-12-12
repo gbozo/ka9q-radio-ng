@@ -126,9 +126,14 @@ See `PARITY_LOG.md` open items. Highlights:
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.
 - Monitor playback now defaults to a runtime `dlopen` PortAudio output; the
   callback is the clock and pulls mixed S16 samples from a bounded ring
-  (silence on underrun, drop-oldest on overrun).  Per-session wptr-style
-  clock-drift correction is simpler than C's; PortAudio failure falls back to
-  `aplay`, then WAV.
+  (silence on underrun, drop-oldest on overrun).  Each session tracks C's
+  `wptr`/`qlen` against the callback clock: timestamp jumps insert/trim
+  frames, markers and restarts reset to `playout + Output_time`, and queues
+  outside 0..1.5 s are reset.  Per-session queue, drift, reset,
+  inserted/dropped-frame and callback-clock counters are public for tests.
+  PortAudio failure falls back to `aplay`, then WAV.  Remaining difference is
+  architectural: C has one ring per session, so this port's single mixed ring
+  cannot discard one session's already-mixed frames on reset.
 - Spectrum wideband prefers the raw A/D ring and only reconstructs from
   overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.
