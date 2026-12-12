@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **473 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **480 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -144,9 +144,11 @@ See `PARITY_LOG.md` open items. Highlights:
   the diagnostics, and the per-second stream-skew log follows C.  The
   non-WD `starting offset` xattr remains zero (as in C's WD path); non-`-W`
   recording still delegates to `pcmrecord`.
-- PortAudio now resets on backward RTP timestamps and bounds per-session
-  queues at C's 1.5 s, but does not replicate C's exact per-session `wptr`
-  callback-time correction.
+- PortAudio now carries C's per-session `wptr`/`qlen` correction against the
+  callback clock, including timestamp-jump trim/silence, marker/restart
+  resets and 0..1.5 s bounds.  The residual difference is architectural: one
+  shared mixed ring cannot discard one session's already-mixed frames on a
+  reset the way C's per-session rings can.
 
 ## External-tooling caveat
 
