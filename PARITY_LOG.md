@@ -196,10 +196,11 @@ Remaining accepted gaps:
 2. Two-file `hardware = beam` combining and configurable coherent spur
    notches are in.  A true raw-A/D sample ring is still not retained; wideband
    history is reconstructed from overlap-save blocks.
-3. Native HackRF (`libhackrf`), Airspy (`libairspy`, INT16 IQ) and Airspy HF+
-   (`libairspyhf`) are wired ahead of Soapy with C gain-stage/AGC/bias/
-   converter semantics.  SDRplay/HydraSDR/RX-888/etc. still use Soapy vendor
-   modules and do not have native software AGC or `isreal`/bits overrides.
+3. Native HackRF (`libhackrf`), Airspy (`libairspy`, INT16 IQ), Airspy HF+
+   (`libairspyhf`) and BladeRF (`libbladeRF`) are wired ahead of Soapy with
+   C gain-stage/AGC/bias/converter semantics.  SDRplay/HydraSDR/RX-888/etc.
+   still use Soapy vendor modules and do not have native software AGC or
+   `isreal`/bits overrides.
 4. RTP reordering is now bounded per SSRC (80 ms hold, 64-packet window);
    the remaining receiver gap is stream-specific behaviour that C's monitor
    derives from its PortAudio clock.

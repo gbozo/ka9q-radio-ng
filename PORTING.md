@@ -40,8 +40,9 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `hackrf.c` | `src/frontend/hackrf.rs` (runtime `libhackrf`; Soapy fallback) |
 | `airspy.c` | `src/frontend/airspy.rs` (runtime `libairspy` INT16 IQ; Soapy fallback) |
 | `airspyhf.c` | `src/frontend/airspyhf.rs` (runtime `libairspyhf` complex float; Soapy fallback) |
+| `bladerf.c` | `src/frontend/bladerf.rs` (runtime `libbladeRF` synchronous SC16_Q11; Soapy fallback) |
 | `soapy.c` | `src/frontend/soapy.rs` (runtime `dlopen`) |
-| `hydrasdr.c`, `bladerf.c`, `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
+| `hydrasdr.c`, `fobos.c`, `lime.c`, `pluto.c`, `sdrplay.c`, `rx888.c`, `funcube.c`, `elad.c` | SoapySDR via `src/frontend/soapy.rs` (runtime `dlopen`); use `hardware = soapy` or one of the driver names |
 | two-input beam (C `filter.c` weights) | `src/frontend/beam.rs` (`hardware = beam`, two IQ/WAV files) |
 
 ## User programs
@@ -100,9 +101,10 @@ Everything on the wire is intentionally compatible:
    `SPECT2_DEMOD` read the shared front-end FFT directly (`SpectrumDemod::
    process_input`) and report a full-span bin vector.
 3. **Vendor drivers.**  RTL-SDR uses `librtlsdr`; HackRF uses `libhackrf`;
-   Airspy uses `libairspy` (INT16 IQ); Airspy HF+ uses `libairspyhf`.  HydraSDR, ELAD, RX-888,
-   Pluto, SDRplay, Lime, Fobos, BladeRF and Funcube use SoapySDR via
-   `dlopen`.  The vendored `serverrs` native drivers have been removed.
+   Airspy uses `libairspy` (INT16 IQ); Airspy HF+ uses `libairspyhf`;
+   BladeRF uses `libbladeRF`.  HydraSDR, ELAD, RX-888, Pluto, SDRplay,
+   Lime, Fobos and Funcube use SoapySDR via `dlopen`.  The vendored
+   `serverrs` native drivers have been removed.
    Coherent spur notches are applied in the shared input FFT; two-file beam
    combining lives in `src/frontend/beam.rs`.
 4. **Aux decoders.**  APRS/AX.25 and Bell 202 AFSK are native (`ax25.rs`,

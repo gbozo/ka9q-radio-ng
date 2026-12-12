@@ -7,6 +7,7 @@
 pub mod airspy;
 pub mod airspyhf;
 pub mod beam;
+pub mod bladerf;
 pub mod file;
 pub mod hackrf;
 pub mod librtlsdr;
@@ -782,6 +783,13 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
+        "bladerf" => match bladerf::BladeRfSource::open(cfg) {
+            Ok(source) => Ok(Box::new(source)),
+            Err(e) => {
+                eprintln!("bladerf: native driver unavailable ({e}); falling back to SoapySDR");
+                Ok(Box::new(soapy::SoapySource::open(cfg)?))
+            }
+        },
         "hackrf" => match hackrf::HackRfSource::open(cfg) {
             Ok(source) => Ok(Box::new(source)),
             Err(e) => {
@@ -789,8 +797,8 @@ pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
                 Ok(Box::new(soapy::SoapySource::open(cfg)?))
             }
         },
-        "soapy" | "bladerf" | "funcube" | "hydrasdr" | "elad" | "rx888" | "pluto" | "sdrplay"
-        | "lime" | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
+        "soapy" | "funcube" | "hydrasdr" | "elad" | "rx888" | "pluto" | "sdrplay" | "lime"
+        | "fobos" => Ok(Box::new(soapy::SoapySource::open(cfg)?)),
         other => Err(Error::config(format!(
             "unknown hardware '{other}' (use sig_gen, file, rtl_tcp, rtlsdr or soapy)"
         ))),
