@@ -1,29 +1,36 @@
-//! `monitor` — receive and record an audio RTP stream.
+//! `monitor` — receive and play/record an audio RTP stream.
 //!
-//! The C version plays audio through PortAudio.  This port records to a WAV
-//! file, writes decoded PCM to stdout, or pipes decoded PCM into a player
-//! process (`--exec 'aplay -f S16_LE -r 48000 -c 2'`), which keeps the build
-//! free of audio-backend dependencies.
+//! Like the C version, the default output is the local sound card through
+//! PortAudio.  PortAudio is loaded at run time with `dlopen`, so the build has
+//! no audio-backend dependency: if `libportaudio` or a usable output device is
+//! absent, `monitor` reports the error and falls back to `aplay`, then to a
+//! WAV file.  `--stdout`, `--exec` and `-P` keep the explicit stream outputs.
 //!
-//! `--stdout` and `--exec` emit **decoded 16-bit little-endian PCM** at the
-//! configured `--rate`/`--channels` (default 48000 Hz stereo), the same
-//! format C `monitor`'s `-P pipe` output uses.  Every active session is
-//! resampled to that format and summed, like C's PortAudio/pipe mixer; an
-//! SSRC selected with `--ssrc` alone is mixed.  The WAV path instead records
-//! one latched session at its native rate/channel count (and starts a new
-//! numbered file if the sender restarts with different parameters).
+//! The PortAudio callback is the output clock.  It pulls mixed S16 samples
+//! from a bounded lock-free ring, inserts silence on underrun and drops the
+//! oldest samples on overrun.  The receive loop resamples every accepted
+//! session to the configured output rate/channels, sums them, and feeds the
+//! ring; `-p/--playout` sets the initial cushion before the stream starts.
+//!
+//! `--stdout`, `--exec`, `-P` and the `aplay` fallback emit **decoded 16-bit
+//! little-endian PCM** at the configured `--rate`/`--channels` (default
+//! 48000 Hz stereo), the same format C `monitor`'s `-P pipe` output uses.
+//! An SSRC selected with `--ssrc` alone is mixed.  The WAV path (`-o`) instead
+//! records one latched session at its native rate/channel count and starts a
+//! new numbered file if the sender restarts with different parameters.
 
-use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ka9q_radio::audio::{LinearResampler, WavWriter};
+use ka9q_radio::audio::WavWriter;
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
+use ka9q_radio::mixer::RawMixer;
+use ka9q_radio::netaudio::{gap_silence, AudioStream, MAX_GAP_FRAMES};
+use ka9q_radio::portaudio::{self, PlaybackStats, PortAudioOutput};
 use ka9q_radio::util::{f32_to_i16_sat, install_shutdown_handlers, shutdown_requested};
 
 enum Sink {
@@ -42,6 +49,9 @@ enum Sink {
     RawStdout,
     RawFile(std::fs::File),
     Pipe(std::process::Child),
+    /// Local sound card through PortAudio.  Samples are mixed f32; the backend
+    /// converts to S16 and the callback clocks playback.
+    PortAudio(PortAudioOutput),
 }
 
 impl Sink {
@@ -103,6 +113,32 @@ impl Sink {
                     Ok(())
                 }
             }
+            Sink::PortAudio(out) => out
+                .push_f32(samples, 1.0)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string())),
+        }
+    }
+
+    /// Service a backend that has its own clock (PortAudio start after
+    /// prefill).  A no-op for the pipe/stdout/WAV sinks.
+    fn service(&mut self) -> io::Result<()> {
+        if let Sink::PortAudio(out) = self {
+            out.start_if_ready()
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// True when this sink consumes the mixed, resampled stream rather than
+    /// a single latched session (WAV).
+    fn is_mixed(&self) -> bool {
+        !matches!(self, Sink::Wav { .. })
+    }
+
+    fn audio_stats(&self) -> Option<PlaybackStats> {
+        match self {
+            Sink::PortAudio(out) => Some(out.stats()),
+            _ => None,
         }
     }
 
@@ -119,128 +155,11 @@ impl Sink {
                 let _ = c.wait();
                 Ok(())
             }
-        }
-    }
-}
-
-/// Per-session state for the raw (stdout/exec) mixer.
-struct MixSession {
-    in_rate: u32,
-    in_ch: u8,
-    resampler: LinearResampler,
-    /// Interleaved samples already converted to the output rate/channels.
-    pending: VecDeque<f32>,
-    last_seen: Instant,
-}
-
-/// Resamples every accepted session to the configured raw output format and
-/// sums them, mirroring C `monitor`'s PortAudio/pipe mixer.  The sink expects
-/// interleaved S16LE at `rate`/`channels`.
-struct RawMixer {
-    rate: u32,
-    channels: usize,
-    /// Minimum frames buffered before mixing, from C `-p/--playout`.
-    playout_frames: usize,
-    sessions: HashMap<u32, MixSession>,
-}
-
-impl RawMixer {
-    fn new(rate: u32, channels: u8) -> Self {
-        Self {
-            rate: rate.max(1),
-            channels: channels.max(1) as usize,
-            playout_frames: 0,
-            sessions: HashMap::new(),
-        }
-    }
-
-    fn set_playout_ms(&mut self, ms: f64) {
-        self.playout_frames = if ms > 0.0 {
-            (ms / 1000.0 * self.rate as f64).round() as usize * self.channels
-        } else {
-            0
-        };
-    }
-
-    /// Convert one packet to the output format, add any lost-frame silence
-    /// and return the frames that every queued session can provide now.
-    fn push(&mut self, pkt: &AudioPacket) -> Vec<f32> {
-        let out_rate = self.rate;
-        let out_ch = self.channels;
-        let in_rate = pkt.rate.max(1);
-        let in_ch = pkt.channels.max(1);
-        let entry = self.sessions.entry(pkt.ssrc).or_insert_with(|| MixSession {
-            in_rate,
-            in_ch,
-            resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
-            pending: VecDeque::new(),
-            last_seen: Instant::now(),
-        });
-        if entry.in_rate != in_rate || entry.in_ch != in_ch {
-            // Sender restarted with a different format: start clean so the
-            // old rate's samples are not replayed at the new one.
-            *entry = MixSession {
-                in_rate,
-                in_ch,
-                resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
-                pending: VecDeque::new(),
-                last_seen: Instant::now(),
-            };
-        }
-        entry.last_seen = Instant::now();
-        if pkt.gap_samples > 0 {
-            let frames = (pkt.gap_samples.min(MAX_GAP_FRAMES) as f64 * out_rate as f64
-                / in_rate as f64)
-                .round() as usize;
-            entry
-                .pending
-                .extend(std::iter::repeat(0.0).take(frames * out_ch));
-        }
-        for s in entry.resampler.process(&pkt.samples) {
-            entry.pending.push_back(s);
-        }
-        // Bound latency if a session somehow runs far ahead of the others.
-        let cap = 2 * out_rate as usize * out_ch;
-        while entry.pending.len() > cap {
-            entry.pending.pop_front();
-        }
-        self.mix_available()
-    }
-
-    /// Pop the frames every queued session can provide and sum them.
-    fn mix_available(&mut self) -> Vec<f32> {
-        let out_ch = self.channels;
-        let frames = self
-            .sessions
-            .values()
-            .filter(|s| s.pending.len() >= out_ch)
-            .map(|s| s.pending.len() / out_ch)
-            .min()
-            .unwrap_or(0);
-        let need = (self.playout_frames / out_ch).max(1);
-        if frames < need {
-            return Vec::new();
-        }
-        let samples = frames * out_ch;
-        let mut mixed = vec![0.0f32; samples];
-        for session in self.sessions.values_mut() {
-            let take = samples.min(session.pending.len());
-            for (dst, src) in mixed.iter_mut().zip(session.pending.iter()).take(take) {
-                *dst += *src;
-            }
-            session.pending.drain(..take);
-            // A partial frame (should not happen) can never be played and
-            // would otherwise pin the mix to zero frames forever.
-            if session.pending.len() < out_ch {
-                session.pending.clear();
+            Sink::PortAudio(mut out) => {
+                out.stop();
+                Ok(())
             }
         }
-        // Forget sessions that have been quiet for a while so a transient
-        // stream cannot pin memory or the mix forever.
-        let now = Instant::now();
-        self.sessions
-            .retain(|_, s| now.duration_since(s.last_seen) < Duration::from_secs(10));
-        mixed
     }
 }
 
@@ -267,6 +186,44 @@ fn pcm16le(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Start a shell command with its stdin connected, as C's `--exec` does.
+fn spawn_exec(cmd: &str) -> Option<Sink> {
+    match Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => Some(Sink::Pipe(c)),
+        Err(e) => {
+            eprintln!("monitor: cannot start {cmd}: {e}");
+            None
+        }
+    }
+}
+
+/// The `aplay` fallback used when PortAudio is unavailable.  Spawning
+/// directly (rather than through a shell) makes a missing `aplay` an
+/// immediate, clear error.
+fn spawn_aplay(device: Option<&str>, rate: u32, channels: u8) -> Option<Sink> {
+    let mut command = Command::new("aplay");
+    command
+        .arg("-q")
+        .args(["-f", "S16_LE", "-r", &rate.to_string()])
+        .args(["-c", &channels.to_string(), "-t", "raw"])
+        .stdin(Stdio::piped());
+    if let Some(device) = device.filter(|d| !d.is_empty()) {
+        command.args(["-D", device]);
+    }
+    match command.spawn() {
+        Ok(c) => Some(Sink::Pipe(c)),
+        Err(e) => {
+            eprintln!("monitor: cannot start aplay: {e}");
+            None
+        }
+    }
+}
+
 fn usage() {
     eprintln!(
         "monitor {}\n\
@@ -277,16 +234,26 @@ fn usage() {
            --ssrc HEX             select one stream SSRC (default: latch first)\n\
            -c, --channel NAME     config section to read data= from\n\
            --iface IFACE          network interface\n\
-           --rate HZ              raw output rate (default 48000)\n\
-           --channels N           raw output channels (default 2)\n\
-           -o, --output FILE      WAV output file (default monitor-PID.wav)\n\
+           --rate HZ              output rate (default 48000)\n\
+           --channels N           output channels, 1 or 2 (default 2)\n\
+           -o, --output FILE      record one session to a WAV file\n\
            --stdout               write decoded S16LE PCM at --rate/--channels\n\
            --exec CMD             pipe decoded S16LE PCM at --rate/--channels\n\
            -P, --pipe FILE        write decoded S16LE PCM to a named pipe\n\
+           -R, --device DEVICE    PortAudio output device (index or exact name;\n\
+                                  empty/default = system default output)\n\
+           -L, --list-audio       list PortAudio output devices and exit\n\
+           -p, --playout MS       playout cushion before PortAudio starts (default 100)\n\
+           -b, --blocksize N      PortAudio callback frames per buffer (default 960;\n\
+                                  0 lets PortAudio choose)\n\
+           -g, --gain DB          output gain in dB\n\
            --source ADDR          accept only this source IP\n\
            --duration SEC         stop after this many seconds\n\
            --packets N            stop after N packets\n\
-           --show-status          print periodic stream status\n",
+           --show-status          print periodic stream status\n\
+         \n\
+         With no output option, monitor plays through PortAudio and falls back to\n\
+         aplay, then to monitor-PID.wav, if PortAudio is unavailable.\n",
         ka9q_radio::VERSION
     );
 }
@@ -308,9 +275,15 @@ fn main() {
     let mut ssrc_filter: Option<u32> = None;
     let mut gain = 1.0f32;
     let mut playout_ms = 0.0f64;
+    let mut playout_set = false;
+    let mut blocksize: Option<u32> = None;
     let mut audio_device: Option<String> = None;
     let mut pipe: Option<String> = None;
     let mut source_ip: Option<std::net::IpAddr> = None;
+    let mut list_audio = false;
+    let mut rate_set = false;
+    let mut channels_set = false;
+    let mut gain_set = false;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -344,14 +317,26 @@ fn main() {
                 // C's -c takes the channel count; keep the port's section
                 // spelling for non-numeric values.
                 match v.parse::<u8>() {
-                    Ok(1) => channels = 1,
-                    Ok(_) => channels = 2,
+                    Ok(1) => {
+                        channels = 1;
+                        channels_set = true;
+                    }
+                    Ok(_) => {
+                        channels = 2;
+                        channels_set = true;
+                    }
                     Err(_) => section = Some(v),
                 }
             }
             "--iface" => iface = Some(need(&mut it)),
-            "--rate" => rate = need(&mut it).parse().unwrap_or(rate),
-            "--channels" => channels = need(&mut it).parse().unwrap_or(channels),
+            "--rate" => {
+                rate = need(&mut it).parse().unwrap_or(rate);
+                rate_set = true;
+            }
+            "--channels" => {
+                channels = need(&mut it).parse().unwrap_or(channels);
+                channels_set = true;
+            }
             "-o" | "--output" => output = Some(PathBuf::from(need(&mut it))),
             "--stdout" => stdout = true,
             "--exec" => exec = Some(need(&mut it)),
@@ -362,22 +347,25 @@ fn main() {
             "-g" | "--gain" => {
                 let db = need(&mut it).parse::<f32>().unwrap_or(0.0);
                 gain = 10f32.powf(db / 20.0);
+                gain_set = true;
             }
-            "-p" | "--playout" => playout_ms = need(&mut it).parse::<f64>().unwrap_or(0.0),
-            "-r" | "--samprate" => rate = need(&mut it).parse().unwrap_or(rate),
+            "-p" | "--playout" => {
+                playout_ms = need(&mut it).parse::<f64>().unwrap_or(0.0);
+                playout_set = true;
+            }
+            "-r" | "--samprate" => {
+                rate = need(&mut it).parse().unwrap_or(rate);
+                rate_set = true;
+            }
             "-u" | "--update" => show_status = true,
             "-q" | "--quiet" => show_status = false,
             "-v" | "--verbose" => show_status = true,
             "-R" | "--device" => audio_device = Some(need(&mut it)),
-            "-L" | "--list-audio" => {
-                eprintln!("monitor: no built-in audio backend; use -R DEVICE (aplay) or --exec");
-                exit(0);
-            }
-            // Accepted for C compatibility; raw playback has no analog gain
-            // stage or block-size control in this port.
+            "-L" | "--list-audio" => list_audio = true,
+            // Accepted for C compatibility; there is no interactive display.
             "-S" | "--autosort" | "-n" | "--notch" => {}
             "-b" | "--blocksize" => {
-                let _ = need(&mut it);
+                blocksize = need(&mut it).parse::<u32>().ok();
             }
             "-C" | "--center" => {}
             "-P" | "--pipe" => pipe = Some(need(&mut it)),
@@ -415,19 +403,73 @@ fn main() {
                     data = Some(v.to_string());
                 }
             }
+            // C monitor reads the [audio] section before command-line
+            // overrides.  Only fill values the command line did not set.
+            if audio_device.is_none() {
+                if let Some(v) = d.get("audio", "device") {
+                    audio_device = Some(v.to_string());
+                }
+            }
+            if !rate_set {
+                rate = d
+                    .get_int("audio", "samprate", rate as i64)
+                    .clamp(1, u32::MAX as i64) as u32;
+            }
+            if !channels_set {
+                channels = d
+                    .get_int("audio", "channels", channels as i64)
+                    .clamp(1, u8::MAX as i64) as u8;
+            }
+            if !playout_set {
+                let v = d.get_float("audio", "playout", 0.0);
+                if v > 0.0 {
+                    playout_ms = v as f64;
+                    playout_set = true;
+                }
+            }
+            if blocksize.is_none() {
+                let v = d.get_int("audio", "blocksize", 0);
+                if v > 0 {
+                    blocksize = Some(v as u32);
+                }
+            }
+            if !gain_set {
+                if let Some(v) = d.get("audio", "gain") {
+                    if let Ok(db) = v.trim().parse::<f32>() {
+                        gain = 10f32.powf(db / 20.0);
+                    }
+                }
+            }
         }
     }
-    if exec.is_none() && !stdout {
-        if let Some(device) = &audio_device {
-            let dev = if device.is_empty() {
-                String::new()
-            } else {
-                format!("-D {device}")
-            };
-            exec = Some(format!(
-                "aplay -q {dev} -f S16_LE -r {rate} -c {channels} -t raw"
-            ));
+
+    if list_audio {
+        match portaudio::list_output_devices() {
+            Ok((devices, default)) => {
+                println!("Audio devices:");
+                for device in devices {
+                    let marker = if Some(device.index) == default {
+                        " (default)"
+                    } else {
+                        ""
+                    };
+                    println!("{}: {}{}", device.index, device.name, marker);
+                }
+                exit(0);
+            }
+            Err(e) => {
+                eprintln!("monitor: {e}");
+                exit(1);
+            }
         }
+    }
+
+    if channels != 1 && channels != 2 {
+        eprintln!("monitor: channels = {channels} invalid; defaulting to 2");
+        channels = 2;
+    }
+    if rate == 0 {
+        rate = 48_000;
     }
     let status_dest = status
         .as_deref()
@@ -466,19 +508,7 @@ fn main() {
     let mut sink = if stdout {
         Sink::RawStdout
     } else if let Some(cmd) = &exec {
-        // Use a shell so quoted arguments work (C's popen path).
-        match Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .stdin(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => Sink::Pipe(c),
-            Err(e) => {
-                eprintln!("monitor: cannot start {cmd}: {e}");
-                exit(1);
-            }
-        }
+        spawn_exec(cmd).unwrap_or_else(|| exit(1))
     } else if let Some(path) = &pipe {
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -499,14 +529,44 @@ fn main() {
             index: 1,
         }
     } else {
-        let path = PathBuf::from(format!("monitor-{}.wav", std::process::id()));
-        Sink::Wav {
-            base: path.clone(),
-            path,
-            writer: None,
-            rate: 0,
-            channels: 0,
-            index: 1,
+        // No explicit output: use the sound card like C monitor, with the
+        // existing aplay and WAV paths as fallbacks.
+        let device = audio_device.as_deref().unwrap_or("");
+        let pa_playout = if playout_set { playout_ms } else { 100.0 };
+        let frames_per_buffer = blocksize.unwrap_or(960);
+        match PortAudioOutput::open(device, rate, channels, frames_per_buffer, pa_playout, 2.0) {
+            Ok(out) => {
+                eprintln!(
+                    "monitor: playing through PortAudio device {} ({} Hz, {} ch, {} frame blocks, {:.0} ms playout)",
+                    out.device(),
+                    out.rate(),
+                    out.channels(),
+                    frames_per_buffer,
+                    pa_playout
+                );
+                Sink::PortAudio(out)
+            }
+            Err(e) => {
+                eprintln!("monitor: PortAudio unavailable: {e}");
+                if let Some(aplay) = spawn_aplay(audio_device.as_deref(), rate, channels) {
+                    eprintln!("monitor: falling back to aplay");
+                    aplay
+                } else {
+                    let path = PathBuf::from(format!("monitor-{}.wav", std::process::id()));
+                    eprintln!(
+                        "monitor: no audio backend available; recording to {}",
+                        path.display()
+                    );
+                    Sink::Wav {
+                        base: path.clone(),
+                        path,
+                        writer: None,
+                        rate: 0,
+                        channels: 0,
+                        index: 1,
+                    }
+                }
+            }
         }
     };
 
@@ -516,10 +576,15 @@ fn main() {
     let mut bytes = 0u64;
     let mut latched: Option<u32> = None;
     let mut announced = false;
-    let raw_sink = stdout || exec.is_some() || pipe.is_some();
+    let portaudio = matches!(sink, Sink::PortAudio(_));
+    let raw_sink = sink.is_mixed();
     let mut mixer = if raw_sink {
         let mut m = RawMixer::new(rate, channels);
-        m.set_playout_ms(playout_ms);
+        // PortAudio is clocked by its callback and the pre-filled S16 ring;
+        // the wall-clock pipe/stdout path keeps its own playout gate.
+        if !portaudio {
+            m.set_playout_ms(playout_ms);
+        }
         Some(m)
     } else {
         None
@@ -548,17 +613,18 @@ fn main() {
                     // session at the configured DAC rate/channels.
                     if !announced {
                         announced = true;
+                        let target = if stdout {
+                            "stdout"
+                        } else if exec.is_some() {
+                            "the exec pipe"
+                        } else if pipe.is_some() {
+                            "the named pipe"
+                        } else {
+                            "PortAudio"
+                        };
                         eprintln!(
-                            "monitor: writing decoded S16LE PCM ({} Hz, {} ch) to {}",
-                            rate,
-                            channels,
-                            if stdout {
-                                "stdout"
-                            } else if exec.is_some() {
-                                "the exec pipe"
-                            } else {
-                                "the named pipe"
-                            }
+                            "monitor: mixing decoded audio ({} Hz, {} ch) into {}",
+                            rate, channels, target
                         );
                     }
                     packets += 1;
@@ -570,16 +636,18 @@ fn main() {
                         }
                     }
                     if !mixed.is_empty() {
-                        // Clock the raw/exec output like C's PortAudio
-                        // callback instead of dumping bursts as packets
-                        // arrive.
-                        paced_frames += (mixed.len() / channels.max(1) as usize) as u64;
-                        let due = paced_start
-                            + Duration::from_nanos(
-                                paced_frames * 1_000_000_000 / rate.max(1) as u64,
-                            );
-                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                            std::thread::sleep(wait);
+                        if !portaudio {
+                            // Clock the raw/exec output like C's PortAudio
+                            // callback instead of dumping bursts as packets
+                            // arrive.  PortAudio has its own callback clock.
+                            paced_frames += (mixed.len() / channels.max(1) as usize) as u64;
+                            let due = paced_start
+                                + Duration::from_nanos(
+                                    paced_frames * 1_000_000_000 / rate.max(1) as u64,
+                                );
+                            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                                std::thread::sleep(wait);
+                            }
                         }
                         if sink.write(&mixed, rate, channels).is_err() {
                             break;
@@ -631,6 +699,12 @@ fn main() {
                 break;
             }
         }
+        // Start PortAudio once enough audio is buffered, even when packets
+        // arrive slowly; a no-op for the pipe/stdout/WAV sinks.
+        if let Err(e) = sink.service() {
+            eprintln!("monitor: {e}");
+            break;
+        }
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
             if packets > 0 {
@@ -642,9 +716,29 @@ fn main() {
                     stream.ssrc
                 );
             }
+            if let Some(stats) = sink.audio_stats() {
+                eprintln!(
+                    "monitor: audio {}: {} frames played, {} callbacks, {:.0} ms buffered, {} underruns ({} frames), {} overruns ({} samples dropped)",
+                    stats.device,
+                    stats.frames_played,
+                    stats.callbacks,
+                    stats.buffered_frames as f64 * 1000.0 / stats.rate.max(1) as f64,
+                    stats.underruns,
+                    stats.underflow_frames,
+                    stats.overruns,
+                    stats.dropped_samples
+                );
+            }
         }
     }
+    let final_stats = sink.audio_stats();
     let _ = sink.finish();
+    if let Some(stats) = final_stats {
+        eprintln!(
+            "monitor: audio {}: {} frames played, {} callbacks, {} underruns, {} overruns",
+            stats.device, stats.frames_played, stats.callbacks, stats.underruns, stats.overruns
+        );
+    }
     eprintln!(
         "monitor: {} packets, {} bytes, {:.1} s",
         packets,
@@ -719,80 +813,5 @@ mod tests {
         assert_eq!(next.channels, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn raw_packet(ssrc: u32, rate: u32, channels: u8, frames: usize, value: f32) -> AudioPacket {
-        AudioPacket {
-            source: "127.0.0.1:5004".parse().unwrap(),
-            ssrc,
-            payload_type: 113,
-            sequence: 1,
-            timestamp: 0,
-            marker: false,
-            rate,
-            channels,
-            encoding: ka9q_radio::rtp::Encoding::S16Be,
-            samples: vec![value; frames * channels as usize],
-            payload_len: frames * channels as usize * 2,
-            payload: Vec::new(),
-            gap_samples: 0,
-            marker_gap: 0,
-        }
-    }
-
-    #[test]
-    fn raw_mixer_resamples_and_converts_channels() {
-        // 20 ms of 24 kHz mono into a 48 kHz stereo pipe: 960 output frames
-        // and each mono sample duplicated into both channels.
-        let mut m = RawMixer::new(48_000, 2);
-        let out = m.push(&raw_packet(1, 24_000, 1, 480, 0.25));
-        assert_eq!(out.len(), 960 * 2);
-        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-6));
-        // 48 kHz stereo input passes through unchanged.
-        let mut m = RawMixer::new(48_000, 2);
-        let out = m.push(&raw_packet(1, 48_000, 2, 960, -0.5));
-        assert_eq!(out.len(), 960 * 2);
-        assert!(out.iter().all(|s| (*s + 0.5).abs() < 1e-6));
-        // A mono pipe averages the two input channels.
-        let mut m = RawMixer::new(24_000, 1);
-        let out = m.push(&raw_packet(1, 48_000, 2, 960, 0.5));
-        assert_eq!(out.len(), 480);
-    }
-
-    #[test]
-    fn raw_mixer_sums_sessions() {
-        let mut m = RawMixer::new(48_000, 2);
-        for ssrc in [0x11, 0x22] {
-            m.sessions.insert(
-                ssrc,
-                MixSession {
-                    in_rate: 48_000,
-                    in_ch: 2,
-                    resampler: LinearResampler::new(48_000, 48_000, 2, 2),
-                    pending: VecDeque::from(vec![0.25f32; 16]),
-                    last_seen: Instant::now(),
-                },
-            );
-        }
-        let out = m.mix_available();
-        assert_eq!(out.len(), 16);
-        assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6));
-    }
-
-    #[test]
-    fn raw_mixer_pads_only_the_missing_frames() {
-        let mut m = RawMixer::new(48_000, 1);
-        let mut p = raw_packet(1, 24_000, 1, 480, 0.0);
-        p.gap_samples = 240; // 10 ms at 24 kHz -> 480 frames at 48 kHz
-        let out = m.push(&p);
-        // 480 silence frames + 480 input frames resampled to 960 at 48 kHz.
-        assert_eq!(out.len(), 480 + 960);
-        assert!(out.iter().all(|s| *s == 0.0));
-        // Bogus multi-second jumps are capped like the other tools.
-        let mut m = RawMixer::new(48_000, 1);
-        let mut p = raw_packet(1, 48_000, 1, 1, 0.0);
-        p.gap_samples = u32::MAX;
-        let out = m.push(&p);
-        assert_eq!(out.len(), MAX_GAP_FRAMES as usize + 1);
     }
 }

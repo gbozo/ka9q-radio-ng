@@ -27,6 +27,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `multicast.c` | `src/multicast.rs` | SO_REUSEADDR/PORT, TTL, TOS, SSM |
 | `rtp.c`, `rtp.h` | `src/rtp.rs` | Payload table, headers, RTCP, μ-law/A-law, Opus rates |
 | `audio.c` | `src/audio.rs`, `src/netaudio.rs` | PCM/Opus formatting, stream reception |
+| `monitor.c`, `monitor-data.c` | `src/bin/monitor.rs`, `src/mixer.rs`, `src/portaudio.rs` | RTP mixing, per-session playout, runtime PortAudio callback clock |
 | `opusd.c` | `src/bin/opusd.rs` | PCM → Opus transcoder |
 
 ## Front ends
@@ -51,7 +52,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | C program | Rust | Status |
 |-----------|------|--------|
 | `control` | `src/bin/control.rs` | Tune, mode, filters, squelch, gain, encoding, interactive mode |
-| `monitor` | `src/bin/monitor.rs` | WAV/stdout/`--exec` player |
+| `monitor` | `src/bin/monitor.rs` | PortAudio (runtime `dlopen`), WAV/stdout/`--exec`; device list/selection, playout/block size |
 | `pcmrecord` | `src/bin/pcmrecord.rs` | WAV/Ogg Opus/stdout/exec |
 | `pcmcat` | `src/bin/pcmcat.rs` | stdout/exec |
 | `pcmsend` | `src/bin/pcmsend.rs` | WAV → RTP |
