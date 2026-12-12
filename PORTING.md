@@ -52,14 +52,14 @@ tracks where each subsystem lives in the Rust port and what remains.
 | C program | Rust | Status |
 |-----------|------|--------|
 | `control` | `src/bin/control.rs` | Tune, mode, filters, squelch, gain, encoding, interactive mode |
-| `monitor` | `src/bin/monitor.rs` | PortAudio (runtime `dlopen`), WAV/stdout/`--exec`; device list/selection, playout/block size |
-| `pcmrecord` | `src/bin/pcmrecord.rs` | WAV/Ogg Opus/stdout/exec |
+| `monitor` | `src/bin/monitor.rs` | PortAudio (runtime `dlopen`), WAV/stdout/`--exec`; device list/selection, playout/block size; repeated/positional input groups are parsed but only the first is played |
+| `pcmrecord` | `src/bin/pcmrecord.rs` | WAV/Ogg Opus/stdout/exec; `--one-shot` internal one-file length limit |
 | `pcmcat` | `src/bin/pcmcat.rs` | stdout/exec |
-| `pcmsend` | `src/bin/pcmsend.rs` | WAV → RTP |
-| `opussend` | `src/bin/opussend.rs` | WAV → Opus RTP |
+| `pcmsend` | `src/bin/pcmsend.rs` | WAV → RTP and C live mode (`-I/-R/-L/-p/-T`) through runtime PortAudio input or `arecord`/`parecord` |
+| `opussend` | `src/bin/opussend.rs` | WAV → Opus RTP and C live mode (`-I/-R/-L/-p/-T/-B/-o/-x/-f`) through runtime PortAudio input or `arecord`/`parecord` |
 | `metadump` | `src/bin/metadump.rs` | Raw and decoded status |
 | `powers` | `src/bin/powers.rs` | CSV |
-| `tune` | `src/bin/tune.rs` | One-shot |
+| `tune` | `src/bin/tune.rs` | One-shot C option set: gain/RF gain/atten, filter edges, mode, rate, channels, encoding, AGC, sweep, lifetime, destination/source.  C short options win: `-s` is SSRC and `-c` numeric is channels; use `--status`/`--radio` for the status group and `--channel` for a config section |
 | `fft-gen` | `src/bin/fft_gen.rs` | Benchmarks and `fft.log` |
 | band configs | `config/bands/*.conf`, `scripts/gen_band_configs.py` | 160 m through 70 cm, generated from one table |
 | `ctcss` | `src/bin/ctcss.rs` | Tone generator/detector |
@@ -68,7 +68,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `aprs` (rotator) | `src/bin/aprs_rotator.rs` | AX.25 RTP position → az/el/range and rotctld `set_pos` |
 | `cwd` | `src/bin/cwd.rs` | CW/Morse generator from a FIFO |
 | `jt-decoded` | `src/bin/decoderd.rs` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoding from PCM RTP |
-| `wd-record` | `src/bin/wd_record.rs`, `src/wd.rs` | Native WSPRDaemon recorder: `-W` minute state machine, `--sync-ssrc`/`--sync-frequency` PPS start, `--sync-record`, `--sync-pretrigger`, 500 Hz I/Q notch, `-E`/`-q`/`-Y` and the C shared-memory sync diagnostics.  Non-WD recording reuses `pcmrecord` |
+| `wd-record` | `src/bin/wd_record.rs`, `src/wd.rs` | Native WSPRDaemon recorder: `-W` minute state machine, `--sync-ssrc`/`--sync-frequency` PPS start, `--sync-record`, `--sync-pretrigger`, 500 Hz I/Q notch, `-E`/`-q`/`-Y` and the C shared-memory sync diagnostics.  Non-WD recording reuses `pcmrecord`; `-x` is forwarded as a one-shot length limit (`pcmrecord --one-shot`) rather than segmentation |
 | `rdsd`, `stereod` | — | RDS/stereo DSP exists inside `radiod`; standalone daemons are not needed for the native path |
 | `pcmspawn` | covered by `pcmcat --exec` / `pcmrecord --exec` | Functional equivalent |
 

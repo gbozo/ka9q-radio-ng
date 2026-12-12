@@ -75,6 +75,8 @@ type PaGetErrorTextFn = unsafe extern "C" fn(c_int) -> *const c_char;
 type PaGetDeviceCountFn = unsafe extern "C" fn() -> c_int;
 type PaGetDeviceInfoFn = unsafe extern "C" fn(c_int) -> *const PaDeviceInfo;
 type PaGetDefaultOutputDeviceFn = unsafe extern "C" fn() -> c_int;
+type PaGetDefaultInputDeviceFn = unsafe extern "C" fn() -> c_int;
+type PaReadStreamFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_ulong) -> c_int;
 type PaOpenStreamFn = unsafe extern "C" fn(
     *mut *mut c_void,
     *const PaStreamParameters,
@@ -105,6 +107,7 @@ type PaStreamCallback = unsafe extern "C" fn(
 pub struct DeviceInfo {
     pub index: i32,
     pub name: String,
+    pub max_input_channels: i32,
     pub max_output_channels: i32,
     pub default_sample_rate: u32,
     pub is_default: bool,
@@ -151,7 +154,9 @@ struct Api {
     get_device_count: PaGetDeviceCountFn,
     get_device_info: PaGetDeviceInfoFn,
     get_default_output_device: PaGetDefaultOutputDeviceFn,
+    get_default_input_device: PaGetDefaultInputDeviceFn,
     open_stream: PaOpenStreamFn,
+    read_stream: PaReadStreamFn,
     close_stream: PaCloseStreamFn,
     start_stream: PaStartStreamFn,
     stop_stream: PaStopStreamFn,
@@ -199,7 +204,9 @@ impl Api {
                 get_device_count: *lib.get(b"Pa_GetDeviceCount")?,
                 get_device_info: *lib.get(b"Pa_GetDeviceInfo")?,
                 get_default_output_device: *lib.get(b"Pa_GetDefaultOutputDevice")?,
+                get_default_input_device: *lib.get(b"Pa_GetDefaultInputDevice")?,
                 open_stream: *lib.get(b"Pa_OpenStream")?,
+                read_stream: *lib.get(b"Pa_ReadStream")?,
                 close_stream: *lib.get(b"Pa_CloseStream")?,
                 start_stream: *lib.get(b"Pa_StartStream")?,
                 stop_stream: *lib.get(b"Pa_StopStream")?,
@@ -263,8 +270,21 @@ impl Api {
     }
 
     fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.devices_for(false)
+    }
+
+    /// Enumerate devices, marking the default input or output device.  The
+    /// same `DeviceInfo` shape carries both channel counts, so `-L` can print
+    /// one list just like the C tools.
+    fn devices_for(&self, input: bool) -> Result<Vec<DeviceInfo>> {
         let count = self.device_count()?;
-        let default = unsafe { (self.get_default_output_device)() };
+        let default = unsafe {
+            if input {
+                (self.get_default_input_device)()
+            } else {
+                (self.get_default_output_device)()
+            }
+        };
         let mut out = Vec::with_capacity(count as usize);
         for index in 0..count {
             if let Some(info) = self.device_info(index) {
@@ -277,6 +297,7 @@ impl Api {
                             .to_string_lossy()
                             .into_owned()
                     },
+                    max_input_channels: info.max_input_channels,
                     max_output_channels: info.max_output_channels,
                     default_sample_rate: info.default_sample_rate.max(0.0).round() as u32,
                     is_default: index == default,
@@ -325,6 +346,54 @@ impl Api {
             return Err(Error::Unavailable(format!(
                 "PortAudio device {} ({}) has {} output channels, need {}",
                 device.index, device.name, device.max_output_channels, channels
+            )));
+        }
+        Ok((device.index, device))
+    }
+
+    fn resolve_input_device(
+        &self,
+        spec: &DeviceSpec,
+        channels: usize,
+    ) -> Result<(i32, DeviceInfo)> {
+        let devices = self.devices_for(true)?;
+        if devices.is_empty() {
+            return Err(Error::Unavailable("PortAudio reports no devices".into()));
+        }
+        let selected = match spec {
+            DeviceSpec::Default => devices
+                .iter()
+                .find(|d| d.is_default && d.max_input_channels as usize >= channels)
+                .or_else(|| devices.iter().find(|d| d.is_default))
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|d| d.max_input_channels as usize >= channels)
+                })
+                .cloned(),
+            DeviceSpec::Index(index) => {
+                if *index < 0 {
+                    None
+                } else {
+                    devices.iter().find(|d| d.index == *index).cloned()
+                }
+            }
+            DeviceSpec::Name(name) => devices.iter().find(|d| d.name == *name).cloned(),
+        };
+        let Some(device) = selected else {
+            let names = devices
+                .iter()
+                .map(|d| format!("{}: {}", d.index, d.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::Unavailable(format!(
+                "PortAudio input device {spec} not found; devices: {names}"
+            )));
+        };
+        if device.max_input_channels < channels as i32 {
+            return Err(Error::Unavailable(format!(
+                "PortAudio device {} ({}) has {} input channels, need {}",
+                device.index, device.name, device.max_input_channels, channels
             )));
         }
         Ok((device.index, device))
@@ -1309,11 +1378,140 @@ pub fn soft_clip(buffer: &mut [f32], channels: usize, mem: &mut [f32; 2]) {
     }
 }
 
+/// A blocking PortAudio input stream for `pcmsend`/`opussend` live capture.
+///
+/// PortAudio is still loaded at run time.  The callback-free API keeps the
+/// capture path simple: the sender thread reads exactly one packet's worth of
+/// f32 frames and the device is the clock.  When the library or an input
+/// device is unavailable the caller falls back to `arecord`/`parecord`.
+pub struct PortAudioInput {
+    api: Api,
+    stream: *mut c_void,
+    device: String,
+    rate: u32,
+    channels: usize,
+}
+
+impl PortAudioInput {
+    pub fn open(
+        device_spec: &str,
+        rate: u32,
+        channels: usize,
+        frames_per_buffer: u32,
+    ) -> Result<Self> {
+        let api = Api::load()?;
+        let spec = DeviceSpec::parse(device_spec);
+        let (index, info) = api.resolve_input_device(&spec, channels.max(1))?;
+        let params = PaStreamParameters {
+            device: index,
+            channel_count: channels.max(1) as c_int,
+            sample_format: PA_FLOAT32,
+            suggested_latency: frames_per_buffer.max(1) as f64 / rate.max(1) as f64,
+            host_api_specific_stream_info: std::ptr::null_mut(),
+        };
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        let code = unsafe {
+            (api.open_stream)(
+                &mut stream,
+                &params,
+                std::ptr::null(),
+                rate as f64,
+                frames_per_buffer as c_ulong,
+                0,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        if code != PA_NO_ERROR {
+            return Err(Error::Unavailable(format!(
+                "Pa_OpenStream input {}: {}",
+                info.name,
+                api.error_text(code)
+            )));
+        }
+        let code = unsafe { (api.start_stream)(stream) };
+        if code != PA_NO_ERROR {
+            unsafe {
+                let _ = (api.stop_stream)(stream);
+                let _ = (api.close_stream)(stream);
+            }
+            return Err(Error::Unavailable(format!(
+                "Pa_StartStream input {}: {}",
+                info.name,
+                api.error_text(code)
+            )));
+        }
+        Ok(Self {
+            api,
+            stream,
+            device: info.name,
+            rate,
+            channels: channels.max(1),
+        })
+    }
+
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Read exactly `frames` interleaved f32 frames.  Returns `false` when the
+    /// stream has ended or been stopped.
+    pub fn read_f32(&mut self, frames: usize, out: &mut [f32]) -> Result<bool> {
+        if frames == 0 {
+            return Ok(true);
+        }
+        let needed = frames * self.channels;
+        if out.len() < needed {
+            return Err(Error::Other(format!(
+                "capture buffer {} < {} samples",
+                out.len(),
+                needed
+            )));
+        }
+        let code = unsafe {
+            (self.api.read_stream)(self.stream, out.as_mut_ptr().cast(), frames as c_ulong)
+        };
+        if code != PA_NO_ERROR {
+            return Err(Error::Unavailable(format!(
+                "Pa_ReadStream input {}: {}",
+                self.device,
+                self.api.error_text(code)
+            )));
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for PortAudioInput {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.api.stop_stream)(self.stream);
+            let _ = (self.api.close_stream)(self.stream);
+        }
+    }
+}
+
 /// Enumerate PortAudio output devices.  Returns the devices and, if known,
 /// the default output index.  Loads and terminates the library itself.
 pub fn list_output_devices() -> Result<(Vec<DeviceInfo>, Option<i32>)> {
     let api = Api::load()?;
     let devices = api.devices()?;
+    let default = devices.iter().find(|d| d.is_default).map(|d| d.index);
+    Ok((devices, default))
+}
+
+/// Enumerate PortAudio devices with the default *input* device marked.
+pub fn list_input_devices() -> Result<(Vec<DeviceInfo>, Option<i32>)> {
+    let api = Api::load()?;
+    let devices = api.devices_for(true)?;
     let default = devices.iter().find(|d| d.is_default).map(|d| d.index);
     Ok((devices, default))
 }

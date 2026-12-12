@@ -1,4 +1,10 @@
-//! `opussend` — stream a WAV file as Opus over RTP.
+//! `opussend` — stream a WAV file or live audio as Opus over RTP.
+//!
+//! With no file argument this is the C `opussend` live mode: capture 48 kHz
+//! stereo float audio and encode fixed Opus frames.  PortAudio input is loaded
+//! at run time, with an `arecord`/`parecord` fallback.  The WAV file mode
+//! (resampling and packet-time validation) is preserved from the earlier
+//! port.
 
 use std::fs::File;
 use std::net::SocketAddr;
@@ -7,20 +13,39 @@ use std::process::exit;
 use std::time::{Duration, Instant};
 
 use ka9q_radio::audio::{OpusEncoder, WavInfo};
+use ka9q_radio::capture::Capture;
 use ka9q_radio::multicast::UdpSender;
 use ka9q_radio::rtp::{Encoding, RtpSender, OPUS_PT};
+use ka9q_radio::util::{install_shutdown_handlers, shutdown_requested};
+
+/// C `opussend.c` fixed live capture parameters.
+const LIVE_RATE: u32 = 48_000;
+const LIVE_CHANNELS: usize = 2;
 
 fn usage() {
     eprintln!(
         "opussend {}\n\
-         usage: opussend [options] file.wav\n\
-           -d, --dest ADDR     destination (default 239.0.0.1:5004)\n\
-           --ssrc HEX          RTP SSRC\n\
-           -T, --ttl N         multicast TTL (default 10)\n\
-           --bitrate BPS       Opus bitrate (default 32 kb/s; <6000 = kb/s)\n\
-           --packet-ms MS      packet duration (2.5/5/10/20/40/60/80/100/120)\n\
-           --loop              loop forever\n\
-           --iface IFACE       network interface\n",
+         usage: opussend [options] [file.wav]\n\
+           -I, --input DEVICE    live capture device (PortAudio index/name;\n\
+                                 falls back to arecord/parecord -D/--device)\n\
+           -R, --dest ADDR      destination (default 239.0.0.1:5004)\n\
+           -d, --destination ADDR  synonym for -R\n\
+           -L, --list-audio     list audio devices and exit\n\
+           -B, --blocktime MS   Opus frame duration (default 20)\n\
+           -o, --bitrate BPS    Opus bitrate (default 32 kb/s; <6000 = kb/s)\n\
+           -x, --dtx            enable discontinuous transmission\n\
+           -f, --fec N          enable in-band FEC (N is C's loss percentage;\n\
+                                the percentage itself is not exposed by the\n\
+                                Rust Opus wrapper)\n\
+           -p, --tos N          IP type-of-service byte (default 48, AF12)\n\
+           -T, --ttl N          multicast TTL (default 10)\n\
+           -v, --verbose        diagnostics\n\
+           --ssrc HEX           RTP SSRC\n\
+           --bitrate BPS        synonym for -o\n\
+           --packet-ms MS       synonym for -B\n\
+           --loop               loop the file forever (file mode only)\n\
+           --iface IFACE        network interface\n\
+         With no file, live audio is captured at 48 kHz stereo.\n",
         ka9q_radio::VERSION
     );
 }
@@ -75,9 +100,27 @@ fn resample(input: &[f32], channels: usize, in_rate: u32, out_rate: u32) -> Vec<
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_encoder(rate: u32, channels: usize, bitrate: i32, dtx: bool, fec: bool) -> OpusEncoder {
+    OpusEncoder::new(
+        rate,
+        channels as u8,
+        opus::Application::Audio,
+        bitrate,
+        opus::Bandwidth::Fullband,
+        opus::Signal::Auto,
+        fec,
+        dtx,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("opussend: {e}");
+        exit(1)
+    })
+}
+
 fn main() {
     // opussend.c defaults to AF12 TOS (48).
-    ka9q_radio::multicast::set_default_tos(48);
+    let mut tos = 48;
     let mut dest: SocketAddr = "239.0.0.1:5004".parse().unwrap();
     let mut ssrc = (ka9q_radio::util::unix_time_ns() / 1_000_000_000) as u32;
     // C defaults to "32" kb/s, converted below.
@@ -88,6 +131,11 @@ fn main() {
     let mut looping = false;
     let mut iface = None;
     let mut file: Option<PathBuf> = None;
+    let mut device: Option<String> = None;
+    let mut list_audio = false;
+    let mut dtx = false;
+    let mut fec = false;
+    let mut verbose = 0u8;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -105,19 +153,22 @@ fn main() {
                 println!("opussend {}", ka9q_radio::VERSION);
                 exit(0);
             }
-            "-d" | "--dest" => {
+            "-L" | "--list-audio" => list_audio = true,
+            "-I" | "--input" | "--device" => device = Some(need()),
+            "-R" | "--dest" | "-d" | "--destination" => {
                 dest = ka9q_radio::multicast::parse_dest(&need(), 5004).unwrap_or_else(|e| {
                     eprintln!("opussend: {e}");
                     exit(1)
                 })
             }
+            "-p" | "--tos" => tos = need().parse().unwrap_or(tos),
             "--ssrc" => {
                 let v = need();
                 ssrc = u32::from_str_radix(v.trim_start_matches("0x"), 16)
                     .unwrap_or_else(|_| v.parse().unwrap_or(ssrc));
             }
-            "--bitrate" => bitrate = need().parse().unwrap_or(bitrate),
-            "--packet-ms" | "-B" => {
+            "-o" | "--bitrate" => bitrate = need().parse().unwrap_or(bitrate),
+            "-B" | "--packet-ms" | "--blocktime" => {
                 let v = need();
                 match v.parse::<f64>() {
                     Ok(ms) => packet_ms = ms,
@@ -127,7 +178,16 @@ fn main() {
                     }
                 }
             }
+            "-x" | "--dtx" => dtx = true,
+            "-f" | "--fec" => {
+                let v = need();
+                // C also passes this as OPUS_SET_PACKET_LOSS_PERC; the Rust
+                // Opus wrapper only exposes in-band FEC on/off.
+                let _loss: i32 = v.parse().unwrap_or(0);
+                fec = true;
+            }
             "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
+            "-v" | "--verbose" => verbose = verbose.saturating_add(1),
             "--loop" => looping = true,
             "--iface" => iface = Some(need()),
             _ if a.starts_with('-') => {
@@ -137,6 +197,29 @@ fn main() {
             _ => file = Some(PathBuf::from(a)),
         }
     }
+    ka9q_radio::multicast::set_default_tos(tos);
+
+    if list_audio {
+        match ka9q_radio::portaudio::list_input_devices() {
+            Ok((devices, default)) => {
+                println!("Audio devices:");
+                for d in devices {
+                    let marker = if Some(d.index) == default {
+                        " (default input)"
+                    } else {
+                        ""
+                    };
+                    println!("{}: {}{}", d.index, d.name, marker);
+                }
+                exit(0);
+            }
+            Err(e) => {
+                eprintln!("opussend: {e}");
+                exit(1);
+            }
+        }
+    }
+
     let packet_ms = match validate_packet_ms(packet_ms) {
         Ok(ms) => ms,
         Err(e) => {
@@ -145,11 +228,53 @@ fn main() {
         }
     };
     let bitrate = normalize_bitrate(bitrate);
-    let Some(path) = file else {
-        eprintln!("opussend: input file missing");
-        exit(2);
-    };
-    let mut f = File::open(&path).unwrap_or_else(|e| {
+    let device = device.unwrap_or_default();
+    if let Some(path) = file {
+        run_file(
+            &path,
+            dest,
+            ssrc,
+            bitrate,
+            packet_ms,
+            ttl,
+            looping,
+            iface.as_deref(),
+            dtx,
+            fec,
+        );
+    } else {
+        if looping {
+            eprintln!("opussend: --loop applies only to file mode; ignoring in live mode");
+        }
+        run_live(
+            &device,
+            dest,
+            ssrc,
+            bitrate,
+            packet_ms,
+            ttl,
+            iface.as_deref(),
+            dtx,
+            fec,
+            verbose,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_file(
+    path: &std::path::Path,
+    dest: SocketAddr,
+    ssrc: u32,
+    bitrate: i32,
+    packet_ms: f64,
+    ttl: u8,
+    looping: bool,
+    iface: Option<&str>,
+    dtx: bool,
+    fec: bool,
+) {
+    let mut f = File::open(path).unwrap_or_else(|e| {
         eprintln!("opussend: {}: {e}", path.display());
         exit(1)
     });
@@ -170,21 +295,8 @@ fn main() {
     };
     let samples = resample(&raw, channels, in_rate, out_rate);
     let frame_len = ((out_rate as f64 * packet_ms / 1000.0).round() as usize).max(1) * channels;
-    let mut enc = OpusEncoder::new(
-        out_rate,
-        channels as u8,
-        opus::Application::Audio,
-        bitrate,
-        opus::Bandwidth::Fullband,
-        opus::Signal::Auto,
-        false,
-        false,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("opussend: {e}");
-        exit(1)
-    });
-    let sender = UdpSender::new(dest, ttl, true, iface.as_deref()).unwrap_or_else(|e| {
+    let mut enc = make_encoder(out_rate, channels, bitrate, dtx, fec);
+    let sender = UdpSender::new(dest, ttl, true, iface).unwrap_or_else(|e| {
         eprintln!("opussend: {e}");
         exit(1)
     });
@@ -193,6 +305,7 @@ fn main() {
     let mut pos = 0usize;
     let start = Instant::now();
     let mut sent = 0u64;
+    let mut ticks = 0u64;
     loop {
         if pos >= samples.len() {
             if looping {
@@ -211,13 +324,20 @@ fn main() {
             break;
         }
         let frames = chunk.len() / channels;
-        rtp.packet(&payload, frames as u32, false, &mut packet);
-        if sender.send(&packet).is_err() {
-            break;
+        if dtx && payload.len() <= 2 {
+            // C advances the RTP timestamp for suppressed DTX frames but not
+            // the sequence number.
+            rtp.timestamp = rtp.timestamp.wrapping_add(frames as u32);
+        } else {
+            rtp.packet(&payload, frames as u32, false, &mut packet);
+            if sender.send(&packet).is_err() {
+                break;
+            }
+            sent += 1;
         }
-        sent += 1;
         pos = end;
-        let target = start + Duration::from_secs_f64(sent as f64 * packet_ms / 1000.0);
+        ticks += 1;
+        let target = start + Duration::from_secs_f64(ticks as f64 * packet_ms / 1000.0);
         let now = Instant::now();
         if target > now {
             std::thread::sleep(target - now);
@@ -227,6 +347,77 @@ fn main() {
     eprintln!(
         "opussend: sent {sent} packets ({} Hz, {} ch, opus)",
         out_rate, channels
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live(
+    device: &str,
+    dest: SocketAddr,
+    ssrc: u32,
+    bitrate: i32,
+    packet_ms: f64,
+    ttl: u8,
+    iface: Option<&str>,
+    dtx: bool,
+    fec: bool,
+    verbose: u8,
+) {
+    let rate = LIVE_RATE;
+    let channels = LIVE_CHANNELS;
+    let frame_len = ((rate as f64 * packet_ms / 1000.0).round() as usize).max(1);
+    install_shutdown_handlers();
+    let mut capture = Capture::open(device, rate, channels, frame_len as u32).unwrap_or_else(|e| {
+        eprintln!("opussend: {e}");
+        exit(1)
+    });
+    if verbose > 0 {
+        eprintln!("opussend: capturing {}", capture.description());
+    }
+    let mut enc = make_encoder(rate, channels, bitrate, dtx, fec);
+    let sender = UdpSender::new(dest, ttl, true, iface).unwrap_or_else(|e| {
+        eprintln!("opussend: {e}");
+        exit(1)
+    });
+    let mut rtp = RtpSender::new(ssrc, OPUS_PT);
+    let mut packet = Vec::new();
+    let mut chunk = vec![0.0f32; frame_len * channels];
+    let mut sent = 0u64;
+    loop {
+        if shutdown_requested() {
+            break;
+        }
+        match capture.read_f32(frame_len, &mut chunk) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("opussend: capture ended");
+                break;
+            }
+            Err(e) => {
+                eprintln!("opussend: capture: {e}");
+                break;
+            }
+        }
+        let mut payload = Vec::new();
+        if enc.encode(&chunk, &mut payload).is_err() {
+            break;
+        }
+        if dtx && payload.len() <= 2 {
+            rtp.timestamp = rtp.timestamp.wrapping_add(frame_len as u32);
+            continue;
+        }
+        rtp.packet(&payload, frame_len as u32, false, &mut packet);
+        if sender.send(&packet).is_err() {
+            break;
+        }
+        sent += 1;
+        if verbose > 1 && sent % 100 == 0 {
+            eprintln!("opussend: {sent} live packets");
+        }
+    }
+    eprintln!(
+        "opussend: sent {sent} live packets ({} Hz, {} ch, opus)",
+        rate, channels
     );
 }
 
@@ -264,5 +455,11 @@ mod tests {
         assert_eq!((48_000.0f64 * 2.5 / 1000.0).round() as usize, 120);
         assert_eq!((48_000.0f64 * 120.0 / 1000.0).round() as usize, 5760);
         assert_eq!((8_000.0f64 * 2.5 / 1000.0).round() as usize, 20);
+    }
+
+    #[test]
+    fn live_capture_uses_c_defaults() {
+        assert_eq!(LIVE_RATE, 48_000);
+        assert_eq!(LIVE_CHANNELS, 2);
     }
 }

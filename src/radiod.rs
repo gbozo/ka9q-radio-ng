@@ -200,7 +200,6 @@ pub struct Radiod {
     next_ssrc: u32,
     /// Next channel generation; see [`ChannelHandle::generation`].
     next_generation: u64,
-    last_frontend_status: Instant,
     iface: Option<String>,
     fft_threads: usize,
     source_rate: f64,
@@ -421,7 +420,6 @@ impl Radiod {
             started: false,
             next_ssrc: 1,
             next_generation: 0,
-            last_frontend_status: Instant::now(),
             iface: None,
             fft_threads,
             source_rate: 0.0,
@@ -759,12 +757,8 @@ impl Radiod {
                 0xffff_ffff => {
                     // radio_status.c staggers all-channel polls: `global_timer
                     // = (i >> 2) + 1`, i.e. four channels per pass, so a poll
-                    // cannot produce a burst of status packets.  The workers
-                    // answer on the global metadata group and unicast to the
-                    // requester, and a poll does not restart the self-destruct
-                    // timers.
-                    self.send_frontend_status(None);
-                    self.send_frontend_status(Some(pkt.source));
+                    // cannot produce a burst of status packets.  C does not
+                    // emit a front-end beacon on this path.
                     let ssrcs: Vec<u32> = self.channels.iter().map(|c| c.ssrc).collect();
                     self.polls
                         .schedule(pkt.tag, Some(pkt.source), ssrcs, Instant::now());
@@ -1197,10 +1191,6 @@ impl Radiod {
                 self.service_staggered_polls();
             }
             self.reap_finished();
-            if self.last_frontend_status.elapsed() >= Duration::from_secs(1) {
-                self.last_frontend_status = Instant::now();
-                self.send_frontend_status(None);
-            }
         }
 
         // Shut down the reader first so no new frames are published, then let

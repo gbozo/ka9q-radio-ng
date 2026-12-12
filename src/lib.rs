@@ -15,6 +15,7 @@
 pub mod afsk;
 pub mod audio;
 pub mod ax25;
+pub mod capture;
 pub mod channel;
 pub mod config;
 pub mod control;
