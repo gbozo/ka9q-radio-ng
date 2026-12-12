@@ -365,6 +365,9 @@ pub fn spawn_reader(
                 {
                     let mut fe = frontend.lock().unwrap();
                     fe.samples += n as u64;
+                    if let Some(c) = source.coherence() {
+                        fe.beam_coherence = c;
+                    }
                     if n > 0 {
                         let p = readbuf[..n].iter().map(|z| z.norm_sqr()).sum::<f32>() / n as f32;
                         let p = if_power_full_scale(p, fe.isreal);

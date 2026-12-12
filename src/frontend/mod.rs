@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use num_complex::Complex32;
 
-use crate::config::{parse_number, Dictionary};
+use crate::config::{parse_bool_opt, parse_number, Dictionary};
 use crate::multicast::parse_dest;
 use crate::{Error, Result};
 
@@ -107,6 +107,11 @@ pub trait Source: Send {
     /// Count of A/D overranges, if reported.
     fn overranges(&self) -> u64 {
         0
+    }
+    /// Latest beam coherence estimate (0..1), where a combiner provides one.
+    /// `None` means the source is not a beam or automatic alignment is off.
+    fn coherence(&self) -> Option<f32> {
+        None
     }
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
@@ -205,6 +210,18 @@ pub struct FrontendConfig {
     pub beam_a_phase: f32,
     pub beam_b_amp: f32,
     pub beam_b_phase: f32,
+    /// Fixed signed sample alignment applied before weighting.  Positive
+    /// delays that input by inserting zeros; negative advances it by dropping
+    /// samples at startup.
+    pub beam_a_delay: i64,
+    pub beam_b_delay: i64,
+    /// Estimate and remove the slowly varying B-to-A complex gain before
+    /// applying the user weights.
+    pub beam_coherence: bool,
+    /// Smoothing time constant for the automatic correction, in seconds.
+    pub beam_coherence_time: f32,
+    /// Minimum block coherence needed to update the automatic correction.
+    pub beam_coherence_min: f32,
     /// Live two-front-end beamformer (`hardware = beam-live`).  Each input is
     /// a complete front-end configuration parsed from its own section.
     pub beam_live_a: Option<Box<FrontendConfig>>,
@@ -286,6 +303,11 @@ impl Default for FrontendConfig {
             beam_a_phase: 0.0,
             beam_b_amp: 1.0,
             beam_b_phase: 0.0,
+            beam_a_delay: 0,
+            beam_b_delay: 0,
+            beam_coherence: false,
+            beam_coherence_time: 0.5,
+            beam_coherence_min: 0.15,
             beam_live_a: None,
             beam_live_b: None,
             beam_live_a_section: None,
@@ -617,6 +639,59 @@ impl FrontendConfig {
             }
             if let Some(v) = dict.get(hwsec, "b-phase").and_then(parse_number) {
                 cfg.beam_b_phase = v as f32;
+            }
+            for (key, delay) in [
+                ("a-delay", &mut cfg.beam_a_delay),
+                ("b-delay", &mut cfg.beam_b_delay),
+            ] {
+                if let Some(v) = dict.get(hwsec, key) {
+                    let samples = parse_number(v).ok_or_else(|| {
+                        Error::config(format!("{key} must be a number of samples"))
+                    })?;
+                    if !samples.is_finite() || samples.fract() != 0.0 {
+                        return Err(Error::config(format!("{key} must be an integer")));
+                    }
+                    let samples = samples as i64;
+                    if samples.unsigned_abs() > beam::MAX_BEAM_DELAY as u64 {
+                        return Err(Error::config(format!(
+                            "{key} must be within +/-{} samples",
+                            beam::MAX_BEAM_DELAY
+                        )));
+                    }
+                    *delay = samples;
+                }
+            }
+            if let Some(v) = dict.get(hwsec, "coherence") {
+                let enabled = if v.trim().eq_ignore_ascii_case("auto") {
+                    Some(true)
+                } else {
+                    parse_bool_opt(v)
+                };
+                cfg.beam_coherence = enabled.ok_or_else(|| {
+                    Error::config("coherence must be auto, yes, on, no, off, 1 or 0")
+                })?;
+            }
+            if let Some(v) = dict
+                .get(hwsec, "coherence-time")
+                .or_else(|| dict.get(hwsec, "coherence-tau"))
+                .and_then(parse_number)
+            {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(Error::config(
+                        "coherence-time must be a non-negative number of seconds",
+                    ));
+                }
+                cfg.beam_coherence_time = v as f32;
+            }
+            if let Some(v) = dict
+                .get(hwsec, "coherence-min")
+                .or_else(|| dict.get(hwsec, "coherence-threshold"))
+                .and_then(parse_number)
+            {
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(Error::config("coherence-min must be between 0 and 1"));
+                }
+                cfg.beam_coherence_min = v as f32;
             }
         }
         if is_beam_live_hw(&hardware) {

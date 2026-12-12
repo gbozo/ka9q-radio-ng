@@ -86,6 +86,20 @@ a-phase = 0
 b-amp = 1.0
 b-phase = 0
 
+# Optional fixed sample alignment, applied before the weights.  Positive
+# numbers delay that input (zeros at startup); negative numbers advance it by
+# dropping samples at startup.  Integer samples, bounded to +/-16777216.
+a-delay = 0
+b-delay = 0
+
+# Optional slow B-to-A phase/amplitude tracking.  `coherence = auto` measures
+# block correlation and removes the estimated complex gain before the user
+# weights; silence and blocks below `coherence-min` leave the correction
+# unchanged.  `coherence-time` is the smoothing time constant in seconds.
+coherence = auto
+coherence-time = 0.5
+coherence-min = 0.15
+
 [a]
 hardware = rtlsdr
 serial = 00000001
@@ -97,9 +111,14 @@ serial = 00000002
 gain = 20
 ```
 
+The latest block coherence (0..1) is available from `Source::coherence()`,
+published in the front-end status extension `BEAM_COHERENCE`, and updated by
+the reader once per read block.
+
 True phase coherence needs the two devices to share a reference clock/local
-oscillator; the combiner enforces equal rates/frequencies and pairs blocks by
-position, but cannot recover an unshared LO.
+oscillator.  Delays remove a deterministic sample offset between captures and
+auto mode removes a slowly varying complex gain that is observable in the
+data; neither can recover an unshared LO or stop independent clock drift.
 
 `monitor` also opens `libportaudio.so.2` at run time, so no PortAudio
 development package is needed to build.  `monitor -L` lists output devices,

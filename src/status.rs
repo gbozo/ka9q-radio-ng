@@ -232,6 +232,8 @@ status_types! {
     RDS_GROUPS = 130,
     RDS_CLOCK = 131,
     RDS_AF = 132,
+    // Rust extension: automatic beam-combiner coherence, 0..1.
+    BEAM_COHERENCE = 133,
 }
 
 /// Demodulator kinds (`enum demod_type`).
@@ -619,6 +621,9 @@ pub struct FrontendStatus {
     pub if_power_max: f32,
     pub phase_error: f32,
     pub gain_error: f32,
+    /// Latest automatic beam-combiner coherence (0..1), or NaN when the
+    /// source is not a beam or alignment is disabled.
+    pub beam_coherence: f32,
     pub samples: u64,
     pub overranges: u64,
     pub samp_since_over: u64,
@@ -651,6 +656,7 @@ impl Default for FrontendStatus {
             if_power_max: f32::NAN,
             phase_error: f32::NAN,
             gain_error: f32::NAN,
+            beam_coherence: f32::NAN,
             samples: 0,
             overranges: 0,
             samp_since_over: 0,
@@ -987,6 +993,7 @@ impl ChannelStatus {
                 StatusType::IF_GAIN => frontend.if_gain = t.as_i32(),
                 StatusType::IQ_IMBALANCE => frontend.gain_error = dB2power(t.as_f32()),
                 StatusType::IQ_PHASE => frontend.phase_error = t.as_f32(),
+                StatusType::BEAM_COHERENCE => frontend.beam_coherence = t.as_f32(),
                 StatusType::FIRST_LO_FREQUENCY => frontend.frequency = t.as_f64(),
                 StatusType::FE_LOW_EDGE => frontend.min_if = t.as_f32(),
                 StatusType::FE_HIGH_EDGE => frontend.max_if = t.as_f32(),
@@ -1206,6 +1213,9 @@ pub fn encode_frontend_status(frontend: &FrontendStatus) -> Vec<u8> {
     if !frontend.phase_error.is_nan() {
         e.float(StatusType::IQ_PHASE, frontend.phase_error);
     }
+    if !frontend.beam_coherence.is_nan() {
+        e.float(StatusType::BEAM_COHERENCE, frontend.beam_coherence);
+    }
     if frontend.lna_gain != 0 || frontend.mixer_gain != 0 || frontend.if_gain != 0 {
         e.int32(StatusType::LNA_GAIN, frontend.lna_gain as u32);
         e.int32(StatusType::MIXER_GAIN, frontend.mixer_gain as u32);
@@ -1270,6 +1280,9 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
     }
     if !frontend.phase_error.is_nan() {
         e.float(StatusType::IQ_PHASE, frontend.phase_error);
+    }
+    if !frontend.beam_coherence.is_nan() {
+        e.float(StatusType::BEAM_COHERENCE, frontend.beam_coherence);
     }
     if frontend.lna_gain != 0 || frontend.mixer_gain != 0 || frontend.if_gain != 0 {
         e.int32(StatusType::LNA_GAIN, frontend.lna_gain as u32);
@@ -1581,6 +1594,7 @@ mod tests {
         f.filter_blocksize = 48000;
         f.filter_fir_length = 12000;
         f.bitspersample = 16;
+        f.beam_coherence = 0.75;
         let mut c = ChannelStatus {
             ssrc: 0x1234_5678,
             tune_freq: 100_100_000.0,
@@ -1601,6 +1615,7 @@ mod tests {
         assert_eq!(c2.demod_type, DemodType::Fm);
         assert!((c2.tune_freq - 100_100_000.0).abs() < 0.01);
         assert!((f2.frequency - 100_000_000.0).abs() < 0.01);
+        assert!((f2.beam_coherence - 0.75).abs() < 1e-6);
     }
 
     #[test]

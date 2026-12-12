@@ -34,9 +34,20 @@
 //! applied to two equal-rate complex baseband streams after per-input level
 //! normalisation.  The weights are therefore shared by every channel; C's
 //! per-channel `beam` weights in the single-input filter remain parsed but
-//! unused.  True phase coherence still requires the two devices to share a
-//! reference clock/LO; this code can only enforce equal actual rates and
-//! frequencies and pair samples by position.
+//! unused.
+//!
+//! Both beam sources also support fixed signed sample delays (`a-delay`,
+//! `b-delay`) and an optional `coherence = auto` mode.  Auto mode estimates
+//! the least-squares complex gain from B to A over each read block and slowly
+//! removes it before the user weights are applied.  This compensates a
+//! deterministic startup delay and slowly varying phase/amplitude differences
+//! between the two chains.
+//!
+//! It does **not** create physical phase coherence.  Two free-running clocks
+//! or local oscillators drift independently and a common phase reference is
+//! still required; the software path cannot recover that information.  It can
+//! only remove a fixed delay and track a slowly varying relative phase that is
+//! still observable in the sampled data.
 
 use std::collections::VecDeque;
 
@@ -46,16 +57,214 @@ use super::file::FileSource;
 use super::{FrontendConfig, Source};
 use crate::{Error, Result};
 
+/// Largest accepted fixed sample delay, in samples.  Keeps the delay line
+/// bounded; the live pair cannot buffer minutes of history by accident.
+pub(crate) const MAX_BEAM_DELAY: i64 = 1 << 24;
+
+/// Read-ahead granularity when a delayed input runs dry.  This bounds buffer
+/// latency to a few milliseconds at normal SDR rates while amortising reads.
+const READ_CHUNK: usize = 4096;
+
+/// Below this per-sample power an input is treated as silent and the
+/// automatic coherence tracker keeps its previous correction.
+const MIN_COHERENCE_POWER: f32 = 1e-12;
+
+/// Reject absurd least-squares gains instead of letting one noisy block
+/// collapse the B input or blow it up.
+const MIN_CORRECTION_GAIN: f32 = 1e-3;
+const MAX_CORRECTION_GAIN: f32 = 1e3;
+
+fn wrap_phase(p: f32) -> f32 {
+    let two_pi = 2.0 * std::f32::consts::PI;
+    p - two_pi * ((p + std::f32::consts::PI) / two_pi).floor()
+}
+
+/// Fixed signed delay for one input.
+///
+/// `delay > 0` inserts zeros before the first sample (the input is late);
+/// `delay < 0` discards that many samples at startup (the input is early).
+/// The queue is bounded by the configured delay plus one read chunk; nothing
+/// grows per sample.
+struct DelayedInput {
+    source: Box<dyn Source>,
+    raw: VecDeque<Complex32>,
+    ready: VecDeque<Complex32>,
+    scratch: Vec<Complex32>,
+    zero_left: usize,
+    skip_left: usize,
+    eof: bool,
+}
+
+impl DelayedInput {
+    fn new(source: Box<dyn Source>, delay: i64) -> Self {
+        let (zero_left, skip_left) = if delay >= 0 {
+            (delay as usize, 0)
+        } else {
+            (0, delay.unsigned_abs() as usize)
+        };
+        Self {
+            source,
+            raw: VecDeque::new(),
+            ready: VecDeque::new(),
+            scratch: Vec::new(),
+            zero_left,
+            skip_left,
+            eof: false,
+        }
+    }
+
+    fn read_more(&mut self, target: usize) -> Result<()> {
+        if self.eof {
+            return Ok(());
+        }
+        let want = target.max(READ_CHUNK);
+        self.scratch.resize(want, Complex32::new(0.0, 0.0));
+        let n = self.source.read(&mut self.scratch[..want])?;
+        if n == 0 {
+            self.eof = true;
+        } else {
+            self.raw.extend(self.scratch[..n].iter().copied());
+        }
+        Ok(())
+    }
+
+    /// Ensure `n` aligned samples are queued, or that the input has ended.
+    fn fill(&mut self, n: usize) -> Result<()> {
+        while self.ready.len() < n {
+            if self.zero_left > 0 {
+                let count = (n - self.ready.len()).min(self.zero_left);
+                self.ready
+                    .resize(self.ready.len() + count, Complex32::new(0.0, 0.0));
+                self.zero_left -= count;
+                continue;
+            }
+            if self.skip_left > 0 {
+                if self.raw.is_empty() {
+                    if self.eof {
+                        break;
+                    }
+                    self.read_more(n - self.ready.len())?;
+                    continue;
+                }
+                let drop = self.skip_left.min(self.raw.len());
+                self.raw.drain(..drop);
+                self.skip_left -= drop;
+                continue;
+            }
+            if self.raw.is_empty() {
+                if self.eof {
+                    break;
+                }
+                self.read_more(n - self.ready.len())?;
+                continue;
+            }
+            let count = (n - self.ready.len()).min(self.raw.len());
+            for _ in 0..count {
+                self.ready.push_back(self.raw.pop_front().unwrap());
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_alignment(&mut self) {
+        self.raw.clear();
+        self.ready.clear();
+    }
+}
+
+/// Slow B-to-A complex correction estimated by block correlation.
+///
+/// The estimate is `sum(a * conj(b)) / sum(|b|^2)`, i.e. the least-squares
+/// multiplier that makes B look like A.  Magnitude and phase are smoothed
+/// separately so a 180-degree correction does not pass through zero gain.
+struct CoherenceTracker {
+    enabled: bool,
+    tau: f32,
+    min_coherence: f32,
+    correction: Complex32,
+    gain: f32,
+    phase: f32,
+    metric: f32,
+}
+
+impl CoherenceTracker {
+    fn new(enabled: bool, tau: f32, min_coherence: f32) -> Self {
+        Self {
+            enabled,
+            tau,
+            min_coherence,
+            correction: Complex32::new(1.0, 0.0),
+            gain: 1.0,
+            phase: 0.0,
+            metric: f32::NAN,
+        }
+    }
+
+    fn correction(&self) -> Complex32 {
+        self.correction
+    }
+
+    fn metric(&self) -> Option<f32> {
+        (self.enabled && self.metric.is_finite()).then_some(self.metric)
+    }
+
+    fn reset(&mut self) {
+        self.correction = Complex32::new(1.0, 0.0);
+        self.gain = 1.0;
+        self.phase = 0.0;
+        self.metric = f32::NAN;
+    }
+
+    fn observe(&mut self, sum_ab: Complex32, power_a: f32, power_b: f32, n: usize, fs: f64) {
+        if !self.enabled || n == 0 {
+            return;
+        }
+        let denom = (power_a * power_b).sqrt();
+        let metric = if denom > 0.0 {
+            (sum_ab.norm() / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.metric = metric;
+
+        // Silence, a dead input, or an uncorrelated block must never rotate or
+        // rescale B; keep the last good correction and bypass this block.
+        if power_a / n as f32 <= MIN_COHERENCE_POWER
+            || power_b / n as f32 <= MIN_COHERENCE_POWER
+            || metric < self.min_coherence
+            || power_b <= 0.0
+        {
+            return;
+        }
+        let estimate = sum_ab / power_b;
+        if !estimate.re.is_finite() || !estimate.im.is_finite() {
+            return;
+        }
+        let est_gain = estimate
+            .norm()
+            .clamp(MIN_CORRECTION_GAIN, MAX_CORRECTION_GAIN);
+        let est_phase = estimate.arg();
+        let k = if self.tau <= 0.0 || !fs.is_finite() || fs <= 0.0 {
+            1.0
+        } else {
+            (1.0 - (-(n as f32) / (self.tau * fs as f32)).exp()).clamp(0.0, 1.0)
+        };
+        self.gain += k * (est_gain - self.gain);
+        self.phase = wrap_phase(self.phase + k * wrap_phase(est_phase - self.phase));
+        self.correction =
+            Complex32::new(self.gain * self.phase.cos(), self.gain * self.phase.sin());
+    }
+}
+
 /// Offline two-file beam source (`hardware = beam`).
 pub struct BeamSource {
-    a: FileSource,
-    b: FileSource,
+    a: DelayedInput,
+    b: DelayedInput,
     alpha: Complex32,
     beta: Complex32,
     samprate: f64,
     frequency: f64,
-    buf_a: Vec<Complex32>,
-    buf_b: Vec<Complex32>,
+    tracker: CoherenceTracker,
 }
 
 impl BeamSource {
@@ -71,14 +280,17 @@ impl BeamSource {
         let a = FileSource::open(a_path, cfg.samprate, cfg.frequency, cfg.loop_file)?;
         let b = FileSource::open(b_path, cfg.samprate, cfg.frequency, cfg.loop_file)?;
         Ok(Self {
-            a,
-            b,
+            a: DelayedInput::new(Box::new(a), cfg.beam_a_delay),
+            b: DelayedInput::new(Box::new(b), cfg.beam_b_delay),
             alpha: beam_weight(cfg.beam_a_amp, cfg.beam_a_phase),
             beta: beam_weight(cfg.beam_b_amp, cfg.beam_b_phase),
             samprate: cfg.samprate,
             frequency: cfg.frequency,
-            buf_a: Vec::new(),
-            buf_b: Vec::new(),
+            tracker: CoherenceTracker::new(
+                cfg.beam_coherence,
+                cfg.beam_coherence_time,
+                cfg.beam_coherence_min,
+            ),
         })
     }
 }
@@ -91,39 +303,65 @@ impl Source for BeamSource {
         self.frequency
     }
     fn is_real(&self) -> bool {
-        self.a.is_real() && self.b.is_real()
+        self.a.source.is_real() && self.b.source.is_real()
     }
     fn bits_per_sample(&self) -> u32 {
         16
     }
     fn description(&self) -> String {
-        format!("beam({} + {})", self.a.description(), self.b.description())
+        format!(
+            "beam({} + {})",
+            self.a.source.description(),
+            self.b.source.description()
+        )
     }
     fn read(&mut self, out: &mut [Complex32]) -> Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
-        self.buf_a.resize(out.len(), Complex32::new(0.0, 0.0));
-        self.buf_b.resize(out.len(), Complex32::new(0.0, 0.0));
-        let na = self.a.read(&mut self.buf_a)?;
-        let nb = self.b.read(&mut self.buf_b)?;
+        self.a.fill(out.len())?;
+        self.b.fill(out.len())?;
         // Use the shorter stream so a truncated input cannot inject zeros
         // into the combined signal indefinitely.
-        let n = na.min(nb);
-        for i in 0..n {
-            out[i] = self.alpha * self.buf_a[i] + self.beta * self.buf_b[i];
+        let n = self.a.ready.len().min(self.b.ready.len()).min(out.len());
+        if n == 0 {
+            return Ok(0);
         }
+        let corr = self.tracker.correction();
+        let mut sum_ab = Complex32::new(0.0, 0.0);
+        let mut power_a = 0.0;
+        let mut power_b = 0.0;
+        for slot in out[..n].iter_mut() {
+            let a = self.a.ready.pop_front().unwrap();
+            let b = self.b.ready.pop_front().unwrap();
+            *slot = self.alpha * a + self.beta * (b * corr);
+            if self.tracker.enabled {
+                sum_ab += a * b.conj();
+                power_a += a.norm_sqr();
+                power_b += b.norm_sqr();
+            }
+        }
+        self.tracker
+            .observe(sum_ab, power_a, power_b, n, self.samprate);
         Ok(n)
     }
+    fn coherence(&self) -> Option<f32> {
+        self.tracker.metric()
+    }
     fn tune(&mut self, hz: f64) -> Result<f64> {
-        self.a.tune(hz)?;
-        self.b.tune(hz)?;
+        self.a.source.tune(hz)?;
+        self.b.source.tune(hz)?;
         self.frequency = hz;
+        // A new LO has a new phase relationship; acquire it again rather than
+        // applying the old correction to unrelated samples.
+        self.tracker.reset();
+        self.a.reset_alignment();
+        self.b.reset_alignment();
         Ok(hz)
     }
     fn shutdown(&mut self) -> Result<()> {
-        self.a.shutdown()?;
-        self.b.shutdown()
+        self.a.source.shutdown()?;
+        self.b.source.shutdown()
     }
 }
 
@@ -132,25 +370,47 @@ impl Source for BeamSource {
 /// Each input is parsed/opened from its own section (`[a]` and `[b]` by
 /// default) and may use any supported `hardware =`.  Both inputs must report
 /// the same actual sample rate and centre frequency; mismatches are rejected
-/// rather than resampled or silently mixed.
+/// rather than resampled or silently mixed.  Optional signed delays and the
+/// `coherence = auto` tracker are described in the module documentation.
 pub struct BeamLiveSource {
-    a: Box<dyn Source>,
-    b: Box<dyn Source>,
+    a: DelayedInput,
+    b: DelayedInput,
     cfg_a: FrontendConfig,
     cfg_b: FrontendConfig,
     alpha: Complex32,
     beta: Complex32,
     samprate: f64,
     frequency: f64,
-    buf_a: VecDeque<Complex32>,
-    buf_b: VecDeque<Complex32>,
-    scratch_a: Vec<Complex32>,
-    scratch_b: Vec<Complex32>,
-    eof_a: bool,
-    eof_b: bool,
+    tracker: CoherenceTracker,
     failed: bool,
     last_gain: Option<f32>,
     last_atten: Option<f32>,
+}
+
+/// Beam settings that are independent of the two input front ends.
+struct BeamOptions {
+    alpha: Complex32,
+    beta: Complex32,
+    delay_a: i64,
+    delay_b: i64,
+    coherence: bool,
+    coherence_time: f32,
+    coherence_min: f32,
+}
+
+impl BeamOptions {
+    #[cfg(test)]
+    fn static_weights(alpha: Complex32, beta: Complex32) -> Self {
+        Self {
+            alpha,
+            beta,
+            delay_a: 0,
+            delay_b: 0,
+            coherence: false,
+            coherence_time: 0.5,
+            coherence_min: 0.15,
+        }
+    }
 }
 
 impl BeamLiveSource {
@@ -171,25 +431,43 @@ impl BeamLiveSource {
                 return Err(e);
             }
         };
-        Self::from_sources(
+        Self::from_sources_with(
             a,
             b,
             a_cfg.clone(),
             b_cfg.clone(),
-            beam_weight(cfg.beam_a_amp, cfg.beam_a_phase),
-            beam_weight(cfg.beam_b_amp, cfg.beam_b_phase),
+            BeamOptions {
+                alpha: beam_weight(cfg.beam_a_amp, cfg.beam_a_phase),
+                beta: beam_weight(cfg.beam_b_amp, cfg.beam_b_phase),
+                delay_a: cfg.beam_a_delay,
+                delay_b: cfg.beam_b_delay,
+                coherence: cfg.beam_coherence,
+                coherence_time: cfg.beam_coherence_time,
+                coherence_min: cfg.beam_coherence_min,
+            },
         )
     }
 
     /// Validate and construct from already-open sources.  Kept separate so the
     /// rate/frequency/real checks are unit-testable without hardware.
+    #[cfg(test)]
     fn from_sources(
-        mut a: Box<dyn Source>,
-        mut b: Box<dyn Source>,
+        a: Box<dyn Source>,
+        b: Box<dyn Source>,
         cfg_a: FrontendConfig,
         cfg_b: FrontendConfig,
         alpha: Complex32,
         beta: Complex32,
+    ) -> Result<Self> {
+        Self::from_sources_with(a, b, cfg_a, cfg_b, BeamOptions::static_weights(alpha, beta))
+    }
+
+    fn from_sources_with(
+        mut a: Box<dyn Source>,
+        mut b: Box<dyn Source>,
+        cfg_a: FrontendConfig,
+        cfg_b: FrontendConfig,
+        opts: BeamOptions,
     ) -> Result<Self> {
         let rate_a = a.sample_rate();
         let rate_b = b.sample_rate();
@@ -218,54 +496,19 @@ impl BeamLiveSource {
             ));
         }
         Ok(Self {
-            a,
-            b,
+            a: DelayedInput::new(a, opts.delay_a),
+            b: DelayedInput::new(b, opts.delay_b),
             cfg_a,
             cfg_b,
-            alpha,
-            beta,
+            alpha: opts.alpha,
+            beta: opts.beta,
             samprate: rate_a,
             frequency: freq_a,
-            buf_a: VecDeque::new(),
-            buf_b: VecDeque::new(),
-            scratch_a: Vec::new(),
-            scratch_b: Vec::new(),
-            eof_a: false,
-            eof_b: false,
+            tracker: CoherenceTracker::new(opts.coherence, opts.coherence_time, opts.coherence_min),
             failed: false,
             last_gain: None,
             last_atten: None,
         })
-    }
-
-    fn fill_a(&mut self, need: usize) -> Result<()> {
-        if self.buf_a.len() >= need || self.eof_a {
-            return Ok(());
-        }
-        let want = need - self.buf_a.len();
-        self.scratch_a.resize(want, Complex32::new(0.0, 0.0));
-        let n = self.a.read(&mut self.scratch_a[..want])?;
-        if n == 0 {
-            self.eof_a = true;
-        } else {
-            self.buf_a.extend(self.scratch_a[..n].iter().copied());
-        }
-        Ok(())
-    }
-
-    fn fill_b(&mut self, need: usize) -> Result<()> {
-        if self.buf_b.len() >= need || self.eof_b {
-            return Ok(());
-        }
-        let want = need - self.buf_b.len();
-        self.scratch_b.resize(want, Complex32::new(0.0, 0.0));
-        let n = self.b.read(&mut self.scratch_b[..want])?;
-        if n == 0 {
-            self.eof_b = true;
-        } else {
-            self.buf_b.extend(self.scratch_b[..n].iter().copied());
-        }
-        Ok(())
     }
 
     /// Stop the beam permanently after an unrecoverable input error.  A read
@@ -273,8 +516,8 @@ impl BeamLiveSource {
     /// would silently mix unrelated data.
     fn fail<T>(&mut self, e: Error) -> Result<T> {
         self.failed = true;
-        let _ = self.a.shutdown();
-        let _ = self.b.shutdown();
+        let _ = self.a.source.shutdown();
+        let _ = self.b.source.shutdown();
         Err(e)
     }
 }
@@ -324,13 +567,16 @@ impl Source for BeamLiveSource {
         false
     }
     fn bits_per_sample(&self) -> u32 {
-        self.a.bits_per_sample().min(self.b.bits_per_sample())
+        self.a
+            .source
+            .bits_per_sample()
+            .min(self.b.source.bits_per_sample())
     }
     fn description(&self) -> String {
         format!(
             "beam-live({} + {})",
-            self.a.description(),
-            self.b.description()
+            self.a.source.description(),
+            self.b.source.description()
         )
     }
     fn read(&mut self, out: &mut [Complex32]) -> Result<usize> {
@@ -341,44 +587,58 @@ impl Source for BeamLiveSource {
             return Err(Error::frontend("beam-live source previously failed"));
         }
         let need = out.len();
-        if let Err(e) = self.fill_a(need) {
+        if let Err(e) = self.a.fill(need) {
             return self.fail(Error::frontend(format!("beam-live input A: {e}")));
         }
         // Never keep reading the other side once this side has ended: the
         // combined stream must stop rather than emit unpaired samples.
-        if self.eof_a && self.buf_a.is_empty() {
+        if self.a.eof && self.a.ready.is_empty() {
             return Ok(0);
         }
-        if let Err(e) = self.fill_b(need) {
+        if let Err(e) = self.b.fill(need) {
             return self.fail(Error::frontend(format!("beam-live input B: {e}")));
         }
-        if self.eof_b && self.buf_b.is_empty() {
+        if self.b.eof && self.b.ready.is_empty() {
             return Ok(0);
         }
-        let n = self.buf_a.len().min(self.buf_b.len()).min(need);
+        let n = self.a.ready.len().min(self.b.ready.len()).min(need);
         if n == 0 {
             return Ok(0);
         }
-        let scale_a = input_scale(self.a.as_ref(), &self.cfg_a);
-        let scale_b = input_scale(self.b.as_ref(), &self.cfg_b);
+        let scale_a = input_scale(self.a.source.as_ref(), &self.cfg_a);
+        let scale_b = input_scale(self.b.source.as_ref(), &self.cfg_b);
+        let corr = self.tracker.correction();
+        let mut sum_ab = Complex32::new(0.0, 0.0);
+        let mut power_a = 0.0;
+        let mut power_b = 0.0;
         for slot in out[..n].iter_mut() {
-            let a = self.buf_a.pop_front().unwrap() * scale_a;
-            let b = self.buf_b.pop_front().unwrap() * scale_b;
-            *slot = self.alpha * a + self.beta * b;
+            let a = self.a.ready.pop_front().unwrap() * scale_a;
+            let b = self.b.ready.pop_front().unwrap() * scale_b;
+            *slot = self.alpha * a + self.beta * (b * corr);
+            if self.tracker.enabled {
+                sum_ab += a * b.conj();
+                power_a += a.norm_sqr();
+                power_b += b.norm_sqr();
+            }
         }
+        self.tracker
+            .observe(sum_ab, power_a, power_b, n, self.samprate);
         Ok(n)
+    }
+    fn coherence(&self) -> Option<f32> {
+        self.tracker.metric()
     }
     fn tune(&mut self, hz: f64) -> Result<f64> {
         if self.failed {
             return Err(Error::frontend("beam-live source previously failed"));
         }
-        let actual_a = match self.a.tune(hz) {
+        let actual_a = match self.a.source.tune(hz) {
             Ok(v) => v,
             Err(e) => {
                 return self.fail(Error::frontend(format!("beam-live input A tune: {e}")));
             }
         };
-        let actual_b = match self.b.tune(actual_a) {
+        let actual_b = match self.b.source.tune(actual_a) {
             Ok(v) => v,
             Err(e) => {
                 return self.fail(Error::frontend(format!("beam-live input B tune: {e}")));
@@ -390,15 +650,20 @@ impl Source for BeamLiveSource {
             )));
         }
         self.frequency = actual_a;
+        // A new LO phase relationship invalidates the old estimate and any
+        // samples buffered at the old tune.
+        self.tracker.reset();
+        self.a.reset_alignment();
+        self.b.reset_alignment();
         Ok(actual_a)
     }
     fn set_calibration(&mut self, cal: f64) -> Result<()> {
-        self.a.set_calibration(cal)?;
-        self.b.set_calibration(cal)
+        self.a.source.set_calibration(cal)?;
+        self.b.source.set_calibration(cal)
     }
     fn set_ppm(&mut self, ppm: i32) -> Result<()> {
-        self.a.set_ppm(ppm)?;
-        self.b.set_ppm(ppm)
+        self.a.source.set_ppm(ppm)?;
+        self.b.source.set_ppm(ppm)
     }
     /// The live beam applies each input's own gain correction before
     /// combining; the shared reader must not add another.
@@ -406,59 +671,64 @@ impl Source for BeamLiveSource {
         true
     }
     fn set_agc(&mut self, on: bool) -> Result<()> {
-        self.a.set_agc(on)?;
-        self.b.set_agc(on)
+        self.a.source.set_agc(on)?;
+        self.b.source.set_agc(on)
     }
     fn set_direct_sampling(&mut self, mode: i32) -> Result<()> {
-        self.a.set_direct_sampling(mode)?;
-        self.b.set_direct_sampling(mode)
+        self.a.source.set_direct_sampling(mode)?;
+        self.b.source.set_direct_sampling(mode)
     }
     fn set_offset_tuning(&mut self, on: bool) -> Result<()> {
-        self.a.set_offset_tuning(on)?;
-        self.b.set_offset_tuning(on)
+        self.a.source.set_offset_tuning(on)?;
+        self.b.source.set_offset_tuning(on)
     }
     fn agc_enabled(&self) -> bool {
-        self.a.agc_enabled() || self.b.agc_enabled()
+        self.a.source.agc_enabled() || self.b.source.agc_enabled()
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
-        let actual = self.a.set_gain(db)?;
-        self.b.set_gain(db)?;
+        let actual = self.a.source.set_gain(db)?;
+        self.b.source.set_gain(db)?;
         self.last_gain = Some(actual);
         Ok(actual)
     }
     fn gain_db(&self) -> Option<f32> {
         self.a
+            .source
             .gain_db()
-            .or_else(|| self.b.gain_db())
+            .or_else(|| self.b.source.gain_db())
             .or(self.last_gain)
     }
     fn attenuation_db(&self) -> Option<f32> {
         self.a
+            .source
             .attenuation_db()
-            .or_else(|| self.b.attenuation_db())
+            .or_else(|| self.b.source.attenuation_db())
             .or(self.last_atten)
     }
     fn set_attenuation(&mut self, db: f32) -> Result<f32> {
-        let actual = self.a.set_attenuation(db)?;
-        self.b.set_attenuation(db)?;
+        let actual = self.a.source.set_attenuation(db)?;
+        self.b.source.set_attenuation(db)?;
         self.last_atten = Some(actual);
         Ok(actual)
     }
     fn set_bias_tee(&mut self, on: bool) -> Result<()> {
-        self.a.set_bias_tee(on)?;
-        self.b.set_bias_tee(on)
+        self.a.source.set_bias_tee(on)?;
+        self.b.source.set_bias_tee(on)
     }
     fn samples(&self) -> u64 {
         // The coherent stream can only contain as many pairs as the shorter
         // input has produced.
-        self.a.samples().min(self.b.samples())
+        self.a.source.samples().min(self.b.source.samples())
     }
     fn overranges(&self) -> u64 {
-        self.a.overranges().saturating_add(self.b.overranges())
+        self.a
+            .source
+            .overranges()
+            .saturating_add(self.b.source.overranges())
     }
     fn shutdown(&mut self) -> Result<()> {
-        let a = self.a.shutdown();
-        let b = self.b.shutdown();
+        let a = self.a.source.shutdown();
+        let b = self.b.source.shutdown();
         a.and(b)
     }
 }
@@ -537,15 +807,18 @@ mod tests {
         alpha: Complex32,
         beta: Complex32,
     ) -> BeamLiveSource {
+        live_with(a, b, BeamOptions::static_weights(alpha, beta))
+    }
+
+    fn live_with(a: Vec<Complex32>, b: Vec<Complex32>, opts: BeamOptions) -> BeamLiveSource {
         let rate = 2_400_000.0;
         let freq = 100_000_000.0;
-        BeamLiveSource::from_sources(
+        BeamLiveSource::from_sources_with(
             Box::new(MockSource::new(a, rate, freq)),
             Box::new(MockSource::new(b, rate, freq)),
             FrontendConfig::default(),
             FrontendConfig::default(),
-            alpha,
-            beta,
+            opts,
         )
         .unwrap()
     }
@@ -597,6 +870,184 @@ mod tests {
         assert_eq!(beam.read(&mut out).unwrap(), 3);
         assert!((out[0] - Complex32::new(0.0, 1.0)).norm() < 1e-6);
         assert!((out[2] - Complex32::new(0.0, 3.0)).norm() < 1e-6);
+    }
+
+    #[test]
+    fn signed_sample_delays_align_before_weighting() {
+        let a = vec![
+            Complex32::new(1.0, 0.0),
+            Complex32::new(2.0, 0.0),
+            Complex32::new(3.0, 0.0),
+            Complex32::new(4.0, 0.0),
+        ];
+        let b = vec![
+            Complex32::new(10.0, 0.0),
+            Complex32::new(20.0, 0.0),
+            Complex32::new(30.0, 0.0),
+            Complex32::new(40.0, 0.0),
+        ];
+        // A arrives two samples late: y[n] = a[n-2] + b[n].
+        let mut opts =
+            BeamOptions::static_weights(Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0));
+        opts.delay_a = 2;
+        let mut beam = live_with(a.clone(), b.clone(), opts);
+        let mut out = vec![Complex32::new(0.0, 0.0); 4];
+        assert_eq!(beam.read(&mut out).unwrap(), 4);
+        assert!((out[0] - b[0]).norm() < 1e-6);
+        assert!((out[1] - b[1]).norm() < 1e-6);
+        assert!((out[2] - (a[0] + b[2])).norm() < 1e-6);
+        assert!((out[3] - (a[1] + b[3])).norm() < 1e-6);
+
+        // B arrives two samples early: y[n] = a[n] + b[n+2], and the stream
+        // ends when B runs out rather than padding zeros.
+        let mut opts =
+            BeamOptions::static_weights(Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0));
+        opts.delay_b = -2;
+        let mut beam = live_with(a.clone(), b.clone(), opts);
+        let mut out = vec![Complex32::new(0.0, 0.0); 4];
+        assert_eq!(beam.read(&mut out).unwrap(), 2);
+        assert!((out[0] - (a[0] + b[2])).norm() < 1e-6);
+        assert!((out[1] - (a[1] + b[3])).norm() < 1e-6);
+        assert_eq!(beam.read(&mut out).unwrap(), 0);
+    }
+
+    #[test]
+    fn coherence_recovers_complex_b_to_a_gain() {
+        let a_val = Complex32::new(0.7, -0.2);
+        let b_mult = Complex32::from_polar(0.5, 1.1);
+        let a = vec![a_val; 128];
+        let b = vec![a_val * b_mult; 128];
+        let mut opts =
+            BeamOptions::static_weights(Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0));
+        opts.coherence = true;
+        opts.coherence_time = 0.0; // acquire on the first block
+        opts.coherence_min = 0.1;
+        let mut beam = live_with(a.clone(), b.clone(), opts);
+        let mut out = vec![Complex32::new(0.0, 0.0); 64];
+        // First block is combined with the initial (identity) correction but
+        // estimates the real one.
+        assert_eq!(beam.read(&mut out).unwrap(), 64);
+        // Second block must be phase/amplitude aligned, so B adds coherently.
+        assert_eq!(beam.read(&mut out).unwrap(), 64);
+        for z in &out {
+            assert!((*z - a_val * 2.0).norm() < 1e-4, "{z} vs {}", a_val * 2.0);
+        }
+        let coh = beam.coherence().expect("coherence should be reported");
+        assert!((coh - 1.0).abs() < 1e-4, "coherence {coh}");
+
+        // A reset (as on retune) returns to the identity correction.
+        beam.tune(100e6).unwrap();
+        assert_eq!(beam.tracker.correction, Complex32::new(1.0, 0.0));
+        assert!(beam.tracker.metric.is_nan());
+    }
+
+    #[test]
+    fn low_signal_and_uncorrelated_blocks_bypass_automatic_correction() {
+        // A correlated pair followed by silence and then an orthogonal pair.
+        let mut a = vec![Complex32::new(1.0, 0.0); 32];
+        let mut b = vec![Complex32::from_polar(1.0, 0.8); 32];
+        a.extend(std::iter::repeat(Complex32::new(0.0, 0.0)).take(32));
+        b.extend(std::iter::repeat(Complex32::new(0.0, 0.0)).take(32));
+        a.extend(std::iter::repeat(Complex32::new(1.0, 0.0)).take(32));
+        b.extend((0..32).map(|i| {
+            if i % 2 == 0 {
+                Complex32::new(1.0, 0.0)
+            } else {
+                Complex32::new(-1.0, 0.0)
+            }
+        }));
+        let mut opts =
+            BeamOptions::static_weights(Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0));
+        opts.coherence = true;
+        opts.coherence_time = 0.0;
+        opts.coherence_min = 0.15;
+        let min_coherence = opts.coherence_min;
+        let mut beam = live_with(a, b, opts);
+        let mut out = vec![Complex32::new(0.0, 0.0); 32];
+
+        assert_eq!(beam.read(&mut out).unwrap(), 32);
+        let acquired = beam.tracker.correction;
+        assert!((acquired.norm() - 1.0).abs() < 1e-4);
+        assert!((acquired.arg() + 0.8).abs() < 1e-4, "{}", acquired.arg());
+
+        // Silence: no update, metric reports zero.
+        assert_eq!(beam.read(&mut out).unwrap(), 32);
+        assert_eq!(beam.tracker.correction, acquired);
+        assert_eq!(beam.coherence(), Some(0.0));
+
+        // Uncorrelated: also no update.
+        assert_eq!(beam.read(&mut out).unwrap(), 32);
+        assert_eq!(beam.tracker.correction, acquired);
+        assert!(beam.coherence().unwrap() < min_coherence);
+    }
+
+    #[test]
+    fn coherence_smoothing_uses_the_configured_time_constant() {
+        let fs = 2_400_000.0;
+        let n = 2400;
+        let a = Complex32::new(2.0, 0.0);
+        let b = Complex32::from_polar(1.0, 0.5);
+        let mut tracker = CoherenceTracker::new(true, 1.0, 0.0);
+        let sum_ab = a * b.conj() * n as f32;
+        let power_a = a.norm_sqr() * n as f32;
+        let power_b = b.norm_sqr() * n as f32;
+
+        tracker.observe(sum_ab, power_a, power_b, n, fs);
+        let k = 1.0 - (-(n as f32) / fs as f32).exp();
+        assert!((tracker.metric - 1.0).abs() < 1e-5);
+        // One block moves only a small fraction of the way to the estimate.
+        assert!((tracker.gain - (1.0 + k)).abs() < 1e-5);
+        assert!((tracker.phase + k * 0.5).abs() < 1e-5);
+
+        // Many time constants converge without overshoot.
+        for _ in 0..10_000 {
+            tracker.observe(sum_ab, power_a, power_b, n, fs);
+        }
+        assert!((tracker.gain - 2.0).abs() < 2e-3, "{}", tracker.gain);
+        assert!((tracker.phase + 0.5).abs() < 2e-3, "{}", tracker.phase);
+    }
+
+    #[test]
+    fn offline_file_beam_applies_signed_delay() {
+        use std::io::Write;
+
+        fn write_iq(name: &str, samples: &[(i16, i16)]) -> std::path::PathBuf {
+            let path =
+                std::env::temp_dir().join(format!("ka9q-beam-{}-{name}.raw", std::process::id()));
+            let mut f = std::fs::File::create(&path).unwrap();
+            for (i, q) in samples {
+                f.write_all(&i.to_le_bytes()).unwrap();
+                f.write_all(&q.to_le_bytes()).unwrap();
+            }
+            path
+        }
+
+        let a_path = write_iq("a", &[(1000, 0), (2000, 0), (3000, 0), (4000, 0)]);
+        let b_path = write_iq("b", &[(1000, 0), (2000, 0), (3000, 0), (4000, 0)]);
+        let mut cfg = FrontendConfig::default();
+        cfg.hardware = "beam".into();
+        cfg.beam_a = Some(a_path.clone());
+        cfg.beam_b = Some(b_path.clone());
+        cfg.samprate = 2_400_000.0;
+        cfg.frequency = 100e6;
+        cfg.loop_file = false;
+        cfg.beam_a_delay = 2;
+        // alpha = beta = 1.
+        let mut beam = BeamSource::open(&cfg).unwrap();
+        let mut out = vec![Complex32::new(0.0, 0.0); 4];
+        assert_eq!(beam.read(&mut out).unwrap(), 4);
+        let a0 = 1000.0 / 32768.0;
+        let a1 = 2000.0 / 32768.0;
+        let b0 = 1000.0 / 32768.0;
+        let b1 = 2000.0 / 32768.0;
+        let b2 = 3000.0 / 32768.0;
+        let b3 = 4000.0 / 32768.0;
+        assert!((out[0].re - b0).abs() < 1e-6);
+        assert!((out[1].re - b1).abs() < 1e-6);
+        assert!((out[2].re - (a0 + b2)).abs() < 1e-6);
+        assert!((out[3].re - (a1 + b3)).abs() < 1e-6);
+        let _ = std::fs::remove_file(a_path);
+        let _ = std::fs::remove_file(b_path);
     }
 
     #[test]
@@ -742,6 +1193,11 @@ mod tests {
              a-phase = 90\n\
              b-amp = 0.5\n\
              b-phase = 180\n\
+             a-delay = -3\n\
+             b-delay = 5\n\
+             coherence = auto\n\
+             coherence-time = 2.5\n\
+             coherence-min = 0.3\n\
              [rx-a]\n\
              hardware = sig_gen\n\
              device = antenna-A\n\
@@ -765,6 +1221,11 @@ mod tests {
         assert_eq!(cfg.beam_a_phase, 90.0);
         assert_eq!(cfg.beam_b_amp, 0.5);
         assert_eq!(cfg.beam_b_phase, 180.0);
+        assert_eq!(cfg.beam_a_delay, -3);
+        assert_eq!(cfg.beam_b_delay, 5);
+        assert!(cfg.beam_coherence);
+        assert_eq!(cfg.beam_coherence_time, 2.5);
+        assert_eq!(cfg.beam_coherence_min, 0.3);
         let a = cfg.beam_live_a.as_ref().unwrap();
         let b = cfg.beam_live_b.as_ref().unwrap();
         assert_eq!(a.hardware, "sig_gen");
@@ -798,6 +1259,25 @@ mod tests {
         assert_eq!(cfg.beam_live_b_section.as_deref(), Some("b"));
         assert_eq!(cfg.beam_live_a.as_ref().unwrap().hardware, "sig_gen");
         assert_eq!(cfg.beam_live_b.as_ref().unwrap().hardware, "sig_gen");
+    }
+
+    #[test]
+    fn beam_live_rejects_bad_alignment_settings() {
+        for (extra, want) in [
+            ("a-delay = 1.5\n", "integer"),
+            ("b-delay = 999999999\n", "within"),
+            ("coherence = maybe\n", "coherence must be"),
+            ("coherence-time = -1\n", "non-negative"),
+            ("coherence-min = 2\n", "between 0 and 1"),
+        ] {
+            let d = Dictionary::parse(&format!(
+                "[global]\nhardware = beam-live\n[beam-live]\n{extra}\
+                 [a]\nhardware = sig_gen\n[b]\nhardware = sig_gen\n"
+            ))
+            .unwrap();
+            let err = FrontendConfig::from_dictionary(&d).unwrap_err().to_string();
+            assert!(err.contains(want), "{extra}: {err}");
+        }
     }
 
     #[test]
