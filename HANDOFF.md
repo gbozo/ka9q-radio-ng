@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **491 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **493 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -103,9 +103,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   (`--sync-*`), 500 Hz I/Q notch, resync/short files, `-E`/`-q`/`-Y`, the
   C shared-memory diagnostic block, raw-arrival RTP diagnostics before
   resequencing, and the per-second `check_stream_skew()` log.  Status beacons
-  are drained with the bounded non-blocking `AudioStream::poll_status()` after
-  each data receive attempt and applied to existing sessions, so the skew
-  clock advances during status-only periods even when no audio packets arrive.
+  are serviced by `AudioStream::recv_with_status()`, which polls the data and
+  status descriptors together, and are applied to existing sessions, so the
+  skew clock advances during status-only periods even when no audio packets
+  arrive.
   Non-`-W` recording still uses pcmrecord.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   status extension TLVs.
@@ -164,8 +165,8 @@ See `PARITY_LOG.md` open items. Highlights:
   timestamp-jump/marker/queue reset abandons only the reset session's queued
   frames.  Per-session `wptr`/`qlen`, timestamp-jump trim/silence,
   marker/restart resets, 0..1.5 s bounds and callback-clock accounting are
-  preserved; join/leave reuses slots while keeping ring memory valid for the
-  callback.
+  preserved.  The callback applies C's `opus_pcm_soft_clip()` and slot reuse
+  waits one callback epoch so a recycled ring cannot contribute stale audio.
 
 ## External-tooling caveat
 

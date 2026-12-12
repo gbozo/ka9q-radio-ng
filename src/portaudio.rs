@@ -676,6 +676,10 @@ struct SessionSlot {
     ring: AtomicPtr<SessionRing>,
     active: AtomicBool,
     ssrc: AtomicU32,
+    /// Ring generation when this slot was last joined.  The callback skips a
+    /// slot that joined during the current callback, so a reused slot cannot
+    /// contribute stale/partially cleared audio for one buffer.
+    ready_epoch: AtomicU64,
 }
 
 #[derive(Default)]
@@ -693,6 +697,9 @@ pub struct SessionRings {
     registry: Mutex<RegistryState>,
     channels: usize,
     rate: u32,
+    /// Callback generation, used to keep a just-reused slot out of the
+    /// callback that may have observed its old data.
+    epoch: AtomicU64,
 }
 
 /// Aggregate result of one callback read across all sessions.
@@ -724,6 +731,7 @@ impl SessionRings {
                 ring: AtomicPtr::new(std::ptr::null_mut()),
                 active: AtomicBool::new(false),
                 ssrc: AtomicU32::new(0),
+                ready_epoch: AtomicU64::new(0),
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -737,6 +745,7 @@ impl SessionRings {
             }),
             channels,
             rate,
+            epoch: AtomicU64::new(0),
         })
     }
 
@@ -772,6 +781,8 @@ impl SessionRings {
             }
         };
         let slot = &self.slots[index];
+        slot.ready_epoch
+            .store(self.epoch.load(Ordering::Acquire), Ordering::Release);
         slot.ring
             .store(Arc::as_ptr(&ring).cast_mut(), Ordering::Release);
         slot.ssrc.store(ssrc, Ordering::Relaxed);
@@ -800,12 +811,33 @@ impl SessionRings {
             .count()
     }
 
+    /// Start a callback generation.  A slot joined after this point carries
+    /// the new epoch and is skipped until the next callback.
+    pub fn next_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Sum every active session at `rptr` into `out` (which must be zeroed
     /// first), counting per-session shortfalls.
     pub fn sum_at(&self, rptr: u64, frames: usize, out: &mut [f32]) -> MixRead {
+        self.sum_at_epoch(rptr, frames, out, u64::MAX)
+    }
+
+    fn sum_at_epoch(
+        &self,
+        rptr: u64,
+        frames: usize,
+        out: &mut [f32],
+        callback_epoch: u64,
+    ) -> MixRead {
         let mut read = MixRead::default();
         for slot in self.slots.iter() {
             if !slot.active.load(Ordering::Acquire) {
+                continue;
+            }
+            // A slot joined during this callback may still be clearing the
+            // previous session's ring; leave it silent until the next one.
+            if slot.ready_epoch.load(Ordering::Acquire) >= callback_epoch {
                 continue;
             }
             let ptr = slot.ring.load(Ordering::Acquire);
@@ -870,6 +902,8 @@ impl SessionRings {
 struct CallbackState {
     rings: Arc<SessionRings>,
     clock: Arc<PlaybackClock>,
+    /// Per-channel state for C's `opus_pcm_soft_clip()`.
+    softclip: [f32; 2],
 }
 
 /// Snapshot of playback health for status reporting.
@@ -956,6 +990,7 @@ impl PortAudioOutput {
         let mut state = Box::new(CallbackState {
             rings: Arc::clone(&rings),
             clock: Arc::clone(&clock),
+            softclip: [0.0; 2],
         });
 
         let params = PaStreamParameters {
@@ -1174,7 +1209,7 @@ unsafe extern "C" fn pa_callback(
     if output.is_null() || user_data.is_null() {
         return PA_ABORT;
     }
-    let state = &*(user_data as *const CallbackState);
+    let state = &mut *(user_data as *mut CallbackState);
     let frames = frames_per_buffer as usize;
     if frames == 0 {
         return PA_CONTINUE;
@@ -1190,14 +1225,88 @@ unsafe extern "C" fn pa_callback(
     // depth while this buffer plays see the elapsed portion (C's
     // Last_callback_time).
     state.clock.begin_callback(frames, dac_delay);
+    let callback_epoch = state.rings.next_epoch();
     let rptr = state.clock.frames_played();
     let out = std::slice::from_raw_parts_mut(output as *mut f32, samples);
-    // C clears the output buffer, then sums every active session at the same
-    // absolute read position.  Missing sessions/frames remain silence.
     out.fill(0.0);
-    let read = state.rings.sum_at(rptr, frames, out);
+    let read = state.rings.sum_at_epoch(rptr, frames, out, callback_epoch);
+    soft_clip(out, channels, &mut state.softclip);
     state.clock.finish_callback(frames, read.frames_with_audio);
     PA_CONTINUE
+}
+
+/// Port of libopus `opus_pcm_soft_clip()` used by C `monitor` after summing
+/// all session rings.  `mem` carries the nonlinearity state between blocks.
+fn soft_clip(buffer: &mut [f32], channels: usize, mem: &mut [f32; 2]) {
+    if channels == 0 || buffer.is_empty() {
+        return;
+    }
+    for sample in buffer.iter_mut() {
+        *sample = sample.clamp(-2.0, 2.0);
+    }
+    let frames = buffer.len() / channels;
+    for c in 0..channels.min(2) {
+        let mut a = mem[c];
+        let mut i = 0usize;
+        while i < frames && buffer[i * channels + c] * a >= 0.0 {
+            let x = buffer[i * channels + c];
+            buffer[i * channels + c] = x + a * x * x;
+            i += 1;
+        }
+        let x0 = buffer[c];
+        let mut curr = 0usize;
+        loop {
+            let mut peak_pos;
+            let mut i = curr;
+            while i < frames && !(buffer[i * channels + c] > 1.0 || buffer[i * channels + c] < -1.0)
+            {
+                i += 1;
+            }
+            if i == frames {
+                a = 0.0;
+                break;
+            }
+            peak_pos = i;
+            let mut start = i;
+            let mut end = i;
+            let mut maxval = buffer[i * channels + c].abs();
+            while start > 0 && buffer[i * channels + c] * buffer[(start - 1) * channels + c] >= 0.0
+            {
+                start -= 1;
+            }
+            while end < frames && buffer[i * channels + c] * buffer[end * channels + c] >= 0.0 {
+                if buffer[end * channels + c].abs() > maxval {
+                    maxval = buffer[end * channels + c].abs();
+                    peak_pos = end;
+                }
+                end += 1;
+            }
+            let special = start == 0 && buffer[i * channels + c] * buffer[c] >= 0.0;
+            a = (maxval - 1.0) / (maxval * maxval);
+            a += a * 2.4e-7;
+            if buffer[i * channels + c] > 0.0 {
+                a = -a;
+            }
+            for j in start..end {
+                let x = buffer[j * channels + c];
+                buffer[j * channels + c] = x + a * x * x;
+            }
+            if special && peak_pos >= 2 {
+                let mut offset = x0 - buffer[c];
+                let delta = offset / peak_pos as f32;
+                for j in curr..peak_pos {
+                    offset -= delta;
+                    let x = buffer[j * channels + c] + offset;
+                    buffer[j * channels + c] = x.clamp(-1.0, 1.0);
+                }
+            }
+            curr = end;
+            if curr == frames {
+                break;
+            }
+        }
+        mem[c] = a;
+    }
 }
 
 /// Enumerate PortAudio output devices.  Returns the devices and, if known,
@@ -1237,9 +1346,25 @@ mod tests {
             CallbackState {
                 rings: Arc::clone(rings),
                 clock: Arc::clone(&clock),
+                softclip: [0.0; 2],
             },
             clock,
         )
+    }
+
+    #[test]
+    fn soft_clip_matches_opus_bounds_and_continuity() {
+        let mut mem = [0.0f32; 2];
+        let mut block = [2.5f32, -2.5, 0.5, -0.5, 1.5, -1.5];
+        soft_clip(&mut block, 2, &mut mem);
+        assert!(block.iter().all(|s| s.abs() <= 1.0), "{block:?}");
+        // The soft-clip nonlinearity applies to the whole zero-crossing
+        // segment, so small samples in the same segment move too.
+        assert!(block[2] > 0.0 && block[3] < 0.0);
+        // A following frame continues the previous channel's nonlinearity.
+        let mut next = [-2.0f32, 2.0, 1.2, -1.2];
+        soft_clip(&mut next, 2, &mut mem);
+        assert!(next.iter().all(|s| s.abs() <= 1.0), "{next:?}");
     }
 
     #[test]

@@ -27,10 +27,10 @@ Working rules for this pass:
 ## Checkpoints
 
 - `2026-12-12` WD stream-skew trigger during status-only periods:
-  `AudioStream::poll_status()` is now a public bounded non-blocking drain;
-  `wd-record` calls it after every data receive attempt and refreshes existing
-  sessions from `status_channels`, so fresh status beacons advance the skew
-  clock even when no audio packets arrive.
+  `AudioStream::recv_with_status()` polls the data and status descriptors
+  together; `wd-record` refreshes existing sessions from `status_channels`, so
+  fresh status beacons advance the skew clock even when no audio packets
+  arrive.
   C's `check_stream_skew()` `last_skew_ns` gate is ported as the pure
   `wd::StreamSkewGate`, with tests covering status-only intervals, active/idle
   filtering and the 1 Hz gate without sockets.
@@ -43,9 +43,10 @@ Working rules for this pass:
   abandoned without disturbing other sessions.  Join/leave reuses fixed slots
   while keeping ring storage valid for the callback, and underrun/overrun,
   timestamp jump, marker/restart and callback-clock accounting are unchanged.
-  Hardware-free tests cover two-session summation with different writes,
-  join/leave reuse, underrun/overrun, playout-cushion resets and reset
-  isolation.
+  The callback applies C's `opus_pcm_soft_clip()`, and a slot reused during a
+  callback is skipped until the next epoch.  Hardware-free tests cover
+  two-session summation with different writes, join/leave reuse,
+  underrun/overrun, playout-cushion resets and reset isolation.
 - `2026-12-12` monitor PortAudio per-session playout clock: each SSRC now
   carries C's `wptr`/`qlen` state against the callback frame clock.  RTP
   timestamp jumps move the write cursor and insert silence or trim newest
@@ -199,7 +200,7 @@ Working rules for this pass:
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 491 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 493 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 

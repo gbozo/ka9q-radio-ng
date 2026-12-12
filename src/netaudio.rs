@@ -659,6 +659,63 @@ impl AudioStream {
         }
     }
 
+    /// Receive data while polling the status socket too, like C's
+    /// `input_loop()` single `poll()` over both descriptors.  A status-only
+    /// interval returns `Ok(None)` after ingesting beacons, so callers that
+    /// need a periodic status clock (notably `wd-record`'s skew log) are not
+    /// blocked on the data socket's longer read timeout.
+    pub fn recv_with_status(&mut self, timeout: Duration) -> Result<Option<AudioPacket>> {
+        if let Some(packet) = self.drain_ready() {
+            return Ok(Some(packet));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut fds = Vec::with_capacity(2);
+            fds.push(libc::pollfd {
+                fd: self.recv.socket().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let status_fd = self
+                .status
+                .as_ref()
+                .map(|s| s.socket().as_raw_fd())
+                .unwrap_or(-1);
+            if status_fd >= 0 {
+                fds.push(libc::pollfd {
+                    fd: status_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    return Ok(None);
+                }
+                return Err(Error::Io(e));
+            }
+            if rc == 0 {
+                return Ok(None);
+            }
+            if status_fd >= 0 && fds[1].revents & libc::POLLIN != 0 {
+                self.poll_status();
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                return self.recv();
+            }
+            Ok(self.drain_ready())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = timeout;
+            self.recv()
+        }
+    }
+
     /// Blocking receive with a deadline.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<AudioPacket>> {
         let end = Instant::now() + timeout;
@@ -874,6 +931,26 @@ mod tests {
         assert_eq!(ch.output_encoding, Encoding::F32Le);
         // The status-only interval must not fabricate an audio packet.
         assert!(stream.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn recv_with_status_wakes_on_status_without_audio() {
+        let data = UdpReceiver::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+        let status = UdpReceiver::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+        status.socket().set_nonblocking(true).unwrap();
+        let status_addr = status.local_addr().unwrap();
+        let mut stream = AudioStream::from_receiver(data, Some(status), 24_000, 1);
+        let pkt = status_packet(0xdef, 118, 48_000, 2, Encoding::F32Le);
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&pkt, status_addr).unwrap();
+        let start = Instant::now();
+        let out = stream.recv_with_status(Duration::from_millis(500)).unwrap();
+        assert!(out.is_none(), "status beacon must not fabricate audio");
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "status must wake before the data read timeout"
+        );
+        assert!(stream.status_channels.contains_key(&0xdef));
     }
 
     #[test]

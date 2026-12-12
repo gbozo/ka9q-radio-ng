@@ -770,16 +770,10 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
         if shutdown_requested() {
             break;
         }
-        let received = stream.recv();
-        // C's input_loop() polls the data and status sockets together.  The
-        // data read can block for the socket timeout, so drain status here as
-        // well; status-only periods then still advance the status clocktime
-        // and run check_stream_skew() at ~1 Hz without busy-spinning.
-        stream.poll_status();
-        // C updates each session's `chan` from every status beacon, then calls
-        // check_stream_skew() from the status path.  Refresh the existing
-        // sessions here too, so their status clocktime advances even when no
-        // data packets arrive.
+        let received = stream.recv_with_status(std::time::Duration::from_secs(1));
+        // C's input_loop() polls the data and status sockets together; the
+        // helper above already drained status beacons, including during
+        // status-only intervals.
         refresh_session_status(&mut sessions, &stream.status_channels);
 
         // C calls wd_check() from input_loop() as each datagram is read from
