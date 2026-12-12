@@ -69,7 +69,10 @@ and Funcube are supported through SoapySDR when `hardware = soapy`.
 `a-amp`/`a-phase` and `b-amp`/`b-phase` weights as C.  `hardware = beam-live`
 combines two live front ends instead, each configured in its own `[a]`/`[b]`
 section.  Both inputs must report the same actual sample rate and frequency;
-mismatches are rejected rather than resampled or silently mixed.  `spur =
+mismatches are rejected rather than resampled or silently mixed.  On an
+ordinary complex source, a channel or preset with `beam = yes` also applies
+C's per-channel `filter.c` weights in the downconverter; real-input and
+real-output filters ignore them, as C does.  `spur =
 14.074m,...` enables the input-FFT coherent spur notches.
 
 ```ini

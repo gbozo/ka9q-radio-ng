@@ -1,5 +1,24 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-12 — per-channel C beam weights in the complex filter
+
+Closed the remaining per-channel beam gap:
+
+- `FilterOutput` now carries C's `beam`, `alpha` and `beta` state.  The
+  complex->complex selector applies `alpha*X[k] + beta*conj(X[N-k])` when
+  `beam` is set, with C's literal DC/Nyquist special case
+  `(alpha+beta)*Re(X) + (alpha-beta)*Im(X)`.
+- `ChannelConfig::beam_weights()` (A/B) is converted by
+  `set_filter_weights()` (`alpha = (a - jb)/2`, `beta = (a + jb)/2`) and
+  wired into the main filter at construction, rebuild, and live
+  preset/filter refreshes.  `filter2` never receives beam weights, matching C.
+- Beam is applied only for complex input and complex output.  Real-input and
+  real-output paths keep their normal bin selection and do not read the
+  weights.
+- Tests cover distinct I/Q inputs with 90/180-degree phases, the DC/Nyquist
+  special bins, the unchanged non-beam path, beam ignored outside
+  complex->complex, live weight changes and live preset updates.
+
 ## 2026-12-12 — monitor PortAudio per-session output rings
 
 Removed the last PortAudio architectural difference from C `monitor`:

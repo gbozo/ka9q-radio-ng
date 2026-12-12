@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **496 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **502 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -124,10 +124,11 @@ spectrum poll destinations, Opus `OUTPUT_SAMPLES`, preset TTL/update,
 `FIRST_LO`, dynamic-channel defaults, RTP re-priming, `GAIN`/AGC semantics,
 Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
 
-Still open: per-channel C `beam` weights on ordinary dual-I/Q channels, full
-RDS2 version-C/extra-stream semantics, live-preset updates for spectrum/RDS
-geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing, and the
-larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
+Still open: full RDS2 version-C/extra-stream semantics, live-preset updates for
+spectrum/RDS geometry, narrowband spectrum publish cadence, TMC EAG/LTN
+clearing, and the larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
+Per-channel C `beam` weights are now applied by the main complex->complex
+filter; see the parity log.
 
 ## Known accepted gaps
 
@@ -136,7 +137,11 @@ See `PARITY_LOG.md` open items. Highlights:
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
 - Beam weights are used by the two-file `hardware = beam` source and by the
-  live two-front-end `hardware = beam-live` source.  Both support signed
+  live two-front-end `hardware = beam-live` source.  The ordinary single-input
+  complex->complex filter also applies C's per-channel `beam` weights
+  (`a-amp`/`a-phase`/`b-amp`/`b-phase`, including the filter.c DC/Nyquist
+  special bins); real-input and real-output filters ignore them, as in C.
+  Both external beam paths support signed
   per-input sample delays (`a-delay`/`b-delay`) before weighting and an
   optional `coherence = auto` tracker that estimates the slow B-to-A complex
   gain by block correlation and applies it before the user weights.  The
@@ -147,9 +152,6 @@ See `PARITY_LOG.md` open items. Highlights:
   resampling.  It cannot make two free-running devices phase-coherent: a
   shared reference clock/LO is still required, and only a deterministic delay
   and slowly varying observable phase/amplitude differences can be removed.
-  Per-channel `beam` weights in the single-input FFT path remain parsed but
-  unused, matching the C filter only when the source is a dual-real-channel
-  device such as Fobos direct sampling.
 - SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.
 - Monitor playback now defaults to a runtime `dlopen` PortAudio output; the

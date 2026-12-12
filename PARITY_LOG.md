@@ -26,6 +26,17 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` per-channel complex beam weights: the main downconverter now
+  applies C's `filter.c` complex->complex beam synthesis for channels with
+  `beam = yes`.  `a-amp`/`a-phase` and `b-amp`/`b-phase` are converted by
+  `set_filter_weights()` (`alpha = (a - jb)/2`, `beta = (a + jb)/2`) and used
+  as `alpha*X[k] + beta*conj(X[N-k])`; DC and even-length Nyquist bins use
+  C's literal `(alpha+beta)*Re(X) + (alpha-beta)*Im(X)` special case.  The
+  weights are applied only to complex-input/complex-output filters, refreshed
+  by live preset/filter updates, and never passed to `filter2`.  New tests
+  cover distinct I/Q inputs with 90/180-degree phases, the special bins,
+  the unchanged non-beam path, real input/output ignoring beam, and live
+  weight/preset updates.
 - `2026-12-12` WD stream-skew trigger during status-only periods:
   `AudioStream::recv_with_status()` polls the data and status descriptors
   together; `wd-record` refreshes existing sessions from `status_channels`, so
@@ -170,9 +181,11 @@ RDS2.  Remaining findings are tracked in HANDOFF.
    location decryption (`tmc-key = ENCID:KEY`) and optional 66.5/76 kHz RDS2
    carriers (`rds2 = yes`) are in.  A standalone `rdsd` remains.
 2. Config/modes: per-channel beam weights and GlobalConfig are parsed.  The
-   single-input filter still does not consume per-channel weights, but
-   `hardware = beam-live` provides a live two-front-end combiner using the
-   front-end `a-amp`/`a-phase`/`b-amp`/`b-phase` weights.  `advertise`/`dns`/
+   main complex->complex filter now applies the per-channel weights exactly
+   as C `filter.c` does (including the DC/Nyquist special bins); real-input or
+   real-output filters ignore them.  `hardware = beam-live` remains a separate
+   live two-front-end combiner using the front-end
+   `a-amp`/`a-phase`/`b-amp`/`b-phase` weights.  `advertise`/`dns`/
    `static` are wired to the Avahi helper, with static mode requiring write
    access to /etc/avahi.
 3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump/opusd/opussend
@@ -204,13 +217,13 @@ RDS2.  Remaining findings are tracked in HANDOFF.
    cadence, DNS gating, Avahi, TTL-0 loopback and IGMP output joins now match C.
    A dedicated metadata socket for split data/status interfaces is still absent.
 9. Convergence audit found no remaining P0/P1 issues.  Residual P2s:
-   per-sender receiver payload maps, full RDS databases/rdsd, beam combining,
-   SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting,
+   per-sender receiver payload maps, full RDS databases/rdsd, two-device live
+   beam coherence, SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting,
    per-session clock-drift tracking in monitor, full in-place command
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 496 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 502 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 

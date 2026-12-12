@@ -320,6 +320,13 @@ pub struct FilterOutput {
     /// the software equivalent of FFTW's c2r transform and is required for
     /// `wfm.c`'s `mono.output.r` path.
     pub output_real: bool,
+    /// Complex beam synthesis (`filter.c` `slave->beam`).  Only used by the
+    /// complex-input/complex-output path, exactly as in C.
+    pub beam: bool,
+    /// Beam synthesis coefficient (`filter.c` `slave->alpha`).
+    pub alpha: Complex32,
+    /// Beam synthesis coefficient (`filter.c` `slave->beta`).
+    pub beta: Complex32,
     response: Vec<Complex32>,
     plan: Arc<FftPlan>,
     /// Fine-tuning NCO phase (1/2^64 cycle units), just like `chan->fine_phase`.
@@ -377,6 +384,11 @@ impl FilterOutput {
             fine_offset: 0.0,
             isb: false,
             output_real: false,
+            // C's create_filter_output() calls set_filter_weights(1.0, 0.0)
+            // before the caller overrides them; beam stays false until then.
+            beam: false,
+            alpha: Complex32::new(0.5, 0.0),
+            beta: Complex32::new(0.5, 0.0),
             response: vec![Complex32::new(0.0, 0.0); out_points],
             plan,
             fine_phase: 0,
@@ -436,6 +448,29 @@ impl FilterOutput {
             if self.response.iter().any(|z| z.norm_sqr() > 0.0) {
                 self.build_response();
             }
+        }
+    }
+
+    /// C `set_filter_weights()`: turn caller-facing I/Q weights into the
+    /// `alpha`/`beta` pair used by the beam synthesis path.
+    ///
+    /// `i_weight`/`q_weight` are the complex weights for the two real input
+    /// streams (C's `a_weight`/`b_weight` in `modes.c`), so the names follow
+    /// the C function even though this port exposes them as A/B in config.
+    pub fn set_beam_weights(&mut self, i_weight: Complex32, q_weight: Complex32) {
+        let i = Complex32::new(0.0, 1.0);
+        self.alpha = 0.5 * (i_weight - i * q_weight);
+        self.beta = 0.5 * (i_weight + i * q_weight);
+    }
+
+    /// Apply `chan->filter.beam` and its weights (`radio.c` `demod_thread`).
+    ///
+    /// `i_weight`/`q_weight` are `ChannelConfig::beam_weights()`'s A/B pair.
+    /// The weights are only consulted by the complex->complex selector.
+    pub fn set_beam(&mut self, beam: bool, i_weight: Complex32, q_weight: Complex32) {
+        self.beam = beam;
+        if beam {
+            self.set_beam_weights(i_weight, q_weight);
         }
     }
 
@@ -531,27 +566,10 @@ impl FilterOutput {
             // That path also enforces real DC/Nyquist bins.
             self.select_real_output(frame);
         } else {
-            let n_in = frame.points as i64;
             if self.input_real {
                 self.select_real_bins(frame);
             } else {
-                let start = self.shift as i64 - (n_out as i64) / 2;
-                let half = n_out / 2;
-                // Match filter.c's complex->complex case: bin indexes outside
-                // the master spectrum are zero, not wrapped (important when a
-                // channel interpolates to a rate higher than the front end).
-                let lo = -(n_in / 2);
-                let hi = lo + n_in;
-                for i in 0..n_out {
-                    let q = start + i as i64;
-                    let dst = (i + half) % n_out;
-                    if q < lo || q >= hi {
-                        self.work[dst] = Complex32::new(0.0, 0.0);
-                    } else {
-                        let src = if q < 0 { q + n_in } else { q };
-                        self.work[dst] = frame.spectrum[src as usize] * self.response[dst];
-                    }
-                }
+                self.select_complex_bins(frame);
             }
             // Independent sideband: unpack LSB and USB into I and Q.  This is
             // the same operation as the `slave->isb` block in filter.c.
@@ -579,6 +597,56 @@ impl FilterOutput {
             }
         }
         self.plan.inverse(&mut self.work);
+    }
+
+    /// `filter.c` complex->complex bin selection.
+    ///
+    /// Without beamforming this is a plain copy of the selected input bins
+    /// times the response.  With `beam` set it applies C's synthesis formula
+    ///
+    /// ```text
+    /// alpha * X[k] + beta * conj(X[N-k])
+    /// ```
+    ///
+    /// at every non-self-conjugate bin.  The DC and (even-length) Nyquist bins
+    /// are self-conjugate, and C handles them separately as
+    /// `(alpha+beta)*Re(X) + (alpha-beta)*Im(X)`; that formula is reproduced
+    /// literally here (it is not the same as substituting `N-k == k` into the
+    /// general expression).
+    fn select_complex_bins(&mut self, frame: &InputFrame) {
+        let n_out = self.out_points;
+        let n_in = frame.points as i64;
+        let start = self.shift as i64 - (n_out as i64) / 2;
+        let half = n_out / 2;
+        // Match filter.c's complex->complex case: bin indexes outside the
+        // master spectrum are zero, not wrapped (important when a channel
+        // interpolates to a rate higher than the front end).
+        let lo = -(n_in / 2);
+        let hi = lo + n_in;
+        for i in 0..n_out {
+            let q = start + i as i64;
+            let dst = (i + half) % n_out;
+            if q < lo || q >= hi {
+                self.work[dst] = Complex32::new(0.0, 0.0);
+                continue;
+            }
+            let src = if q < 0 { q + n_in } else { q };
+            let x = frame.spectrum[src as usize];
+            let y = if self.beam {
+                let alpha = self.alpha;
+                let beta = self.beta;
+                if src == 0 || (n_in % 2 == 0 && src == n_in / 2) {
+                    // C's special self-conjugate branch (filter.c:820-823).
+                    (alpha + beta) * x.re + (alpha - beta) * x.im
+                } else {
+                    let mirror = frame.spectrum[(n_in - src) as usize].conj();
+                    alpha * x + beta * mirror
+                }
+            } else {
+                x
+            };
+            self.work[dst] = y * self.response[dst];
+        }
     }
 
     /// filter.c real->complex bin selection.  Real inputs carry Hermitian
@@ -813,6 +881,67 @@ pub fn apply_window(buffer: &mut [Complex32], window: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modes::ChannelConfig;
+
+    /// Naive forward DFT with the same sign convention as [`plan`].
+    fn naive_dft(x: &[f32]) -> Vec<Complex32> {
+        let n = x.len();
+        (0..n)
+            .map(|k| {
+                let mut sum = Complex32::new(0.0, 0.0);
+                for (j, &v) in x.iter().enumerate() {
+                    let a = -TAU * k as f32 * j as f32 / n as f32;
+                    sum += Complex32::new(a.cos(), a.sin()) * v;
+                }
+                sum
+            })
+            .collect()
+    }
+
+    fn input_frame(spectrum: Vec<Complex32>) -> InputFrame {
+        let points = spectrum.len();
+        InputFrame {
+            jobnum: 0,
+            sample_index: 0,
+            block_len: points,
+            points,
+            spectrum,
+        }
+    }
+
+    /// An 8-bin input / 9-bin output complex filter with response all ones.
+    fn beam_probe(n_out: usize) -> FilterOutput {
+        let spec = InputSpec {
+            block_len: 8,
+            impulse_len: 1,
+            points: 8,
+            overlap: 2,
+            input_real: false,
+        };
+        let mut out = FilterOutput::with_len(spec, 8, n_out, 8.0);
+        out.response = vec![Complex32::new(1.0, 0.0); n_out];
+        out.set_tuning(0, 0.0);
+        out
+    }
+
+    /// Output bin selected for an input bin in the 8 -> `n_out` test geometry.
+    fn output_bin_for_source(src: i64, n_in: i64, n_out: i64) -> Option<usize> {
+        let start = -n_out / 2;
+        let half = n_out / 2;
+        let lo = -(n_in / 2);
+        let hi = lo + n_in;
+        for i in 0..n_out {
+            let q = start + i;
+            if q < lo || q >= hi {
+                continue;
+            }
+            let s = if q < 0 { q + n_in } else { q };
+            if s == src {
+                return Some(((i + half) % n_out) as usize);
+            }
+        }
+        None
+    }
 
     #[test]
     fn channel_filter_passes_tone_at_center() {
@@ -1255,6 +1384,187 @@ mod tests {
         assert!(
             last < first * 0.05,
             "notch left bin {bin} at {last} (first {first})"
+        );
+    }
+
+    /// Beam weights from `a-amp`/`a-phase`/`b-amp`/`b-phase` combine two
+    /// distinct real inputs.  The frequency-domain operation is
+    /// `alpha*X[k] + beta*conj(X[N-k])`, which for `X = FFT(I + jQ)` equals
+    /// `a_weight*FFT(I) + b_weight*FFT(Q)` at every non-self-conjugate bin.
+    #[test]
+    fn beam_combines_distinct_i_and_q_with_phase_weights() {
+        let n = 8usize;
+        let i: Vec<f32> = vec![0.25, -0.5, 0.75, 0.1, -0.2, 0.3, -0.4, 0.6];
+        let q: Vec<f32> = vec![-0.1, 0.4, -0.3, 0.8, 0.2, -0.6, 0.5, -0.7];
+        let i_dft = naive_dft(&i);
+        let q_dft = naive_dft(&q);
+        let spectrum: Vec<Complex32> = (0..n)
+            .map(|k| i_dft[k] + Complex32::new(0.0, 1.0) * q_dft[k])
+            .collect();
+
+        let mut cfg = ChannelConfig::default();
+        cfg.beam = true;
+        cfg.a_amp = 2.0;
+        cfg.a_phase = 90.0;
+        cfg.b_amp = 0.5;
+        cfg.b_phase = 180.0;
+        let (a, b) = cfg.beam_weights();
+        assert!((a - Complex32::new(0.0, 2.0)).norm() < 1e-6);
+        assert!((b - Complex32::new(-0.5, 0.0)).norm() < 1e-6);
+
+        let mut out = beam_probe(9);
+        out.set_beam(true, a, b);
+        out.select_complex_bins(&input_frame(spectrum));
+
+        let n_in = n as i64;
+        let n_out = out.out_points as i64;
+        for src in 1..n_in - 1 {
+            let Some(dst) = output_bin_for_source(src, n_in, n_out) else {
+                continue;
+            };
+            // DC/Nyquist use C's special branch and are tested separately.
+            if src == 0 || (n_in % 2 == 0 && src == n_in / 2) {
+                continue;
+            }
+            let expected = a * i_dft[src as usize] + b * q_dft[src as usize];
+            assert!(
+                (out.work[dst] - expected).norm() < 1e-5,
+                "bin {src} (dst {dst}): got {:?}, expected {:?}",
+                out.work[dst],
+                expected
+            );
+        }
+    }
+
+    /// C special-cases the self-conjugate DC and Nyquist bins.  It uses
+    /// `(alpha+beta)*Re(X) + (alpha-beta)*Im(X)` literally, which is not the
+    /// same as substituting `N-k == k` into the general complex formula.
+    #[test]
+    fn beam_dc_and_nyquist_bins_use_c_special_case() {
+        let n = 8usize;
+        let mut spectrum = vec![Complex32::new(0.0, 0.0); n];
+        spectrum[0] = Complex32::new(1.5, -0.75);
+        spectrum[4] = Complex32::new(-0.25, 0.6);
+        let a = Complex32::new(0.5, 1.5);
+        let b = Complex32::new(-0.25, 0.75);
+
+        let mut out = beam_probe(9);
+        // Test the special-bin formula directly with chosen alpha/beta.
+        out.beam = true;
+        out.alpha = a;
+        out.beta = b;
+        out.select_complex_bins(&input_frame(spectrum.clone()));
+
+        let n_in = n as i64;
+        let n_out = out.out_points as i64;
+        for src in [0i64, 4] {
+            let dst = output_bin_for_source(src, n_in, n_out).unwrap();
+            let x = spectrum[src as usize];
+            let expected = (a + b) * x.re + (a - b) * x.im;
+            assert!(
+                (out.work[dst] - expected).norm() < 1e-6,
+                "self-conjugate bin {src} (dst {dst}): got {:?}, expected {:?}",
+                out.work[dst],
+                expected
+            );
+        }
+    }
+
+    /// With `beam` off the complex selector is still a plain copy of the
+    /// selected bins multiplied by the response.
+    #[test]
+    fn non_beam_complex_selection_is_unchanged() {
+        let n = 8usize;
+        let spectrum: Vec<Complex32> = (0..n)
+            .map(|k| Complex32::new(0.1 * k as f32 + 0.3, -0.05 * k as f32 - 0.2))
+            .collect();
+        let a = Complex32::new(0.5, 1.5);
+        let b = Complex32::new(-0.25, 0.75);
+        let mut out = beam_probe(9);
+        out.response = (0..out.out_points)
+            .map(|k| Complex32::new(1.0 + k as f32 * 0.01, -0.3))
+            .collect();
+        out.set_beam(false, a, b);
+        out.select_complex_bins(&input_frame(spectrum.clone()));
+
+        let n_in = n as i64;
+        let n_out = out.out_points as i64;
+        for src in 0..n_in {
+            let Some(dst) = output_bin_for_source(src, n_in, n_out) else {
+                continue;
+            };
+            let expected = spectrum[src as usize] * out.response[dst];
+            assert!(
+                (out.work[dst] - expected).norm() < 1e-6,
+                "non-beam bin {src} (dst {dst}): got {:?}, expected {:?}",
+                out.work[dst],
+                expected
+            );
+        }
+    }
+
+    /// C applies beam weights only when both the input and output are complex.
+    /// Setting `beam` on a real-input or real-output filter must not perturb
+    /// the normal real bin selector.
+    #[test]
+    fn beam_is_ignored_outside_complex_to_complex() {
+        let n = 8usize;
+        let spectrum: Vec<Complex32> = (0..n)
+            .map(|k| Complex32::new(0.1 * k as f32 + 0.3, -0.05 * k as f32 - 0.2))
+            .collect();
+        let frame = input_frame(spectrum);
+        let weights = (Complex32::new(1.0, 2.0), Complex32::new(-0.5, 0.25));
+        for (input_real, output_real) in [(true, false), (false, true), (true, true)] {
+            let make = || {
+                let spec = InputSpec {
+                    block_len: 8,
+                    impulse_len: 1,
+                    points: 8,
+                    overlap: 2,
+                    input_real,
+                };
+                let mut f = FilterOutput::with_len(spec, 8, 9, 8.0);
+                f.set_output_real(output_real);
+                f.response = vec![Complex32::new(1.0, 0.0); f.out_points];
+                f.set_tuning(0, 0.0);
+                f
+            };
+            let mut on = make();
+            on.set_beam(true, weights.0, weights.1);
+            on.select_and_ifft(&frame);
+            let mut off = make();
+            off.set_beam(false, weights.0, weights.1);
+            off.select_and_ifft(&frame);
+            assert_eq!(
+                on.work, off.work,
+                "beam must be ignored for input_real={input_real}, output_real={output_real}"
+            );
+        }
+    }
+
+    /// Live weight changes take effect on the next block.
+    #[test]
+    fn beam_weight_update_is_applied_to_later_blocks() {
+        let n = 8usize;
+        let mut spectrum = vec![Complex32::new(0.0, 0.0); n];
+        spectrum[1] = Complex32::new(0.3, 0.2);
+        spectrum[7] = Complex32::new(0.3, -0.2);
+        let frame = input_frame(spectrum);
+        let n_in = n as i64;
+        let mut out = beam_probe(9);
+        let n_out = out.out_points as i64;
+        let dst = output_bin_for_source(1, n_in, n_out).unwrap();
+
+        out.set_beam(true, Complex32::new(1.0, 0.0), Complex32::new(0.0, 0.0));
+        out.select_complex_bins(&frame);
+        let first = out.work[dst];
+
+        out.set_beam(true, Complex32::new(0.0, 1.0), Complex32::new(0.0, 0.0));
+        out.select_complex_bins(&frame);
+        let second = out.work[dst];
+        assert!(
+            (first - second).norm() > 0.1,
+            "weight update did not change the selected bin: {first:?} vs {second:?}"
         );
     }
 }

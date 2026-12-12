@@ -478,6 +478,16 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
     }
 }
 
+/// Apply `chan->filter.beam` and its A/B weights to the main downconverter.
+///
+/// C's `demod_thread()` copies `chan->filter.beam` to the output filter and
+/// calls `set_filter_weights()` only when beamforming is enabled.  The
+/// secondary filter never receives these weights in C.
+fn apply_beam_config(cfg: &ChannelConfig, filter: &mut FilterOutput) {
+    let (a_weight, b_weight) = cfg.beam_weights();
+    filter.set_beam(cfg.beam, a_weight, b_weight);
+}
+
 /// Secondary `filter2` stage (`chan->filter2` in radio.c).  It runs at 1:1
 /// relative to the main downconverter output and sharpens the passband for
 /// narrow modes (the CW presets use `filter2 = 4`).
@@ -789,6 +799,7 @@ impl ChannelRuntime {
                     let widened_high = (upper + margin).min(nyquist as f32 - margin);
                     let mut f = FilterOutput::new_spec(*spec, filter_rate, blocktime);
                     f.set_filter(widened_low, widened_high, cfg.kaiser_beta);
+                    apply_beam_config(&cfg, &mut f);
                     let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
                     return Self::finish_new(
                         cfg, ssrc, *spec, f, sec, demod, audio_rate, blocktime, frontend, iface,
@@ -801,6 +812,7 @@ impl ChannelRuntime {
             };
         let mut filter = FilterOutput::new_spec(*spec, filter_rate, blocktime);
         filter.set_filter(filter_low, filter_high, cfg.kaiser_beta);
+        apply_beam_config(&cfg, &mut filter);
         let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
         Self::finish_new(
             cfg, ssrc, *spec, filter, filter2, demod, audio_rate, blocktime, frontend, iface, reuse,
@@ -2035,6 +2047,7 @@ impl ChannelRuntime {
         // ISB lives on filter2 (see `SetIndependentSideband`); the main
         // filter always stays a plain roofing/passband filter.
         self.filter.isb = false;
+        apply_beam_config(&self.cfg, &mut self.filter);
         self.demod.apply_config(&self.cfg);
     }
 
@@ -2516,6 +2529,36 @@ mod stream_tests {
         assert!(!rt.apply(ChannelCommand::SetTone(88.5), 0.02));
         assert_eq!(rt.cfg.tone_freq, 88.5);
         assert!(!rt.apply(ChannelCommand::SetDeemphGainDb(-3.0), 0.02));
+    }
+
+    /// Live preset changes update the beam flag and weights in place.
+    #[test]
+    fn live_preset_updates_beam_weights() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.beam = true;
+        let mut rt = runtime_with(cfg);
+        assert!(rt.filter.beam);
+        assert!((rt.filter.alpha - Complex32::new(0.5, 0.0)).norm() < 1e-6);
+        assert!((rt.filter.beta - Complex32::new(0.5, 0.0)).norm() < 1e-6);
+
+        let dict = Dictionary::parse(
+            "[beam2]\nbeam = yes\na-amp = 2\na-phase = 90\n\
+             b-amp = 0.5\nb-phase = 180\n",
+        )
+        .unwrap();
+        rt.cfg.apply_section(&dict, "beam2", 0.02);
+        rt.apply_preset_in_place();
+        assert!(rt.filter.beam);
+        assert!((rt.filter.alpha - Complex32::new(0.0, 1.25)).norm() < 1e-6);
+        assert!((rt.filter.beta - Complex32::new(0.0, 0.75)).norm() < 1e-6);
+
+        // A section that does not mention `beam` disables it, as C's
+        // loadpreset() does.
+        let off = Dictionary::parse("[plain]\ngain = 1\n").unwrap();
+        rt.cfg.apply_section(&off, "plain", 0.02);
+        rt.apply_preset_in_place();
+        assert!(!rt.filter.beam);
     }
 
     /// The in-place gain update must reach the running demodulator, not just

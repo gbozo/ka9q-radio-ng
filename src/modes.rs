@@ -216,9 +216,9 @@ pub struct ChannelConfig {
     pub filter2: i32,
     /// Secondary filter Kaiser beta (`chan->filter2.kaiser_beta`).
     pub filter2_kaiser_beta: f32,
-    /// Enable two-input beamforming (`beam`).  The single-input fast
-    /// convolution filter in this port does not consume the weights yet, but
-    /// they are parsed and retained so presets behave like ka9q-radio.
+    /// Enable two-input beamforming (`beam`).  The main complex filter applies
+    /// the A/B weights in the complex->complex path, exactly like C's
+    /// `filter.c`; real-input or real-output filters ignore them.
     pub beam: bool,
     /// Beamformer A-input amplitude (`a-amp`, default 1).
     pub a_amp: f32,
