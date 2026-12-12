@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **510 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **519 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
