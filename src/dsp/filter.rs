@@ -931,7 +931,7 @@ mod tests {
     /// Output bin selected for an input bin in the 8 -> `n_out` test geometry.
     fn output_bin_for_source(src: i64, n_in: i64, n_out: i64) -> Option<usize> {
         let start = -n_out / 2;
-        let half = n_out / 2;
+        let wp = (n_out + 1) / 2;
         let lo = -(n_in / 2);
         let hi = lo + n_in;
         for i in 0..n_out {
@@ -941,7 +941,7 @@ mod tests {
             }
             let s = if q < 0 { q + n_in } else { q };
             if s == src {
-                return Some(((i + half) % n_out) as usize);
+                return Some(((i + wp) % n_out) as usize);
             }
         }
         None
