@@ -27,7 +27,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `multicast.c` | `src/multicast.rs` | SO_REUSEADDR/PORT, TTL, TOS, SSM |
 | `rtp.c`, `rtp.h` | `src/rtp.rs` | Payload table, headers, RTCP, μ-law/A-law, Opus rates |
 | `audio.c` | `src/audio.rs`, `src/netaudio.rs` | PCM/Opus formatting, stream reception |
-| `monitor.c`, `monitor-data.c` | `src/bin/monitor.rs`, `src/mixer.rs`, `src/portaudio.rs` | RTP mixing, per-session playout, runtime PortAudio callback clock |
+| `monitor.c`, `monitor-data.c` | `src/bin/monitor.rs`, `src/mixer.rs`, `src/portaudio.rs` | Concurrent per-group receivers, RTP mixing keyed by group+SSRC, per-session playout, runtime PortAudio callback clock |
 | `opusd.c` | `src/bin/opusd.rs` | PCM → Opus transcoder |
 
 ## Front ends
@@ -52,7 +52,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | C program | Rust | Status |
 |-----------|------|--------|
 | `control` | `src/bin/control.rs` | Tune, mode, filters, squelch, gain, encoding, interactive mode |
-| `monitor` | `src/bin/monitor.rs` | PortAudio (runtime `dlopen`), WAV/stdout/`--exec`; device list/selection, playout/block size; repeated/positional input groups are parsed but only the first is played |
+| `monitor` | `src/bin/monitor.rs` | PortAudio (runtime `dlopen`), WAV/stdout/`--exec`; device list/selection, playout/block size; all repeated/positional input groups are received concurrently and mixed, with per-group health; WAV records the first joined group (single latched SSRC) |
 | `pcmrecord` | `src/bin/pcmrecord.rs` | WAV/Ogg Opus/stdout/exec; `--one-shot` internal one-file length limit |
 | `pcmcat` | `src/bin/pcmcat.rs` | stdout/exec |
 | `pcmsend` | `src/bin/pcmsend.rs` | WAV → RTP and C live mode (`-I/-R/-L/-p/-T`) through runtime PortAudio input or `arecord`/`parecord` |

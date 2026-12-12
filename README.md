@@ -12,7 +12,7 @@ programs:
 |---------|---------|
 | `radiod` | Multichannel downconverter/demodulator daemon |
 | `control` | Tune/configure channels, interactive and one-shot |
-| `monitor` | Receive/play an audio RTP stream (PortAudio, WAV, stdout, or `--exec` player) |
+| `monitor` | Receive/play one or more audio RTP streams (PortAudio, WAV, stdout, or `--exec` player) |
 | `pcmrecord` | Record PCM/Opus RTP to WAV, Ogg Opus, raw stdout, or a child process |
 | `pcmcat` | Pipe an RTP PCM stream to stdout or a player |
 | `pcmsend` | Send a WAV file as PCM over RTP |
@@ -127,7 +127,11 @@ data; neither can recover an unshared LO or stop independent clock drift.
 development package is needed to build.  `monitor -L` lists output devices,
 `-R INDEX|NAME` selects one, and the default output device is used when `-R`
 is absent.  If PortAudio or the requested device is unavailable, monitor
-reports the error and falls back to `aplay`, then to a WAV file.
+reports the error and falls back to `aplay`, then to a WAV file.  Repeat
+`-d`/`-I` or pass several positional groups to receive and mix all of them;
+each group has its own RTP/SSRC/source-filter state and a failing group is
+reported without stopping the others.  `-o` still writes one WAV stream: it
+records the first group that joined and latches one SSRC from it.
 
 ## Quick start (synthetic front end)
 

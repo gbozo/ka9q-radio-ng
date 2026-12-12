@@ -200,7 +200,10 @@ pub struct RawMixer {
     /// Minimum frames buffered before mixing, from C `-p/--playout`.  For the
     /// PortAudio path this is also the per-session cushion used by resets.
     playout_frames: usize,
-    sessions: HashMap<u32, MixSession>,
+    /// Sessions are keyed by `(input group << 32) | SSRC` when `monitor`
+    /// mixes several multicast groups.  A single-group caller can keep using
+    /// [`push`](Self::push), which keys by the bare SSRC.
+    sessions: HashMap<u64, MixSession>,
     clock: Option<Arc<dyn OutputClock>>,
     rings: Option<Arc<SessionRings>>,
     gain: f32,
@@ -277,17 +280,23 @@ impl RawMixer {
     /// Per-session `wptr`/`qlen` diagnostics.  Before a packet arrives the
     /// session does not exist and returns `None`.
     pub fn session_playout(&self, ssrc: u32) -> Option<PlayoutStats> {
-        self.sessions.get(&ssrc).map(|s| self.stats_for(s))
+        self.session_playout_key(ssrc as u64)
     }
 
-    /// All session diagnostics, sorted by SSRC for stable status output.
-    pub fn session_stats(&self) -> Vec<(u32, PlayoutStats)> {
+    /// Per-session diagnostics addressed by the same composite key passed to
+    /// [`push_keyed`](Self::push_keyed).
+    pub fn session_playout_key(&self, key: u64) -> Option<PlayoutStats> {
+        self.sessions.get(&key).map(|s| self.stats_for(s))
+    }
+
+    /// All session diagnostics, sorted by key for stable status output.
+    pub fn session_stats(&self) -> Vec<(u64, PlayoutStats)> {
         let mut stats: Vec<_> = self
             .sessions
             .iter()
-            .map(|(&ssrc, session)| (ssrc, self.stats_for(session)))
+            .map(|(&key, session)| (key, self.stats_for(session)))
             .collect();
-        stats.sort_by_key(|(ssrc, _)| *ssrc);
+        stats.sort_by_key(|(key, _)| *key);
         stats
     }
 
@@ -311,6 +320,14 @@ impl RawMixer {
     /// value is empty; the callback pulls and sums them.  On the legacy path
     /// this returns the frames every queued session can provide now.
     pub fn push(&mut self, pkt: &AudioPacket) -> Vec<f32> {
+        self.push_keyed(pkt.ssrc as u64, pkt)
+    }
+
+    /// Convert one packet from a named input group.  `key` must uniquely
+    /// identify the session; `monitor` uses `(group << 32) | ssrc` so two
+    /// multicast groups carrying the same SSRC keep independent RTP and ring
+    /// state.
+    pub fn push_keyed(&mut self, key: u64, pkt: &AudioPacket) -> Vec<f32> {
         let out_rate = self.rate;
         let out_ch = self.channels;
         let in_rate = pkt.rate.max(1);
@@ -318,21 +335,21 @@ impl RawMixer {
 
         // Sender restarted with a different format: start clean so the old
         // rate's samples are not replayed at the new one.  Dropping the
-        // session also deactivates only that SSRC's ring.
+        // session also deactivates only that session's ring.
         if self
             .sessions
-            .get(&pkt.ssrc)
+            .get(&key)
             .is_some_and(|s| s.in_rate != in_rate || s.in_ch != in_ch)
         {
-            self.remove_session(pkt.ssrc);
+            self.remove_session(key);
         }
         let playout_frames = self.playout_frames;
         let clock = self.clock.clone();
         let rings = self.rings.clone();
         let gain = self.gain;
-        let entry = self.sessions.entry(pkt.ssrc).or_insert_with(|| {
+        let entry = self.sessions.entry(key).or_insert_with(|| {
             let ring = match (&clock, &rings) {
-                (Some(_), Some(rings)) => Some(rings.join(pkt.ssrc)),
+                (Some(_), Some(rings)) => Some(rings.join(key)),
                 _ => None,
             };
             MixSession::new(in_rate, in_ch, out_rate, out_ch, playout_frames, ring)
@@ -355,10 +372,10 @@ impl RawMixer {
         }
     }
 
-    fn remove_session(&mut self, ssrc: u32) {
-        self.sessions.remove(&ssrc);
+    fn remove_session(&mut self, key: u64) {
+        self.sessions.remove(&key);
         if let Some(rings) = &self.rings {
-            rings.leave(ssrc);
+            rings.leave(key);
         }
     }
 
@@ -367,14 +384,14 @@ impl RawMixer {
     /// stream closes.
     fn cleanup_sessions(&mut self) {
         let now = Instant::now();
-        let stale: Vec<u32> = self
+        let stale: Vec<u64> = self
             .sessions
             .iter()
             .filter(|(_, session)| now.duration_since(session.last_seen) >= Duration::from_secs(10))
-            .map(|(&ssrc, _)| ssrc)
+            .map(|(&key, _)| key)
             .collect();
-        for ssrc in stale {
-            self.remove_session(ssrc);
+        for key in stale {
+            self.remove_session(key);
         }
     }
 
@@ -694,6 +711,59 @@ mod tests {
         let out = m.mix_available();
         assert_eq!(out.len(), 16);
         assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn keyed_sessions_from_two_groups_sum_without_colliding() {
+        let mut m = RawMixer::new(48_000, 2);
+        let shared_ssrc = 0x2222u32;
+        let first = shared_ssrc as u64;
+        let second = (1u64 << 32) | shared_ssrc as u64;
+        for (key, value) in [(first, 0.25f32), (second, 0.5f32)] {
+            m.sessions
+                .insert(key, MixSession::new(48_000, 2, 48_000, 2, 0, None));
+            m.sessions.get_mut(&key).unwrap().pending = VecDeque::from(vec![value; 16]);
+        }
+        let out = m.mix_available();
+        assert_eq!(out.len(), 16);
+        // The same SSRC on two groups is two independent sessions and both
+        // contribute to the mix.
+        assert!(out.iter().all(|s| (*s - 0.75).abs() < 1e-6), "{out:?}");
+        assert_eq!(m.session_count(), 2);
+    }
+
+    #[test]
+    fn keyed_clocked_sessions_isolate_same_ssrc_across_groups() {
+        let (mut m, clock, rings) = clocked_mixer(0.0);
+        clock.set(0, 0, 960);
+        let shared_ssrc = 0xCAFEu32;
+        let first = shared_ssrc as u64;
+        let second = (1u64 << 32) | shared_ssrc as u64;
+
+        let mut a = raw_packet(shared_ssrc, 48_000, 2, 480, 0.25);
+        a.timestamp = 0;
+        a.sequence = 1;
+        let mut b = raw_packet(shared_ssrc, 48_000, 2, 480, -0.5);
+        b.timestamp = 0;
+        b.sequence = 1;
+        m.push_keyed(first, &a);
+        m.push_keyed(second, &b);
+
+        assert_eq!(m.session_count(), 2);
+        assert_eq!(rings.active_sessions(), 2);
+        assert_eq!(m.session_playout_key(first).unwrap().wptr, Some(480));
+        assert_eq!(m.session_playout_key(second).unwrap().wptr, Some(480));
+        // The bare-SSRC lookup remains group 0 for single-group callers.
+        assert_eq!(m.session_playout(shared_ssrc).unwrap().wptr, Some(480));
+
+        let ring_a = m.sessions[&first].ring.clone().unwrap();
+        let ring_b = m.sessions[&second].ring.clone().unwrap();
+        let mut out_a = vec![0.0f32; 480 * 2];
+        let mut out_b = vec![0.0f32; 480 * 2];
+        assert_eq!(ring_a.sum_into(0, 480, &mut out_a), 480);
+        assert_eq!(ring_b.sum_into(0, 480, &mut out_b), 480);
+        assert!(out_a.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+        assert!(out_b.iter().all(|s| (*s + 0.5).abs() < 1e-6));
     }
 
     #[test]
