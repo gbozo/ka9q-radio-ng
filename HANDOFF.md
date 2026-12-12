@@ -109,12 +109,13 @@ See `PARITY_LOG.md` open items. Highlights:
 
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
-- Beam weights are parsed but not used by the single-input filter.
+- Beam weights are used by the two-file `hardware = beam` source, not by a
+  live two-front-end combiner.
 - SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.
 - Monitor pipe mixing is packet-arrival driven rather than PortAudio-clocked.
-- Spectrum wideband reconstructs history from overlap-save blocks, not a raw
-  A/D ring.
+- Spectrum wideband prefers the raw A/D ring and only reconstructs from
+  overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.
 - `if_power_max` has no C status TLV.
 
