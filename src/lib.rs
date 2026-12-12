@@ -35,6 +35,7 @@ pub mod report;
 pub mod rtp;
 pub mod status;
 pub mod util;
+pub mod wd;
 
 pub use error::{Error, Result};
 
