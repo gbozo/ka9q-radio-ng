@@ -7,6 +7,7 @@ use rand::{Rng, SeedableRng};
 
 use super::Source;
 use crate::config::{parse_bool, parse_number, Dictionary};
+use crate::util::dB2voltage;
 use crate::Result;
 
 #[derive(Debug, Clone)]
@@ -27,9 +28,11 @@ pub struct SigGenConfig {
 impl Default for SigGenConfig {
     fn default() -> Self {
         Self {
-            tones: vec![(0.0, 0.5)],
-            noise: 0.02,
-            real: false,
+            // C defaults: -10 dBFS carrier, noise off.
+            tones: vec![(0.0, dB2voltage(-10.0))],
+            noise: 0.0,
+            // C sig_gen.c defaults to a real front end.
+            real: true,
             seed: 0x4b_41_39_51,
             fm_tone: 0.0,
             fm_deviation: 3000.0,
@@ -43,16 +46,29 @@ impl SigGenConfig {
     pub fn from_dictionary(
         dict: &Dictionary,
         section: &str,
-        _samprate: f64,
+        samprate: f64,
         _frequency: f64,
     ) -> Self {
         let mut c = Self::default();
-        if let Some(v) = dict.get(section, "noise").and_then(parse_number) {
-            c.noise = v as f32;
+        // C sig_gen.c: amplitude and noise are dBFS; noise=101 is "off".
+        let noise = dict
+            .get(section, "noise")
+            .and_then(parse_number)
+            .map(|v| v as f32)
+            .unwrap_or(101.0);
+        let n0 = dict
+            .get(section, "n0")
+            .and_then(parse_number)
+            .map(|v| v as f32)
+            .unwrap_or(101.0);
+        if noise != 101.0 {
+            c.noise = dB2voltage(noise);
+        } else if n0 != 101.0 {
+            c.noise = dB2voltage(n0) * 0.5 * samprate.max(1.0).sqrt() as f32;
         }
         if let Some(v) = dict.get(section, "amplitude").and_then(parse_number) {
             if let Some(t) = c.tones.first_mut() {
-                t.1 = v as f32;
+                t.1 = dB2voltage(v as f32);
             }
         }
         if let Some(v) = dict.get(section, "real") {
@@ -185,7 +201,8 @@ impl Source for SigGen {
             if self.cfg.real {
                 q = 0.0;
             }
-            *s = Complex32::new(i, q);
+            let g = 10f32.powf((self.gain_db - self.atten_db) / 20.0);
+            *s = Complex32::new(i * g, q * g);
             self.sample_index += 1;
         }
         Ok(buf.len())
@@ -195,19 +212,11 @@ impl Source for SigGen {
         Ok(hz)
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
-        let g = 10f32.powf((db - self.gain_db) / 20.0);
-        for t in &mut self.cfg.tones {
-            t.1 *= g;
-        }
         self.gain_db = db;
         Ok(db)
     }
     fn set_attenuation(&mut self, db: f32) -> Result<f32> {
         let db = db.abs();
-        let g = 10f32.powf(-(db - self.atten_db) / 20.0);
-        for t in &mut self.cfg.tones {
-            t.1 *= g;
-        }
         self.atten_db = db;
         Ok(db)
     }
@@ -243,11 +252,26 @@ mod tests {
         let mut s = SigGen::new(cfg, 48_000.0, 100e6);
         s.set_gain(6.0).unwrap();
         s.set_gain(6.0).unwrap();
+        let mut sample = [Complex32::new(0.0, 0.0); 1];
+        s.read(&mut sample).unwrap();
         let expected = 0.5 * 10f32.powf(6.0 / 20.0);
-        assert!((s.cfg.tones[0].1 - expected).abs() < 1e-5);
+        assert!((sample[0].re - expected).abs() < 1e-5);
         s.set_attenuation(3.0).unwrap();
         s.set_attenuation(3.0).unwrap();
+        let mut sample = [Complex32::new(0.0, 0.0); 1];
+        s.read(&mut sample).unwrap();
         let expected = expected * 10f32.powf(-3.0 / 20.0);
-        assert!((s.cfg.tones[0].1 - expected).abs() < 1e-5);
+        assert!((sample[0].re - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn amplitude_and_noise_are_dbfs() {
+        let d = Dictionary::parse("[s]\namplitude = -10\nnoise = -60\n").unwrap();
+        let cfg = SigGenConfig::from_dictionary(&d, "s", 48_000.0, 0.0);
+        assert!((cfg.tones[0].1 - dB2voltage(-10.0)).abs() < 1e-6);
+        assert!((cfg.noise - dB2voltage(-60.0)).abs() < 1e-9);
+        let off = Dictionary::parse("[s]\nnoise = 101\n").unwrap();
+        let cfg = SigGenConfig::from_dictionary(&off, "s", 48_000.0, 0.0);
+        assert_eq!(cfg.noise, 0.0);
     }
 }

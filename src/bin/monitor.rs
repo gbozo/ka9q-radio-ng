@@ -49,9 +49,17 @@ enum Sink {
         channels: u8,
         index: u32,
     },
-    RawStdout,
-    RawFile(std::fs::File),
-    Pipe(std::process::Child),
+    RawStdout {
+        softclip: [f32; 2],
+    },
+    RawFile {
+        file: std::fs::File,
+        softclip: [f32; 2],
+    },
+    Pipe {
+        child: std::process::Child,
+        softclip: [f32; 2],
+    },
     /// Local sound card through PortAudio.  The mixer writes each SSRC's own
     /// f32 ring; the callback sums them against the audio clock.
     PortAudio(PortAudioOutput),
@@ -96,20 +104,20 @@ impl Sink {
                 }
                 writer.as_mut().unwrap().write_f32(samples)
             }
-            Sink::RawStdout => {
-                let pcm = pcm16le(samples);
+            Sink::RawStdout { softclip } => {
+                let pcm = pcm16le(samples, channels as usize, softclip);
                 let mut out = io::stdout().lock();
                 out.write_all(&pcm)?;
                 out.flush()
             }
-            Sink::RawFile(file) => {
-                let pcm = pcm16le(samples);
+            Sink::RawFile { file, softclip } => {
+                let pcm = pcm16le(samples, channels as usize, softclip);
                 file.write_all(&pcm)?;
                 file.flush()
             }
-            Sink::Pipe(child) => {
+            Sink::Pipe { child, softclip } => {
                 if let Some(stdin) = &mut child.stdin {
-                    let pcm = pcm16le(samples);
+                    let pcm = pcm16le(samples, channels as usize, softclip);
                     stdin.write_all(&pcm)?;
                     stdin.flush()
                 } else {
@@ -151,11 +159,11 @@ impl Sink {
                 Some(w) => w.finish(),
                 None => Ok(()),
             },
-            Sink::RawStdout => io::stdout().flush(),
-            Sink::RawFile(mut file) => file.flush(),
-            Sink::Pipe(mut c) => {
-                drop(c.stdin.take());
-                let _ = c.wait();
+            Sink::RawStdout { .. } => io::stdout().flush(),
+            Sink::RawFile { mut file, .. } => file.flush(),
+            Sink::Pipe { mut child, .. } => {
+                drop(child.stdin.take());
+                let _ = child.wait();
                 Ok(())
             }
             Sink::PortAudio(mut out) => {
@@ -180,10 +188,14 @@ fn continuation_path(base: &Path, index: u32) -> PathBuf {
 }
 
 /// Interleaved little-endian S16 samples, one buffer per RTP packet so a
-/// player pipe is written in a single syscall.
-fn pcm16le(samples: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(samples.len() * 2);
-    for &s in samples {
+/// player pipe is written in a single syscall.  C applies the Opus soft
+/// limiter before the pipe's final PCM clamp; keep the per-channel nonlinear
+/// state across packets.
+fn pcm16le(samples: &[f32], channels: usize, softclip: &mut [f32; 2]) -> Vec<u8> {
+    let mut clipped = samples.to_vec();
+    ka9q_radio::portaudio::soft_clip(&mut clipped, channels.max(1), softclip);
+    let mut out = Vec::with_capacity(clipped.len() * 2);
+    for s in clipped {
         out.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
     }
     out
@@ -197,7 +209,10 @@ fn spawn_exec(cmd: &str) -> Option<Sink> {
         .stdin(Stdio::piped())
         .spawn()
     {
-        Ok(c) => Some(Sink::Pipe(c)),
+        Ok(child) => Some(Sink::Pipe {
+            child,
+            softclip: [0.0; 2],
+        }),
         Err(e) => {
             eprintln!("monitor: cannot start {cmd}: {e}");
             None
@@ -219,7 +234,10 @@ fn spawn_aplay(device: Option<&str>, rate: u32, channels: u8) -> Option<Sink> {
         command.args(["-D", device]);
     }
     match command.spawn() {
-        Ok(c) => Some(Sink::Pipe(c)),
+        Ok(child) => Some(Sink::Pipe {
+            child,
+            softclip: [0.0; 2],
+        }),
         Err(e) => {
             eprintln!("monitor: cannot start aplay: {e}");
             None
@@ -277,7 +295,7 @@ fn main() {
     let mut show_status = false;
     let mut ssrc_filter: Option<u32> = None;
     let mut gain = 1.0f32;
-    let mut playout_ms = 0.0f64;
+    let mut playout_ms = 100.0f64;
     let mut playout_set = false;
     let mut blocksize: Option<u32> = None;
     let mut audio_device: Option<String> = None;
@@ -389,7 +407,13 @@ fn main() {
                 usage();
                 exit(2);
             }
-            _ => config = Some(PathBuf::from(a)),
+            _ => {
+                if a.ends_with(".conf") || std::path::Path::new(&a).exists() {
+                    config = Some(PathBuf::from(a));
+                } else {
+                    data = Some(a);
+                }
+            }
         }
     }
 
@@ -427,7 +451,6 @@ fn main() {
                 let v = d.get_float("audio", "playout", 0.0);
                 if v > 0.0 {
                     playout_ms = v as f64;
-                    playout_set = true;
                 }
             }
             if blocksize.is_none() {
@@ -509,7 +532,7 @@ fn main() {
     };
 
     let mut sink = if stdout {
-        Sink::RawStdout
+        Sink::RawStdout { softclip: [0.0; 2] }
     } else if let Some(cmd) = &exec {
         spawn_exec(cmd).unwrap_or_else(|| exit(1))
     } else if let Some(path) = &pipe {
@@ -521,7 +544,10 @@ fn main() {
                 eprintln!("monitor: cannot open pipe {path}: {e}");
                 exit(1);
             });
-        Sink::RawFile(file)
+        Sink::RawFile {
+            file,
+            softclip: [0.0; 2],
+        }
     } else if let Some(path) = &output {
         Sink::Wav {
             base: path.clone(),
@@ -535,7 +561,7 @@ fn main() {
         // No explicit output: use the sound card like C monitor, with the
         // existing aplay and WAV paths as fallbacks.
         let device = audio_device.as_deref().unwrap_or("");
-        let pa_playout = if playout_set { playout_ms } else { 100.0 };
+        let pa_playout = playout_ms;
         let frames_per_buffer = blocksize.unwrap_or(960);
         // The mixer owns the per-session playout cushion now (C's
         // `reset_playout()` places each session at `Output_time + playout`).
@@ -554,6 +580,10 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("monitor: PortAudio unavailable: {e}");
+                if audio_device.as_deref().is_some_and(|d| !d.is_empty()) {
+                    eprintln!("monitor: explicitly requested audio device failed");
+                    exit(1);
+                }
                 if let Some(aplay) = spawn_aplay(audio_device.as_deref(), rate, channels) {
                     eprintln!("monitor: falling back to aplay");
                     aplay
@@ -781,12 +811,16 @@ mod tests {
 
     #[test]
     fn pcm16le_is_saturated_little_endian() {
-        let bytes = pcm16le(&[0.0, 1.0, -1.0, 2.0]);
+        let bytes = pcm16le(&[0.0, 1.0, -1.0, 2.0], 2, &mut [0.0; 2]);
         assert_eq!(bytes.len(), 8);
-        assert_eq!(&bytes[0..2], &0i16.to_le_bytes());
-        assert_eq!(&bytes[2..4], &32767i16.to_le_bytes());
-        assert_eq!(&bytes[4..6], &(-32767i16).to_le_bytes());
-        assert_eq!(&bytes[6..8], &32767i16.to_le_bytes());
+        let pcm: Vec<i16> = bytes
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(pcm[0], 0);
+        assert!(pcm[1] > 20_000);
+        assert!(pcm[2] < -30_000);
+        assert!(pcm[3] > 30_000);
     }
 
     #[test]

@@ -86,7 +86,7 @@ fn aprs_passcode(login: &str) -> u16 {
 fn main() {
     let mut input = Some("ax25.mcast.local".to_string());
     let mut server = "noam.aprs2.net:14580".to_string();
-    let mut login = "N0CALL".to_string();
+    let mut login: Option<String> = None;
     let mut passcode: Option<String> = None;
     let mut filter = None;
     let mut iface = None;
@@ -108,7 +108,11 @@ fn main() {
             }
             "-I" | "--ax25-in" => input = Some(need()),
             "-S" | "--server" => server = need(),
-            "-u" | "-L" | "--user" | "--login" => login = need(),
+            "-u" | "-L" | "--user" | "--login" => login = Some(need()),
+            "-V" | "--version" => {
+                println!("aprsfeed {}", ka9q_radio::VERSION);
+                exit(0);
+            }
             "-p" | "-P" | "--passcode" => passcode = Some(need()),
             "-f" | "--log" => {
                 let path = need();
@@ -124,11 +128,20 @@ fn main() {
             "-F" | "--filter" => filter = Some(need()),
             "--iface" => iface = Some(need()),
             "-v" | "--verbose" => verbose = true,
+            _ if a.starts_with('-') => {
+                eprintln!("aprsfeed: unknown option {a}");
+                usage();
+                exit(2);
+            }
             _ => input = Some(a),
         }
     }
     let Some(spec) = input else {
         eprintln!("aprsfeed: --ax25-in is required");
+        exit(2);
+    };
+    let Some(login) = login else {
+        eprintln!("aprsfeed: must specify -u/--user");
         exit(2);
     };
     let passcode = passcode.unwrap_or_else(|| aprs_passcode(&login).to_string());

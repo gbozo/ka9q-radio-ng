@@ -2,7 +2,7 @@
 //! azimuth/elevation/range from a station location, print it and optionally
 //! send `set_pos` commands to a rotctld server.
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::exit;
 use std::time::Duration;
 
@@ -16,12 +16,12 @@ fn usage() {
         "aprs-rotator {}\n\
          usage: aprs-rotator [-L lat] [-M lon] [-A alt_m] [-s sourcecall]\n\
                              [-I ax25_group] [-R rotctld_host[:port]] [--iface IF]\n\
-           -L, --latitude DEG     station latitude (default 32.8825852)\n\
-           -M, --longitude DEG    station longitude (default -117.2347093)\n\
-           -A, --altitude M       station altitude metres (default 144)\n\
+           -L, --latitude DEG     station latitude (default 32.8604)\n\
+           -M, --longitude DEG    station longitude (default -117.1889)\n\
+           -A, --altitude M       station altitude metres (default 0)\n\
            -s, --source CALL      only accept frames from this source\n\
            -I, --ax25-in GROUP    AX.25 RTP group (default ax25.mcast.local)\n\
-           -R, --rotctld HOST     rotctld host (default port 4533; no -R = print only)\n\
+           -R, --rotctld HOST     rotctld host (default 127.0.0.1:4533)\n\
            -v, --verbose\n",
         ka9q_radio::VERSION
     );
@@ -62,8 +62,7 @@ fn look_angles(station: [f64; 3], target: [f64; 3], lat_deg: f64, lon_deg: f64) 
 }
 
 struct Rotator {
-    socket: UdpSocket,
-    dest: SocketAddr,
+    stream: TcpStream,
 }
 
 impl Rotator {
@@ -74,23 +73,24 @@ impl Rotator {
             format!("{spec}:4533")
         };
         let dest = addr.to_socket_addrs().ok()?.next()?;
-        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-        Some(Self { socket, dest })
+        let stream = TcpStream::connect_timeout(&dest, Duration::from_secs(2)).ok()?;
+        Some(Self { stream })
     }
 
     fn set_pos(&mut self, az: f64, el: f64) {
+        use std::io::Write;
         let cmd = format!("\\set_pos {az:.1} {el:.1}\n");
-        let _ = self.socket.send_to(cmd.as_bytes(), self.dest);
+        let _ = self.stream.write_all(cmd.as_bytes());
     }
 }
 
 fn main() {
-    let mut lat = 32.882_585_2f64;
-    let mut lon = -117.234_709_3f64;
-    let mut alt = 144.0f64;
+    let mut lat = 32.8604f64;
+    let mut lon = -117.1889f64;
+    let mut alt = 0.0f64;
     let mut source_filter: Option<String> = None;
     let mut input = "ax25.mcast.local".to_string();
-    let mut rotctld: Option<String> = None;
+    let mut rotctld: Option<String> = Some("127.0.0.1:4533".to_string());
     let mut iface: Option<String> = None;
     let mut verbose = false;
 

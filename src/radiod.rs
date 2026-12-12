@@ -235,11 +235,19 @@ impl Radiod {
             eprintln!("radiod: invalid blocktime, keeping {blocktime}");
             blocktime = cfg.blocktime;
         }
-        let overlap = dict
+        let overlap_raw = dict
             .get("global", "overlap")
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(cfg.overlap)
-            .max(2);
+            .unwrap_or(cfg.overlap);
+        let overlap = if overlap_raw < 2 {
+            eprintln!(
+                "radiod: overlap {overlap_raw} invalid, default {} used",
+                cfg.overlap.max(2)
+            );
+            cfg.overlap.max(2)
+        } else {
+            overlap_raw
+        };
         let mut cfg = cfg;
         // radio.c adds `[global] verbose` to the command-line count.
         cfg.verbose = cfg.verbose.saturating_add(
@@ -843,8 +851,10 @@ impl Radiod {
             let (fe_low, fe_high) = self.frontend_cfg.fe_edges_hz_at(self.source_rate as f32);
             let fudge = 1000.0;
             let current = self.frontend.lock().unwrap().frequency;
-            if f + (high as f64) > current + fe_high as f64 - fudge
-                || f + (low as f64) < current + fe_low as f64 + fudge
+            let locked = self.frontend.lock().unwrap().lock;
+            if !locked
+                && (f + (high as f64) > current + fe_high as f64 - fudge
+                    || f + (low as f64) < current + fe_low as f64 + fudge)
             {
                 if let Ok(tx) = self.reader_cmd_tx() {
                     if let Ok(actual) = tune_source(&tx, f) {
@@ -1058,13 +1068,15 @@ impl Radiod {
         // if the configured front-end frequency does not cover the first
         // channel that needs it.
         if !self.frontend.lock().unwrap().lock {
-            let half = source.sample_rate() * self.frontend_cfg.if_fraction as f64;
+            let (fe_low, fe_high) = self
+                .frontend_cfg
+                .fe_edges_hz_at(source.sample_rate() as f32);
             let current = self.frontend.lock().unwrap().frequency;
             let mut retune = None;
             for c in &self.channels {
                 let cfg = c.cfg.lock().unwrap();
-                if cfg.freq + (cfg.high as f64) > current + half
-                    || cfg.freq + (cfg.low as f64) < current - half
+                if cfg.freq + (cfg.high as f64) > current + fe_high as f64
+                    || cfg.freq + (cfg.low as f64) < current + fe_low as f64
                 {
                     retune = Some(cfg.freq);
                     break;

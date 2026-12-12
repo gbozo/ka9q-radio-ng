@@ -279,13 +279,26 @@ impl BeamSource {
             .ok_or_else(|| Error::config("beam source requires b = FILE"))?;
         let a = FileSource::open(a_path, cfg.samprate, cfg.frequency, cfg.loop_file)?;
         let b = FileSource::open(b_path, cfg.samprate, cfg.frequency, cfg.loop_file)?;
+        let rate_a = a.sample_rate();
+        let rate_b = b.sample_rate();
+        if !rates_compatible(rate_a, rate_b) {
+            return Err(Error::config(format!(
+                "beam files have incompatible sample rates ({rate_a} Hz vs {rate_b} Hz)"
+            )));
+        }
+        let frequency = a.frequency();
+        if !frequencies_compatible(frequency, b.frequency()) {
+            return Err(Error::config(
+                "beam files report different centre frequencies",
+            ));
+        }
         Ok(Self {
             a: DelayedInput::new(Box::new(a), cfg.beam_a_delay),
             b: DelayedInput::new(Box::new(b), cfg.beam_b_delay),
             alpha: beam_weight(cfg.beam_a_amp, cfg.beam_a_phase),
             beta: beam_weight(cfg.beam_b_amp, cfg.beam_b_phase),
-            samprate: cfg.samprate,
-            frequency: cfg.frequency,
+            samprate: rate_a,
+            frequency,
             tracker: CoherenceTracker::new(
                 cfg.beam_coherence,
                 cfg.beam_coherence_time,
@@ -303,7 +316,11 @@ impl Source for BeamSource {
         self.frequency
     }
     fn is_real(&self) -> bool {
-        self.a.source.is_real() && self.b.source.is_real()
+        self.a.source.is_real()
+            && self.b.source.is_real()
+            && self.alpha.im.abs() < 1e-6
+            && self.beta.im.abs() < 1e-6
+            && !self.tracker.enabled
     }
     fn bits_per_sample(&self) -> u32 {
         16

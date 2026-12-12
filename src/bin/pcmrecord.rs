@@ -453,7 +453,13 @@ fn write_user_xattrs(path: &std::path::Path, s: &Session) {
                 );
             }
         };
-        set("encoding", s.encoding.name());
+        // C relabels the byte-swapped S16BE payload as S16LE on disk.
+        let encoding = if s.encoding == Encoding::S16Be {
+            "s16le"
+        } else {
+            s.encoding.name()
+        };
+        set("encoding", encoding);
         set("samprate", &s.rate.to_string());
         set("channels", &s.channels.to_string());
         set(
@@ -498,6 +504,8 @@ struct Session {
     tmp_path: Option<PathBuf>,
     start_ns: i64,
     segment: u32,
+    /// Bitstream serial for the current Ogg logical stream.
+    ogg_serial: u32,
     seg_frames: u64,
     /// Sample budget left in this segment for `--pad`/`--reset` alignment.
     remaining_frames: Option<u64>,
@@ -548,6 +556,7 @@ impl Session {
             tmp_path: None,
             start_ns: sender_ns,
             segment: 0,
+            ogg_serial: ogg_serial(pkt.ssrc, 0),
             seg_frames: 0,
             remaining_frames: None,
             no_offset: false,
@@ -560,7 +569,7 @@ impl Session {
     }
 
     fn ogg_options(&self, start_ns: i64) -> OggOpusOptions {
-        let mut options = OggOpusOptions::new(ogg_serial(self.ssrc, self.segment), self.channels);
+        let mut options = OggOpusOptions::new(self.ogg_serial, self.channels);
         // C pcmrecord always publishes 48 kHz input with 312 samples of
         // encoder pre-skip, regardless of the channel rate.
         options.pre_skip = 312;
@@ -602,6 +611,9 @@ impl Session {
         }
         if let Some(FileSink::Ogg { writer }) = self.sink.take() {
             let file = writer.finish()?;
+            // A physical Ogg stream must not reuse a logical-bitstream serial
+            // when chaining after a retune.
+            self.ogg_serial = self.ogg_serial.wrapping_add(0x9e37_79b9).max(1);
             let options = self.ogg_options(ka9q_radio::util::unix_time_ns() as i64);
             self.sink = Some(FileSink::Ogg {
                 writer: OggOpusWriter::new(file, options)?,
@@ -1851,6 +1863,17 @@ mod tests {
         session.write(&second, &opts, 0).unwrap();
         session.close_segment(false, &opts).unwrap();
         let data = std::fs::read(&path).unwrap();
+        let mut serials = Vec::new();
+        for i in 0..data.len().saturating_sub(27) {
+            if &data[i..i + 4] == b"OggS" && data[i + 5] & 2 != 0 {
+                serials.push(u32::from_le_bytes(data[i + 14..i + 18].try_into().unwrap()));
+            }
+        }
+        assert_eq!(serials.len(), 2, "two BOS pages");
+        assert_ne!(
+            serials[0], serials[1],
+            "chained logical streams need distinct serials"
+        );
         let (packets, _) = ogg_packets(&data);
         assert_eq!(
             packets

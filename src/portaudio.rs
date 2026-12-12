@@ -1237,7 +1237,7 @@ unsafe extern "C" fn pa_callback(
 
 /// Port of libopus `opus_pcm_soft_clip()` used by C `monitor` after summing
 /// all session rings.  `mem` carries the nonlinearity state between blocks.
-fn soft_clip(buffer: &mut [f32], channels: usize, mem: &mut [f32; 2]) {
+pub fn soft_clip(buffer: &mut [f32], channels: usize, mem: &mut [f32; 2]) {
     if channels == 0 || buffer.is_empty() {
         return;
     }
