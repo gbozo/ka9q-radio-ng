@@ -116,6 +116,10 @@ pub struct AudioStream {
     /// group and, optionally, an explicitly configured status group.
     status: Option<UdpReceiver>,
     pub map: PayloadMap,
+    /// Payload maps learned from status beacons, keyed by sender IP.  A data
+    /// packet uses its own sender's map so two transmitters using the same PT
+    /// number with different rates/encodings cannot corrupt each other.
+    sender_maps: HashMap<IpAddr, PayloadMap>,
     sessions: HashMap<u32, RxSession>,
     pub rate: u32,
     pub channels: u8,
@@ -216,6 +220,7 @@ impl AudioStream {
             recv,
             status,
             map: PayloadMap::new(),
+            sender_maps: HashMap::new(),
             sessions: HashMap::new(),
             rate,
             channels,
@@ -285,13 +290,30 @@ impl AudioStream {
 
     /// Decode one status beacon and apply the payload mapping it carries.
     pub fn apply_status(&mut self, packet: &[u8]) -> bool {
-        self.ingest_status(packet)
+        self.ingest_status(packet, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
     }
 
-    fn ingest_status(&mut self, packet: &[u8]) -> bool {
+    /// Apply a status beacon from a known sender, updating that sender's
+    /// payload map as well as the shared fallback.
+    pub fn apply_status_from(&mut self, packet: &[u8], source: IpAddr) -> bool {
+        self.ingest_status(packet, source)
+    }
+
+    fn ingest_status(&mut self, packet: &[u8], source: IpAddr) -> bool {
         let mut ch = ChannelStatus::default();
         if !update_payload_map(&mut self.map, &mut self.frontend, &mut ch, packet) {
             return false;
+        }
+        let mut sender_map = self.sender_maps.get(&source).copied().unwrap_or_default();
+        let mut sender_frontend = FrontendStatus::default();
+        let mut sender_channel = ChannelStatus::default();
+        if update_payload_map(
+            &mut sender_map,
+            &mut sender_frontend,
+            &mut sender_channel,
+            packet,
+        ) {
+            self.sender_maps.insert(source, sender_map);
         }
         if ch.ssrc != 0 {
             self.status_channels.insert(ch.ssrc, ch.clone());
@@ -332,8 +354,8 @@ impl AudioStream {
                 None => break,
             };
             match got {
-                Ok((n, _)) => {
-                    if self.ingest_status(&buf[..n]) {
+                Ok((n, src)) => {
+                    if self.ingest_status(&buf[..n], src.ip()) {
                         self.status_packets += 1;
                     }
                 }
@@ -466,7 +488,11 @@ impl AudioStream {
     }
 
     fn decode_rtp(&mut self, h: RtpHeader, src: SocketAddr, payload: &[u8]) -> Option<AudioPacket> {
-        let info = self.map.get(h.payload_type);
+        let info = self
+            .sender_maps
+            .get(&src.ip())
+            .unwrap_or(&self.map)
+            .get(h.payload_type);
         let mut rate = if info.samprate > 0 {
             info.samprate
         } else {
@@ -951,6 +977,27 @@ mod tests {
             "status must wake before the data read timeout"
         );
         assert!(stream.status_channels.contains_key(&0xdef));
+    }
+
+    #[test]
+    fn sender_payload_maps_are_independent() {
+        let mut stream = loopback_stream();
+        let a = status_packet(0x111, 118, 48_000, 2, Encoding::F32Le);
+        let b = status_packet(0x222, 118, 96_000, 1, Encoding::S16Be);
+        stream.apply_status_from(&a, "127.0.0.1".parse().unwrap());
+        stream.apply_status_from(&b, "127.0.0.2".parse().unwrap());
+        assert_eq!(
+            stream.sender_maps[&"127.0.0.1".parse::<IpAddr>().unwrap()]
+                .get(118)
+                .samprate,
+            48_000
+        );
+        assert_eq!(
+            stream.sender_maps[&"127.0.0.2".parse::<IpAddr>().unwrap()]
+                .get(118)
+                .samprate,
+            96_000
+        );
     }
 
     #[test]

@@ -384,13 +384,13 @@ RDS2.  Remaining findings are tracked in HANDOFF.
    Metadata status copies use radiod's dedicated metadata socket/interface;
    channel:5006 status uses the channel data socket.
 9. Convergence audit found no remaining P0/P1 issues.  Residual P2s:
-   per-sender receiver payload maps, full RDS databases/rdsd, two-device live
+   full RDS databases/rdsd, two-device live
    beam coherence, SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting,
    per-session clock-drift tracking in monitor, full in-place command
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 538 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 539 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 

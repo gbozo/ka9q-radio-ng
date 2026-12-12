@@ -205,7 +205,7 @@ pub const DEFAULT_PT_TABLE: [PayloadInfo; 128] = {
 
 /// A receiver-side payload mapping table.  Send a status beacon first and
 /// feed each `RTP_PT`/`OUTPUT_ENCODING` pair through [`PayloadMap::set`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct PayloadMap {
     table: [PayloadInfo; 128],
 }

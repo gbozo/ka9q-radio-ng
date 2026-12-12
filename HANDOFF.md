@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **538 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **539 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -76,7 +76,7 @@ src/dsp/filter.rs    fast-convolution filter, real/complex input and real output
 src/dsp/noise.rs     C n0.c estimator
 src/demod/           linear, FM, WFM, spectrum, RDS/TMC
 src/status.rs        TLV wire protocol plus RDS extension TLVs 122-132
-src/rtp.rs           RTP/RTCP/G.711, process-global payload map
+src/rtp.rs           RTP/RTCP/G.711, per-sender payload maps
 src/multicast.rs     sockets, TTL 0 loopback, interface joins, TTL/iface semantics
 src/frontend/        sig_gen, file, rtl_tcp, librtlsdr, SoapySDR
 src/decoders.rs      WSJT-family decoder slots
@@ -101,7 +101,7 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   the kernel leaves an unconnected socket at `0.0.0.0`), preserving the bound
   source port.
 - TTL 0 means loopback/IGMP semantics; TTL > 0 joins output groups.
-- Process-global dynamic RTP payload map; status `RTP_PT` and packets agree.
+- Dynamic RTP payload maps are kept per sender (with a shared fallback); status `RTP_PT` and packets agree.
 - Real-output WFM `(L+R)` filter; complex DC quadrature preserved (19 kHz pilot).
 - Squelch-tail flush/status cadence and four-channel staggered global polls.
 - AFSK Gardner clock recovery + 900-2500 Hz analytic bandpass.
@@ -237,7 +237,7 @@ See `PARITY_LOG.md` open items. Highlights:
   tests.  PortAudio failure falls back to `aplay`, then WAV.
 - Spectrum wideband prefers the raw A/D ring and only reconstructs from
   overlap-save blocks after a ring lapse.
-- Receiver payload map is per tool, not per sender.
+- Receiver payload maps are per sender, with a shared fallback for tools.
 - `if_power_max` has no C status TLV.
 - WD `--raw` now keeps C's WAV header, the xattr set includes timing/drift,
   `Start timesnap` and linear non-AGC `gain` fields, sequence/timestamp
