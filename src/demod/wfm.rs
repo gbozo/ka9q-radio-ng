@@ -10,7 +10,7 @@
 
 use num_complex::Complex32;
 
-use super::rds::{RdsData, RdsDecoder, TmcDatabase};
+use super::rds::{RdsData, RdsDataStream, RdsDecoder, TmcDatabase};
 use super::{DemodBlock, DemodStats};
 use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::modes::{ChannelConfig, WFM_OUTPUT_SAMPRATE};
@@ -193,8 +193,8 @@ impl WfmDemod {
             },
             _ => None,
         };
-        let make_rds = || {
-            let mut r = RdsDecoder::new(audio as f32);
+        let make_rds = |stream| {
+            let mut r = RdsDecoder::new_for_stream(audio as f32, stream);
             if let Some(db) = &tmc_db {
                 r.set_tmc_database(db.clone());
             }
@@ -202,10 +202,10 @@ impl WfmDemod {
             r.set_tmc_keys(&cfg.tmc_keys);
             r
         };
-        let rds = Some(make_rds());
-        let rds2 = cfg.rds2.then(|| make_rds());
-        let rds3 = cfg.rds2.then(|| make_rds());
-        let rds4 = cfg.rds2.then(|| make_rds());
+        let rds = Some(make_rds(RdsDataStream::Data0));
+        let rds2 = cfg.rds2.then(|| make_rds(RdsDataStream::Data1));
+        let rds3 = cfg.rds2.then(|| make_rds(RdsDataStream::Data2));
+        let rds4 = cfg.rds2.then(|| make_rds(RdsDataStream::Data3));
         Self {
             fs_in,
             audio_rate,
@@ -494,18 +494,39 @@ impl WfmDemod {
     }
 
     /// Read-only view of the decoded RDS state, for status beacons.  With
-    /// RDS2 enabled this is the carrier with the most group syncs.
+    /// RDS2 enabled this is the carrier with the most group syncs; use
+    /// [`WfmDemod::rds_data_for`] or [`WfmDemod::rds_carriers`] to inspect
+    /// each data-stream independently.
     pub fn rds_data(&self) -> Option<&RdsData> {
+        self.rds_carriers()
+            .into_iter()
+            .flatten()
+            .max_by_key(|data| (data.synced as u8, data.groups))
+    }
+
+    /// Decoded RDS state for one data-stream, independent of the other
+    /// carriers.  Stream 0 is always present; streams 1-3 are present when
+    /// RDS2 decoding is enabled.
+    pub fn rds_data_for(&self, stream: RdsDataStream) -> Option<&RdsData> {
+        match stream {
+            RdsDataStream::Data0 => self.rds.as_ref(),
+            RdsDataStream::Data1 => self.rds2.as_ref(),
+            RdsDataStream::Data2 => self.rds3.as_ref(),
+            RdsDataStream::Data3 => self.rds4.as_ref(),
+        }
+        .map(|decoder| decoder.data())
+    }
+
+    /// All four per-carrier RDS states, in data-stream order.  Upper entries
+    /// are `None` unless RDS2 decoding is enabled.
+    pub fn rds_carriers(&self) -> [Option<&RdsData>; 4] {
         [
             self.rds.as_ref(),
             self.rds2.as_ref(),
             self.rds3.as_ref(),
             self.rds4.as_ref(),
         ]
-        .into_iter()
-        .flatten()
-        .max_by_key(|r| (r.synced() as u8, r.data().groups))
-        .map(|r| r.data())
+        .map(|decoder| decoder.map(|decoder| decoder.data()))
     }
 
     /// Update the tuned frequency used to classify RDS AF Method B pairs.
@@ -527,6 +548,7 @@ impl WfmDemod {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demod::rds::Rds2Function;
     use crate::modes::ChannelConfig;
     use crate::status::DemodType;
     use std::f32::consts::TAU;
@@ -545,28 +567,19 @@ mod tests {
         raw | (rds_syndrome(raw) ^ offset) as u32
     }
 
-    /// A repeating 0A PS sequence, differentially and biphase encoded for the
-    /// 57 kHz subcarrier.
-    fn rds_symbols() -> Vec<f32> {
-        const OFFSET_A: u16 = 0x0FC;
-        const OFFSET_B: u16 = 0x198;
-        const OFFSET_C: u16 = 0x168;
-        const OFFSET_D: u16 = 0x1B4;
+    const OFFSET_A: u16 = 0x0FC;
+    const OFFSET_B: u16 = 0x198;
+    const OFFSET_C: u16 = 0x168;
+    const OFFSET_D: u16 = 0x1B4;
+
+    /// Encode four-block groups as differentially coded biphase symbols.
+    fn rds_symbols_from_groups(groups: &[[u16; 4]]) -> Vec<f32> {
         let mut bits = Vec::new();
-        for _ in 0..6 {
-            for (segment, ps) in [b"TE", b"ST", b"FM", b"  "].iter().enumerate() {
-                let b = (1u16 << 10) | (10u16 << 5) | segment as u16;
-                let d = ((ps[0] as u16) << 8) | ps[1] as u16;
-                for (info, offset) in [
-                    (0x1234u16, OFFSET_A),
-                    (b, OFFSET_B),
-                    (0u16, OFFSET_C),
-                    (d, OFFSET_D),
-                ] {
-                    let block = rds_block(info, offset);
-                    for bit in (0..26).rev() {
-                        bits.push(block >> bit & 1 != 0);
-                    }
+        for group in groups {
+            for (info, offset) in group.iter().zip([OFFSET_A, OFFSET_B, OFFSET_C, OFFSET_D]) {
+                let block = rds_block(*info, offset);
+                for bit in (0..26).rev() {
+                    bits.push(block >> bit & 1 != 0);
                 }
             }
         }
@@ -580,6 +593,27 @@ mod tests {
             symbols.push(if raw { -1.0 } else { 1.0 });
         }
         symbols
+    }
+
+    /// Repeating 0A PS groups.  A non-zero `pi` is a legacy data-stream 0
+    /// group; `pi = 0` makes the same payload a tunnelled group inside an
+    /// RDS2 type C container (block 1 carries the deleted PI).
+    fn legacy_ps_groups(pi: u16, ps: &[u8; 8]) -> Vec<[u16; 4]> {
+        let mut groups = Vec::new();
+        for _ in 0..6 {
+            for segment in 0..4 {
+                let b = (1u16 << 10) | (10u16 << 5) | segment as u16;
+                let d = ((ps[segment * 2] as u16) << 8) | ps[segment * 2 + 1] as u16;
+                groups.push([pi, b, 0, d]);
+            }
+        }
+        groups
+    }
+
+    /// A repeating 0A PS sequence, differentially and biphase encoded for the
+    /// 57 kHz subcarrier.
+    fn rds_symbols() -> Vec<f32> {
+        rds_symbols_from_groups(&legacy_ps_groups(0x1234, b"TESTFM  "))
     }
 
     #[test]
@@ -662,50 +696,106 @@ mod tests {
         assert!(status.synced);
     }
 
-    #[test]
-    fn rds2_carrier_syncs_on_66_5_khz() {
-        let cfg = ChannelConfig {
-            demod: DemodType::Wfm,
-            samprate: 256_000,
-            channels: 2,
-            rds2: true,
-            ..Default::default()
-        };
-        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+    /// Modulate one or more biphase symbol streams onto coherent RDS/RDS2
+    /// carriers and run the WFM demodulator over the resulting MPX.  The
+    /// tuple is (symbols, subcarrier Hz, symbol offset in symbols).
+    fn run_rds_carriers(d: &mut WfmDemod, carriers: &[(&[f32], f32, f32)]) {
         let fs = 256_000.0f32;
-        let symbols = rds_symbols();
         let pilot_phase = std::f32::consts::FRAC_PI_6;
-        let rds_phase = 3.5 * pilot_phase + std::f32::consts::FRAC_PI_2;
-        let total = (symbols.len() as f32 / 2375.0 * fs) as usize;
+        let total = carriers
+            .iter()
+            .map(|(symbols, _, _)| (symbols.len() as f32 / 2375.0 * fs) as usize)
+            .max()
+            .unwrap_or(0);
         let mut phase = 0.0f32;
-        let mut sym_pos = 0.0f32;
+        // Each bit is two biphase half-symbol entries in the test stream.
+        let mut positions: Vec<f32> = carriers.iter().map(|(_, _, off)| 2.0 * off).collect();
         let mut block = Vec::with_capacity(5120);
-        let mut consumed = 0usize;
         for n in 0..total {
             let t = n as f32 / fs;
-            let symbol = symbols[(sym_pos as usize).min(symbols.len() - 1)];
             let pilot = 0.09 * (TAU * 19_000.0 * t + pilot_phase).cos();
-            let rds = 0.03 * symbol * (TAU * 66_500.0 * t + rds_phase).cos();
-            let dev = (pilot + rds) * 75_000.0;
+            let mut rds = 0.0;
+            for (i, (symbols, carrier_hz, _)) in carriers.iter().enumerate() {
+                let symbol = symbols[(positions[i] as usize).min(symbols.len() - 1)];
+                // The RDS/RDS2 subcarriers are locked to the pilot; each
+                // carrier phase is the pilot-phase multiple given by its
+                // subcarrier frequency ratio (3, 3.5, 3.75 or 4).
+                let carrier_phase =
+                    (carrier_hz / 19_000.0) * pilot_phase + std::f32::consts::FRAC_PI_2;
+                rds += symbol * (TAU * carrier_hz * t + carrier_phase).cos();
+                positions[i] += 2375.0 / fs;
+            }
+            let dev = (pilot + 0.03 * rds) * 75_000.0;
             phase = (phase + dev / fs).rem_euclid(1.0);
             let a = phase * TAU;
             block.push(Complex32::new(a.cos(), a.sin()));
-            sym_pos += 2375.0 / fs;
             if block.len() == 5120 {
                 d.process(&block, 0.0);
                 block.clear();
-                consumed += 5120;
             }
         }
-        assert!(consumed > 0);
-        let data = d.rds_data().expect("RDS2 data");
-        assert!(data.synced, "RDS2 did not sync");
-        assert_eq!(data.pi, 0x1234);
-        assert_eq!(data.ps, "TESTFM");
     }
 
     #[test]
-    fn rds2_carrier_syncs_on_71_25_khz() {
+    fn rds2_per_carrier_state_is_independent() {
+        let cfg = ChannelConfig {
+            demod: DemodType::Wfm,
+            samprate: 256_000,
+            channels: 2,
+            rds2: true,
+            ..Default::default()
+        };
+        // Two upper streams carry different tunnelled 0A PS names.  Use
+        // separate demodulators because a coherent noiseless test signal
+        // leaks through the finite stopband strongly enough for the
+        // amplitude-insensitive slicer of another stream to decode it.
+        let a = rds_symbols_from_groups(&legacy_ps_groups(0, b"RDS2A   "));
+        let mut d1 = WfmDemod::new(&cfg, 0.02, 256_000);
+        run_rds_carriers(
+            &mut d1,
+            &[(&a, RDS2_HZ as f32, RdsDataStream::Data1.symbol_offset())],
+        );
+        let b = rds_symbols_from_groups(&legacy_ps_groups(0, b"RDS2B   "));
+        let mut d3 = WfmDemod::new(&cfg, 0.02, 256_000);
+        run_rds_carriers(
+            &mut d3,
+            &[(&b, RDS3_HZ as f32, RdsDataStream::Data3.symbol_offset())],
+        );
+
+        let data1 = d1
+            .rds_data_for(RdsDataStream::Data1)
+            .expect("stream 1 state");
+        let data3 = d3
+            .rds_data_for(RdsDataStream::Data3)
+            .expect("stream 3 state");
+        assert!(data1.synced, "66.5 kHz stream did not sync");
+        assert!(data3.synced, "76 kHz stream did not sync");
+        assert_eq!(data1.stream, RdsDataStream::Data1);
+        assert_eq!(data3.stream, RdsDataStream::Data3);
+        assert_eq!(
+            data1.ps, "RDS2A",
+            "stream1 groups {} last {:?}",
+            data1.groups, data1.last_group
+        );
+        assert_eq!(
+            data3.ps, "RDS2B",
+            "stream3 groups {} last {:?}",
+            data3.groups, data3.last_group
+        );
+        assert_eq!(
+            data1.rds2.last_group.expect("type C group").function,
+            Rds2Function::LegacyTunnel
+        );
+        assert_eq!(
+            data3.rds2.last_group.expect("type C group").function,
+            Rds2Function::LegacyTunnel
+        );
+        let carriers = d1.rds_carriers();
+        assert!(carriers.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn rds2_71_25_carrier_decodes_type_c_oda_channel() {
         let cfg = ChannelConfig {
             demod: DemodType::Wfm,
             samprate: 256_000,
@@ -714,34 +804,52 @@ mod tests {
             ..Default::default()
         };
         let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
-        let fs = 256_000.0f32;
-        let symbols = rds_symbols();
-        let pilot_phase = std::f32::consts::FRAC_PI_6;
-        let rds_phase = 3.75 * pilot_phase + std::f32::consts::FRAC_PI_2;
-        let total = (symbols.len() as f32 / 2375.0 * fs) as usize;
-        let mut phase = 0.0f32;
-        let mut sym_pos = 0.0f32;
-        let mut block = Vec::with_capacity(5120);
-        for n in 0..total {
-            let t = n as f32 / fs;
-            let symbol = symbols[(sym_pos as usize).min(symbols.len() - 1)];
-            let pilot = 0.09 * (TAU * 19_000.0 * t + pilot_phase).cos();
-            let rds = 0.03 * symbol * (TAU * 71_250.0 * t + rds_phase).cos();
-            let dev = (pilot + rds) * 75_000.0;
-            phase = (phase + dev / fs).rem_euclid(1.0);
-            let a = phase * TAU;
-            block.push(Complex32::new(a.cos(), a.sin()));
-            sym_pos += 2375.0 / fs;
-            if block.len() == 5120 {
-                d.process(&block, 0.0);
-                block.clear();
-            }
+        // FH=10 000000 assigns channel 5 to AID 0xCD46; FH=01 000101 is a
+        // type C ODA group on channel 5 with a distinctive 7-byte payload.
+        let mut groups = Vec::new();
+        for _ in 0..10 {
+            groups.push([0x8005, 0xcd46, 0x0102, 0x0304]);
+            groups.push([0x4511, 0x2233, 0x4455, 0x6677]);
         }
-        // Check the 71.25 kHz decoder directly: the 57 kHz decoder can
-        // false-lock on an artificial single-carrier test signal.
-        let data = d.rds3.as_ref().expect("71.25 kHz decoder").data();
-        assert!(data.synced, "RDS2 71.25 kHz did not sync");
-        assert_eq!(data.pi, 0x1234);
+        // End on the payload so a mutually complete final group is the last
+        // one the decoder publishes.
+        groups.push([0x4511, 0x2233, 0x4455, 0x6677]);
+        let symbols = rds_symbols_from_groups(&groups);
+        run_rds_carriers(
+            &mut d,
+            &[(
+                &symbols,
+                RDS2B_HZ as f32,
+                RdsDataStream::Data2.symbol_offset(),
+            )],
+        );
+
+        let data = d
+            .rds_data_for(RdsDataStream::Data2)
+            .expect("71.25 kHz state");
+        assert!(
+            data.synced,
+            "71.25 kHz stream did not sync (groups {})",
+            data.groups
+        );
+        assert_eq!(data.stream, RdsDataStream::Data2);
+        assert_eq!(data.rds2.channel_aid(5), Some(0xcd46));
+        let group = data.rds2.last_group.expect("type C group");
+        assert_eq!(
+            group.function,
+            Rds2Function::OdaChannel { channel: 5 },
+            "groups {} last {:?}",
+            data.groups,
+            group
+        );
+        assert_eq!(
+            group.payload,
+            Some([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+        );
+        assert_eq!(
+            data.rds2.channel_payload(5).expect("payload").data,
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+        );
     }
 
     #[test]

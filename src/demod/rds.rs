@@ -251,6 +251,147 @@ pub struct AfAlternative {
     pub role: AfRole,
 }
 
+/// RDS data-stream identity (IEC 62106-1, 4.3).
+///
+/// Data-stream 0 is the legacy 57 kHz RDS stream.  Data-streams 1-3 are the
+/// optional RDS2 upper streams at 66.5, 71.25 and 76 kHz.  The upper streams
+/// carry only group type C (IEC 62106-2, 4.2.3), never bare version-A/B groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RdsDataStream {
+    /// Legacy RDS at 57 kHz.
+    #[default]
+    Data0,
+    /// RDS2 data-stream 1 at 66.5 kHz.
+    Data1,
+    /// RDS2 data-stream 2 at 71.25 kHz.
+    Data2,
+    /// RDS2 data-stream 3 at 76 kHz.
+    Data3,
+}
+
+impl RdsDataStream {
+    /// All four data-streams, in subcarrier order.
+    pub const ALL: [Self; 4] = [Self::Data0, Self::Data1, Self::Data2, Self::Data3];
+
+    /// Stream number (0..3).
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Data0 => 0,
+            Self::Data1 => 1,
+            Self::Data2 => 2,
+            Self::Data3 => 3,
+        }
+    }
+
+    /// Subcarrier frequency in kHz from IEC 62106-1, 4.3.
+    pub fn subcarrier_khz(self) -> f64 {
+        match self {
+            Self::Data0 => 57.0,
+            Self::Data1 => 66.5,
+            Self::Data2 => 71.25,
+            Self::Data3 => 76.0,
+        }
+    }
+
+    /// True for the optional RDS2 upper data-streams.
+    pub fn is_rds2(self) -> bool {
+        self != Self::Data0
+    }
+
+    /// Symbol time shift relative to data-stream 0, in symbols.
+    ///
+    /// IEC 62106-1 Table 3 gives 1/2, 1/4 and 3/4 of a symbol for streams
+    /// 1-3 to limit the aggregate peak deviation.  A receiver phase bank
+    /// recovers this timing; the value is exposed so tests and callers can
+    /// generate or verify truly RDS2-timed carriers instead of treating the
+    /// upper streams as in-phase copies of the legacy stream.
+    pub fn symbol_offset(self) -> f32 {
+        match self {
+            Self::Data0 => 0.0,
+            Self::Data1 => 0.5,
+            Self::Data2 => 0.25,
+            Self::Data3 => 0.75,
+        }
+    }
+}
+
+/// Meaning of a group type C Function Header (IEC 62106-2 Table 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rds2Function {
+    /// FID 00 / FN 000000: a tunnelled legacy version-A/B group.  Block 1 is
+    /// `0x0000` (the deleted PI) and the remaining blocks are the legacy
+    /// group.
+    LegacyTunnel,
+    /// FID 00 / FN 10yyyy: RDS2 File Transfer (RFT) data for pipe `pipe`.
+    Rft { pipe: u8 },
+    /// FID 01: a 7-byte group type C ODA payload on `channel`.
+    OdaChannel { channel: u8 },
+    /// FID 10 / FN 000000: assigns one or more channel numbers to ODA AIDs.
+    ChannelAssignment,
+    /// A Function Header reserved by the standard.
+    Reserved,
+}
+
+/// One group received on an RDS2 upper data-stream, with its type C
+/// Function Header and the 7-byte contiguous application payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rds2Group {
+    pub stream: RdsDataStream,
+    /// Raw Function Header byte (the high byte of block 1).
+    pub function_header: u8,
+    pub function: Rds2Function,
+    /// The four decoded blocks.  Block 1 includes the Function Header.
+    pub blocks: [Option<u16>; 4],
+    /// The contiguous 7-byte payload, when all four blocks were received.
+    pub payload: Option<[u8; 7]>,
+}
+
+/// A group type C ODA channel-to-AID assignment (IEC 62106-2, 4.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rds2OdaChannel {
+    pub channel: u8,
+    pub aid: u16,
+}
+
+/// The most recent 7-byte payload seen on a group type C ODA channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rds2OdaPayload {
+    pub channel: u8,
+    pub data: [u8; 7],
+}
+
+/// RDS2 group type C state for one upper data-stream.
+///
+/// Only the type C container is decoded here.  Tunnelled legacy groups are
+/// handed to the normal RDS feature decoders; RFT file reassembly and
+/// application-specific group type C ODA semantics are left to callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rds2Data {
+    /// Most recent group type C container.
+    pub last_group: Option<Rds2Group>,
+    /// Channel-to-AID assignments seen in FH=10 000000 groups.
+    pub oda_channels: Vec<Rds2OdaChannel>,
+    /// Most recent payload per group type C ODA channel.
+    pub oda_payloads: Vec<Rds2OdaPayload>,
+}
+
+impl Rds2Data {
+    /// AID assigned to a group type C channel, if an assignment was seen.
+    pub fn channel_aid(&self, channel: u8) -> Option<u16> {
+        self.oda_channels
+            .iter()
+            .find(|entry| entry.channel == channel)
+            .map(|entry| entry.aid)
+    }
+
+    /// Most recent payload on a group type C ODA channel.
+    pub fn channel_payload(&self, channel: u8) -> Option<&Rds2OdaPayload> {
+        self.oda_payloads
+            .iter()
+            .find(|entry| entry.channel == channel)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RdsData {
     pub pi: u16,
@@ -305,6 +446,10 @@ pub struct RdsData {
     /// TMC service/system information collected from 3A, 8A tuning and
     /// encryption administration groups.
     pub tmc_system: Option<TmcSystemInfo>,
+    /// Which RDS data-stream this state was decoded from.
+    pub stream: RdsDataStream,
+    /// Group type C state, populated on the RDS2 upper data-streams.
+    pub rds2: Rds2Data,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
@@ -2088,11 +2233,12 @@ pub struct TmcSystemInfo {
     /// Location table number (1..=63) from 3A variant 0.
     pub location_table: Option<u8>,
     /// Location table number before encryption (1..=63), from an encryption
-    /// administration group.  Useful to select the right location table once
-    /// a received location code has been decrypted externally.
+    /// administration group.  It is used only while [`Self::encrypted`] is
+    /// true, and is cleared when a 3A group announces a clear LTN.
     pub location_table_before_encryption: Option<u8>,
-    /// Conditional-access state: `Some(true)` when LTN 0 announced encrypted
-    /// location codes.
+    /// Conditional-access state from the latest 3A LTN: `Some(true)` for
+    /// LTN 0, `Some(false)` for a clear LTN.  An encryption administration
+    /// group alone never sets this.
     pub encrypted: Option<bool>,
     /// Alternative-frequency indicator (AFI) from 3A variant 0.
     pub afi: bool,
@@ -2132,12 +2278,17 @@ impl TmcSystemInfo {
             .and_then(|gap| GAP_SECONDS.get(gap as usize).copied())
     }
 
-    /// Location table to use for received location codes.  When the service is
-    /// encrypted the pre-encryption number from the administration group is
-    /// preferred.
+    /// Location table to use for received location codes.  Only an encrypted
+    /// service (LTN 0 in the 3A system information) uses the pre-encryption
+    /// number from the administration group; a clear service always uses the
+    /// LTN carried in 3A, so stale administration data cannot shadow it.
     pub fn effective_location_table(&self) -> Option<u8> {
-        self.location_table_before_encryption
-            .or(self.location_table)
+        if self.is_encrypted() {
+            self.location_table_before_encryption
+                .or(self.location_table)
+        } else {
+            self.location_table
+        }
     }
 
     /// Resolve the location table country from LTCC/LTECC, falling back to the
@@ -2409,6 +2560,8 @@ struct TmcPending {
 struct Pipeline {
     acc: f64,
     phase: f64,
+    /// Which RDS data-stream this pipeline receives.
+    stream: RdsDataStream,
     /// Discard the first biphase symbol to try the opposite pair parity.
     skip_first: bool,
     prev_symbol: Option<bool>,
@@ -2453,14 +2606,23 @@ struct Pipeline {
 }
 
 impl Pipeline {
+    #[cfg(test)]
     fn new(phase: f64) -> Self {
         Self::with_parity(phase, false)
+    }
+
+    fn for_stream(phase: f64, skip_first: bool, stream: RdsDataStream) -> Self {
+        let mut pipeline = Self::with_parity(phase, skip_first);
+        pipeline.stream = stream;
+        pipeline.data.stream = stream;
+        pipeline
     }
 
     fn with_parity(phase: f64, skip_first: bool) -> Self {
         Self {
             acc: phase,
             phase,
+            stream: RdsDataStream::Data0,
             skip_first,
             prev_symbol: None,
             last_bit: false,
@@ -2516,7 +2678,11 @@ impl Pipeline {
             self.data.synced = true;
             self.group_count += 1;
             self.data.groups += 1;
-            self.parse_group(group);
+            if self.stream.is_rds2() {
+                self.parse_rds2_group(group);
+            } else {
+                self.parse_group(group);
+            }
         } else {
             self.data.synced = self.sync.synced && self.sync.confirmed;
         }
@@ -2553,6 +2719,9 @@ impl Pipeline {
         self.data.tmc = None;
         self.data.tmc_fields.clear();
         self.data.tmc_system = None;
+        self.data.rds2.last_group = None;
+        self.data.rds2.oda_channels.clear();
+        self.data.rds2.oda_payloads.clear();
         self.tmc_pending = None;
         self.tmc_spn_buf = [b' '; 8];
         self.tmc_spn_mask = 0;
@@ -2726,10 +2895,7 @@ impl Pipeline {
             }
         };
 
-        let group_type = (b >> 12) as u8;
         let version = ((b >> 11) & 1) as u8;
-        let tp = ((b >> 10) & 1) != 0;
-        let pty = ((b >> 5) & 0x1f) as u8;
 
         // In a version-B group block C carries the PI and can stand in for a
         // missed block A.  Allow one group without a PI before giving up.
@@ -2742,6 +2908,16 @@ impl Pipeline {
                 return;
             }
         }
+
+        self.parse_coded_group(b, c, d);
+    }
+
+    /// Parse one legacy version-A/B group after its PI has been handled.
+    fn parse_coded_group(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let group_type = (b >> 12) as u8;
+        let version = ((b >> 11) & 1) as u8;
+        let tp = ((b >> 10) & 1) != 0;
+        let pty = ((b >> 5) & 0x1f) as u8;
 
         self.data.tp = tp;
         self.data.pty = pty;
@@ -2771,6 +2947,140 @@ impl Pipeline {
             (10, 0) => self.parse_group10a(b, c, d),
             (14, 0) => self.parse_group14a(b, c, d),
             _ => {}
+        }
+    }
+
+    /// Parse one group received on an RDS2 upper data-stream.
+    ///
+    /// Upper streams carry only group type C: block 1's high byte is the
+    /// Function Header and its low byte is the first of seven contiguous
+    /// payload bytes (IEC 62106-2, 4.2.3).  A legacy version-A/B group is
+    /// carried inside a FH=00 tunnel whose block 1 is the deleted PI
+    /// `0x0000`; those groups are passed to the normal feature decoders.
+    fn parse_rds2_group(&mut self, blocks: [Option<u16>; 4]) {
+        self.prune_stale();
+        let [a, b, c, d] = blocks;
+        let (a, b) = match (a, b) {
+            (Some(a), Some(b)) => (a, b),
+            // The Function Header needs block 1 and the payload needs block 2.
+            _ => return,
+        };
+
+        let function_header = (a >> 8) as u8;
+        let function = rds2_function(function_header);
+        let payload = match (c, d) {
+            (Some(c), Some(d)) => Some([
+                a as u8,
+                (b >> 8) as u8,
+                b as u8,
+                (c >> 8) as u8,
+                c as u8,
+                (d >> 8) as u8,
+                d as u8,
+            ]),
+            _ => None,
+        };
+        let group = Rds2Group {
+            stream: self.stream,
+            function_header,
+            function,
+            blocks: [Some(a), Some(b), c, d],
+            payload,
+        };
+        self.data.rds2.last_group = Some(group);
+
+        match function {
+            Rds2Function::LegacyTunnel => self.parse_coded_group(b, c, d),
+            Rds2Function::ChannelAssignment => {
+                if let Some(payload) = payload {
+                    self.parse_rds2_channel_assignment(&payload);
+                }
+            }
+            Rds2Function::OdaChannel { channel } => {
+                if let Some(payload) = payload {
+                    self.record_rds2_oda_payload(channel, payload);
+                }
+            }
+            // RFT file reassembly and vendor group type C ODAs are outside
+            // this decoder; the container and payload remain exposed.
+            Rds2Function::Rft { .. } | Rds2Function::Reserved => {}
+        }
+    }
+
+    /// Decode a FH=10 000000 channel-to-AID assignment group
+    /// (IEC 62106-2, 4.4.3 Table 3).  Payload byte 0 is the two-bit method
+    /// and six-bit first channel; the remaining bytes hold AIDs and any
+    /// application data.
+    fn parse_rds2_channel_assignment(&mut self, payload: &[u8; 7]) {
+        let method = payload[0] >> 6;
+        let first = payload[0] & 0x3f;
+        let aid = |offset: usize| u16::from_be_bytes([payload[offset], payload[offset + 1]]);
+        match method {
+            0 => self.record_rds2_oda_channel(first, aid(1)),
+            1 => {
+                self.record_rds2_oda_channel(first, aid(1));
+                if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
+                    self.record_rds2_oda_channel(channel, aid(5));
+                }
+            }
+            2 => {
+                self.record_rds2_oda_channel(first, aid(1));
+                if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
+                    self.record_rds2_oda_channel(channel, aid(3));
+                }
+            }
+            3 => {
+                self.record_rds2_oda_channel(first, aid(1));
+                if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
+                    self.record_rds2_oda_channel(channel, aid(3));
+                }
+                if let Some(channel) = first.checked_add(2).filter(|ch| *ch < 64) {
+                    self.record_rds2_oda_channel(channel, aid(5));
+                }
+            }
+            _ => unreachable!("method is two bits"),
+        }
+    }
+
+    fn record_rds2_oda_channel(&mut self, channel: u8, aid: u16) {
+        if let Some(entry) = self
+            .data
+            .rds2
+            .oda_channels
+            .iter_mut()
+            .find(|entry| entry.channel == channel)
+        {
+            entry.aid = aid;
+        } else {
+            self.data
+                .rds2
+                .oda_channels
+                .push(Rds2OdaChannel { channel, aid });
+            self.data
+                .rds2
+                .oda_channels
+                .sort_by_key(|entry| entry.channel);
+        }
+    }
+
+    fn record_rds2_oda_payload(&mut self, channel: u8, data: [u8; 7]) {
+        if let Some(entry) = self
+            .data
+            .rds2
+            .oda_payloads
+            .iter_mut()
+            .find(|entry| entry.channel == channel)
+        {
+            entry.data = data;
+        } else {
+            self.data
+                .rds2
+                .oda_payloads
+                .push(Rds2OdaPayload { channel, data });
+            self.data
+                .rds2
+                .oda_payloads
+                .sort_by_key(|entry| entry.channel);
         }
     }
 
@@ -2961,14 +3271,28 @@ impl Pipeline {
     /// Decode the TMC system information carried in the message bits of a 3A
     /// group registered to [`ODA_TMC`] (ISO 14819-1).
     fn parse_tmc_system_info(&mut self, message: u16) {
+        let mut decrypt_current = false;
         match (message >> 14) & 0x3 {
             0 => {
                 let ltn = ((message >> 6) & 0x3f) as u8;
                 let info = self.tmc_system_mut();
-                // LTN 0 means the service encrypts its location codes.
+                // The 3A LTN is the sole authority on conditional access:
+                // LTN 0 means encrypted location codes, any other value is a
+                // clear service using that location table.
                 info.encrypted = Some(ltn == 0);
-                if ltn != 0 {
+                if ltn == 0 {
+                    // The LTN field no longer names a table; the actual table
+                    // comes from a fresh encryption administration group.
+                    info.location_table = None;
+                    decrypt_current = true;
+                } else {
                     info.location_table = Some(ltn);
+                    // Encryption administration data belongs to a previous
+                    // encrypted service and must not survive a switch to a
+                    // clear (or different) LTN.
+                    info.location_table_before_encryption = None;
+                    info.encryption_id = None;
+                    info.test_mode = None;
                 }
                 info.afi = message & 0x20 != 0;
                 info.mode = message & 0x10 != 0;
@@ -2992,6 +3316,11 @@ impl Pipeline {
                 }
             }
             _ => {}
+        }
+        if decrypt_current {
+            // An administration group may have arrived before the first 3A
+            // announced encryption.
+            self.try_decrypt_current_tmc();
         }
     }
 
@@ -3340,12 +3669,21 @@ impl Pipeline {
         let encryption_id = (c & 0x1f) as u8;
         let location_table = ((d >> 10) & 0x3f) as u8;
         let info = self.tmc_system_mut();
-        info.encrypted = Some(true);
+        // The administration group supplies the encryption parameters; it
+        // does not itself declare the service encrypted.  Only 3A LTN 0 does
+        // that, so an administration group on an otherwise clear service
+        // cannot force conditional access.
         info.service_id = Some(service_id);
-        info.encryption_id = Some(encryption_id);
+        if encryption_id != 0 {
+            info.encryption_id = Some(encryption_id);
+        } else {
+            info.encryption_id = None;
+        }
         info.test_mode = Some(TmcTestMode::from_bits(test));
         if location_table != 0 {
             info.location_table_before_encryption = Some(location_table);
+        } else {
+            info.location_table_before_encryption = None;
         }
         self.try_decrypt_current_tmc();
     }
@@ -3557,6 +3895,25 @@ fn decode_text(bytes: &[u8], stop_at_cr: bool) -> String {
         .to_string()
 }
 
+/// Classify a group type C Function Header (IEC 62106-2 Table 1).
+fn rds2_function(header: u8) -> Rds2Function {
+    match header >> 6 {
+        0b00 => match header & 0x3f {
+            0 => Rds2Function::LegacyTunnel,
+            0b100000..=0b101111 => Rds2Function::Rft {
+                pipe: header & 0x0f,
+            },
+            _ => Rds2Function::Reserved,
+        },
+        0b01 => Rds2Function::OdaChannel {
+            channel: header & 0x3f,
+        },
+        0b10 if header == 0x80 => Rds2Function::ChannelAssignment,
+        0b10 => Rds2Function::Reserved,
+        _ => Rds2Function::Reserved,
+    }
+}
+
 /// Parse the optional-content stream of a TMC multi-group message.
 ///
 /// Each group contributes a 28-bit free-format chunk.  Concatenated in
@@ -3655,7 +4012,15 @@ pub struct RdsDecoder {
 }
 
 impl RdsDecoder {
+    /// Create a decoder for the legacy 57 kHz data-stream 0.
     pub fn new(fs: f32) -> Self {
+        Self::new_for_stream(fs, RdsDataStream::Data0)
+    }
+
+    /// Create a decoder for one RDS data-stream.  Upper streams expect group
+    /// type C containers rather than bare version-A/B groups; stream 0 is
+    /// unchanged.
+    pub fn new_for_stream(fs: f32, stream: RdsDataStream) -> Self {
         let lp_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 2400.0 / fs).exp();
         let phase_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 100.0 / fs).exp();
         // Eight sample-clock phases spread over one RDS symbol (not one
@@ -3666,8 +4031,8 @@ impl RdsDecoder {
         let mut pipelines = Vec::with_capacity(16);
         for i in 0..8 {
             let phase = 1.0 - i as f64 / 8.0;
-            pipelines.push(Pipeline::new(phase));
-            pipelines.push(Pipeline::with_parity(phase, true));
+            pipelines.push(Pipeline::for_stream(phase, false, stream));
+            pipelines.push(Pipeline::for_stream(phase, true, stream));
         }
         Self {
             fs: fs as f64,
@@ -3736,7 +4101,8 @@ impl RdsDecoder {
         for p in &mut self.pipelines {
             let phase = p.phase;
             let skip_first = p.skip_first;
-            *p = Pipeline::with_parity(phase, skip_first);
+            let stream = p.stream;
+            *p = Pipeline::for_stream(phase, skip_first, stream);
             p.data.tuned_frequency_mhz = tuned;
             p.data.af_region = region;
             p.set_now_ms(self.now_ms);
@@ -3881,6 +4247,14 @@ impl RdsDecoder {
         self.poll_clock();
     }
 
+    /// RDS data-stream this decoder serves.
+    pub fn stream(&self) -> RdsDataStream {
+        self.pipelines
+            .first()
+            .map(|pipeline| pipeline.stream)
+            .unwrap_or_default()
+    }
+
     pub fn data(&self) -> &RdsData {
         &self.pipelines[self.best].data
     }
@@ -3920,6 +4294,38 @@ mod tests {
             let block = make_block(info, offset);
             for bit in (0..BLOCK_BITS).rev() {
                 if let Some(group) = sync.push_bit((block >> bit) & 1 != 0) {
+                    out.push(group);
+                }
+            }
+        }
+        out
+    }
+
+    /// Build a group type C container: `header` in block 1's high byte and
+    /// seven contiguous payload bytes in the rest of the group.
+    fn type_c_group(header: u8, payload: [u8; 7]) -> Vec<(u16, Offset)> {
+        vec![
+            (((header as u16) << 8) | payload[0] as u16, Offset::A),
+            (((payload[1] as u16) << 8) | payload[2] as u16, Offset::B),
+            (((payload[3] as u16) << 8) | payload[4] as u16, Offset::C),
+            (((payload[5] as u16) << 8) | payload[6] as u16, Offset::D),
+        ]
+    }
+
+    fn feed_rds2_group(pipeline: &mut Pipeline, blocks: &[(u16, Offset)]) -> Vec<[Option<u16>; 4]> {
+        let raw: Vec<u32> = blocks
+            .iter()
+            .map(|&(info, offset)| make_block(info, offset))
+            .collect();
+        let mut out = Vec::new();
+        for &block in &raw {
+            for bit in (0..BLOCK_BITS).rev() {
+                let group = pipeline.sync.push_bit((block >> bit) & 1 != 0);
+                if let Some(group) = group {
+                    pipeline.data.synced = true;
+                    pipeline.group_count += 1;
+                    pipeline.data.groups += 1;
+                    pipeline.parse_rds2_group(group);
                     out.push(group);
                 }
             }
@@ -5172,6 +5578,71 @@ mod tests {
     }
 
     #[test]
+    fn rds2_group_type_c_container_and_channel_assignment() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data1);
+        // Assignment method 3 starting at channel 4: three successive
+        // channels are assigned to three AIDs (IEC 62106-2 Table 3).
+        feed_rds2_group(
+            &mut pipeline,
+            &type_c_group(0x80, [0xc4, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33]),
+        );
+        assert_eq!(pipeline.data.rds2.channel_aid(4), Some(0x1111));
+        assert_eq!(pipeline.data.rds2.channel_aid(5), Some(0x2222));
+        assert_eq!(pipeline.data.rds2.channel_aid(6), Some(0x3333));
+        assert_eq!(
+            pipeline.data.rds2.last_group.expect("container").function,
+            Rds2Function::ChannelAssignment
+        );
+
+        let payload = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        feed_rds2_group(&mut pipeline, &type_c_group(0x45, payload));
+        let data = &pipeline.data;
+        assert_eq!(data.stream, RdsDataStream::Data1);
+        let group = data.rds2.last_group.expect("container");
+        assert_eq!(group.function_header, 0x45);
+        assert_eq!(group.function, Rds2Function::OdaChannel { channel: 5 });
+        assert_eq!(group.payload, Some(payload));
+        assert_eq!(data.rds2.channel_payload(5).expect("payload").data, payload);
+
+        // FH=00 100011 is RFT pipe 3; FH=11xxxxxx is reserved.
+        feed_rds2_group(&mut pipeline, &type_c_group(0x23, [1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(
+            pipeline.data.rds2.last_group.expect("container").function,
+            Rds2Function::Rft { pipe: 3 }
+        );
+        feed_rds2_group(&mut pipeline, &type_c_group(0xc0, [0; 7]));
+        assert_eq!(
+            pipeline.data.rds2.last_group.expect("container").function,
+            Rds2Function::Reserved
+        );
+    }
+
+    #[test]
+    fn rds2_tunnelled_legacy_group_decodes() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data2);
+        for segment in 0..4u16 {
+            let ps: &[u8; 8] = b"RDS2TUN ";
+            let b = (1u16 << 10) | (10u16 << 5) | segment;
+            let d = ((ps[segment as usize * 2] as u16) << 8) | ps[segment as usize * 2 + 1] as u16;
+            feed_rds2_group(
+                &mut pipeline,
+                &[
+                    (0, Offset::A),
+                    (b, Offset::B),
+                    (0, Offset::C),
+                    (d, Offset::D),
+                ],
+            );
+        }
+        assert_eq!(pipeline.data.stream, RdsDataStream::Data2);
+        assert_eq!(pipeline.data.ps, "RDS2TUN");
+        assert_eq!(
+            pipeline.data.rds2.last_group.expect("container").function,
+            Rds2Function::LegacyTunnel
+        );
+    }
+
+    #[test]
     fn tmc_single_group_decodes_basic_fields() {
         let mut pipeline = Pipeline::new(0.0);
         // T = 0, F = 1 (single group), DP = 1 (15 minutes).  Block C has the
@@ -5613,6 +6084,104 @@ mod tests {
         assert_eq!(pipeline.data.tmc_location_table(), Some(1));
         assert_eq!(pipeline.data.tmc.expect("user message").event, 101);
         assert!(pipeline.tmc_pending.is_none());
+    }
+
+    #[test]
+    fn tmc_eag_alone_does_not_declare_encryption() {
+        let mut pipeline = Pipeline::new(0.0);
+        // EAG: static test, SID 7, ENCID 31, LTNBE 1.
+        feed_group(
+            &mut pipeline,
+            &group8a(0x1234, 0, (1 << 11) | (7 << 5) | 31, 1 << 10),
+        );
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.encrypted, None);
+        assert!(!info.is_encrypted());
+        assert_eq!(info.encryption_id, Some(31));
+        assert_eq!(info.location_table_before_encryption, Some(1));
+        // Without 3A LTN 0 the stale administration data cannot select a
+        // location table.
+        assert_eq!(pipeline.data.tmc_location_table(), None);
+    }
+
+    #[test]
+    fn tmc_clear_service_ignores_eag_and_clears_stale_admin() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_tmc_system(&mut pipeline, 1 << 6); // Clear LTN 1.
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.encrypted, Some(false));
+        assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+
+        // The same EAG that would describe an encrypted service arrives.
+        feed_group(
+            &mut pipeline,
+            &group8a(0x1234, 0, (1 << 11) | (7 << 5) | 31, 1 << 10),
+        );
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.encrypted, Some(false));
+        assert!(!info.is_encrypted());
+        assert_eq!(info.encryption_id, Some(31));
+        assert_eq!(info.location_table_before_encryption, Some(1));
+        // The clear 3A LTN still wins; LTNBE does not shadow it.
+        assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+
+        // A clear user message is not marked encrypted or decrypted.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0065, 0x1234));
+        let tmc = pipeline.data.tmc.expect("TMC message");
+        assert_eq!(tmc.location, 0x1234);
+        assert!(!tmc.location_encrypted);
+
+        // A later 3A with a different clear LTN clears the stale EAG data.
+        register_tmc_system(&mut pipeline, 2 << 6); // Clear LTN 2.
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.encrypted, Some(false));
+        assert_eq!(info.location_table, Some(2));
+        assert_eq!(info.location_table_before_encryption, None);
+        assert_eq!(info.encryption_id, None);
+        assert_eq!(info.test_mode, None);
+        assert_eq!(pipeline.data.tmc_location_table(), Some(2));
+    }
+
+    #[test]
+    fn tmc_encrypted_then_clear_ltn_transition() {
+        let mut pipeline = Pipeline::new(0.0);
+        let key = 0xf3d5;
+        register_tmc_system(&mut pipeline, 0); // LTN 0: encrypted.
+        assert!(pipeline
+            .data
+            .tmc_system_info()
+            .expect("info")
+            .is_encrypted());
+        // EAG supplies ENCID 31 and the pre-encryption table 1.
+        feed_group(
+            &mut pipeline,
+            &group8a(0x1234, 0, (1 << 11) | (7 << 5) | 31, 1 << 10),
+        );
+        assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+        pipeline.tmc_keys.insert(31, key);
+
+        // A user message with an encrypted location is decrypted on receipt.
+        let encrypted = encrypt_tmc_location(0xc1a0, key);
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0065, encrypted));
+        let tmc = pipeline.data.tmc.expect("TMC message");
+        assert_eq!(tmc.location, 0xc1a0);
+        assert!(!tmc.location_encrypted);
+
+        // A later clear LTN changes the conditional-access state and drops
+        // the encryption administration data.
+        register_tmc_system(&mut pipeline, 1 << 6);
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.encrypted, Some(false));
+        assert_eq!(info.location_table, Some(1));
+        assert_eq!(info.location_table_before_encryption, None);
+        assert_eq!(info.encryption_id, None);
+        assert_eq!(info.test_mode, None);
+
+        // Clear messages now pass through without decryption.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0065, 0x1234));
+        let tmc = pipeline.data.tmc.expect("TMC message");
+        assert_eq!(tmc.location, 0x1234);
+        assert!(!tmc.location_encrypted);
     }
 
     #[test]

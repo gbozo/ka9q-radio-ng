@@ -109,7 +109,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   arrive.
   Non-`-W` recording still uses pcmrecord.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
-  status extension TLVs.
+  RDS2 group type C containers with per-carrier state, status extension TLVs.
+- TMC: 3A LTN is the conditional-access authority; EAG supplies ENCID/LTNBE
+  without forcing encryption, and clear-LTN 3A clears stale administration
+  data.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
 - Optional Avahi publication via `avahi-publish-*` or static `/etc/avahi`.
 
@@ -122,12 +125,12 @@ retune serials, rotator TCP, mandatory `aprsfeed -u`, S16BE xattrs, runtime
 `OUTPUT_CHANNELS`/`FILTER2`, NaN command rejection, ring-lapse padding,
 spectrum poll destinations, Opus `OUTPUT_SAMPLES`, preset TTL/update,
 `FIRST_LO`, dynamic-channel defaults, RTP re-priming, `GAIN`/AGC semantics,
-Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
+Linear gain-dB reporting, the 71.25 kHz RDS2 carrier, RDS2 group type C /
+per-carrier state, and TMC EAG/LTN conditional-access handling.
 
-Still open: per-channel C `beam` weights on ordinary dual-I/Q channels, full
-RDS2 version-C/extra-stream semantics, live-preset updates for spectrum/RDS
-geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing, and the
-larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
+Still open: per-channel C `beam` weights on ordinary dual-I/Q channels,
+live-preset updates for spectrum/RDS geometry, narrowband spectrum publish
+cadence, and the larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
 
 ## Known accepted gaps
 
@@ -135,6 +138,12 @@ See `PARITY_LOG.md` open items. Highlights:
 
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
+  RDS2 upper streams (66.5/71.25/76 kHz) decode group type C containers:
+  tunnelled legacy A/B groups, ODA channel payloads and channel-to-AID
+  assignments.  RFT file reassembly and application-specific type C ODA
+  semantics are not implemented; `WfmDemod::rds_data_for`/`rds_carriers`
+  expose each carrier independently while `rds_data` keeps the best stream
+  for status beacons.
 - Beam weights are used by the two-file `hardware = beam` source and by the
   live two-front-end `hardware = beam-live` source.  Both support signed
   per-input sample delays (`a-delay`/`b-delay`) before weighting and an
