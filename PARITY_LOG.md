@@ -26,6 +26,10 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` native `wd-record` WSPRDaemon path: minute/PPS sync state
+  machine, 500 Hz I/Q notch, pretrigger, resync/short-file rotation, `-E`,
+  `-q`, `-Y`, shared-memory diagnostics and parser/state-machine/notch tests.
+  Ordinary (non-`-W`) recording remains delegated to `pcmrecord`.
 - `2026-12-11` removed the vendored `serverrs`/sdroxide stack: native
   serverrs drivers, raw-IQ decoders and SQLite persistence are gone. Hardware
   is now librtlsdr, SoapySDR, rtl_tcp, IQ files and the synthetic generator.
@@ -229,8 +233,15 @@ Remaining accepted gaps:
    per-session queue plus the shared callback-clock ring.  control/powers/
    metadump P3 CLI details remain.  C-style rotator `aprs` is now available as
    `aprs-rotator`; the original `aprs` binary keeps the AFSK decoder role.
-7. `cwd` is ported.  `wd-record` is available as a WSPRDaemon option shim over
-   `pcmrecord`; its database/sync/notch-only features remain separate work.
-   Obsolete `setfilt`, `set_xcvr`, `show-pkt`, `show-sig` are not ported.
-   `pcmspawn`, `jt-decoded`, `rdsd` and `stereod` have functional replacements.
+7. `cwd` is ported.  `wd-record` now has a native WSPRDaemon path
+   (`src/wd.rs` + `src/bin/wd_record.rs`): the `-W` startup/armed/active/
+   resync/done state machine, minute-:00 starts, `--sync-ssrc`,
+   `--sync-frequency`, `--sync-record`, PPS `--sync-pretrigger`, 500 Hz I/Q
+   notch, `-E`/`-q`/`-Y`, and the C `/pcmrecord.bpsk-<pid>` diagnostic block.
+   Non-WD recording still delegates to `pcmrecord`.  Remaining WD differences:
+   `--raw` writes headerless data (C's WD path still writes a WAV header),
+   diagnostics see `pcmrecord`-style reordered packets rather than raw arrival
+   order, and the `user.*` xattr set is smaller than C's.  Obsolete `setfilt`,
+   `set_xcvr`, `show-pkt`, `show-sig` are not ported.  `pcmspawn`,
+   `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 

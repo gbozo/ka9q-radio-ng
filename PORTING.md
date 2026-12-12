@@ -68,7 +68,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `aprs` (rotator) | `src/bin/aprs_rotator.rs` | AX.25 RTP position → az/el/range and rotctld `set_pos` |
 | `cwd` | `src/bin/cwd.rs` | CW/Morse generator from a FIFO |
 | `jt-decoded` | `src/bin/decoderd.rs` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoding from PCM RTP |
-| `wd-record` | `src/bin/wd_record.rs` | WSPRDaemon-compatible option shim over `pcmrecord` (1-minute aligned `-W` files); wd-record-only database/sync options are not implemented |
+| `wd-record` | `src/bin/wd_record.rs`, `src/wd.rs` | Native WSPRDaemon recorder: `-W` minute state machine, `--sync-ssrc`/`--sync-frequency` PPS start, `--sync-record`, `--sync-pretrigger`, 500 Hz I/Q notch, `-E`/`-q`/`-Y` and the C shared-memory sync diagnostics.  Non-WD recording reuses `pcmrecord` |
 | `rdsd`, `stereod` | — | RDS/stereo DSP exists inside `radiod`; standalone daemons are not needed for the native path |
 | `pcmspawn` | covered by `pcmcat --exec` / `pcmrecord --exec` | Functional equivalent |
 

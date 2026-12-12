@@ -29,7 +29,7 @@ programs:
 | `aprs` | Decode APRS from PCM and optionally feed APRS-IS |
 | `aprs-rotator` | C-style AX.25 APRS az/el/range and rotctld control |
 | `aprsfeed` | Forward AX.25/APRS RTP frames to APRS-IS |
-| `wd-record` | WSPRDaemon-style 1-minute aligned recorder shim over `pcmrecord` |
+| `wd-record` | Native WSPRDaemon recorder (`-W` minute/PPS sync, notch, diagnostics); non-WD modes use `pcmrecord` |
 | `decoderd` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoder |
 | `wait-for-lan` | Block until an interface and multicast group are ready |
 

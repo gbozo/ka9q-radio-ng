@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **415 passed**
+- `cargo test --lib`: **436 passed**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -82,6 +82,7 @@ src/frontend/        sig_gen, file, rtl_tcp, librtlsdr, SoapySDR
 src/decoders.rs      WSJT-family decoder slots
 src/oggopus.rs       Ogg Opus muxer
 src/record.rs        pcmrecord naming/segmentation/exec helpers
+src/wd.rs            wd-record sync state machine, PPS detector, notch, diagnostics
 src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
                      pcmcat, packetd, opusd, opussend, pcmsend, decoderd, ...
 ```
@@ -98,6 +99,9 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - AFSK Gardner clock recovery + 900-2500 Hz analytic bandpass.
 - Packetd nonblocking per-SSRC sessions, RTCP SR/RR/BYE, SAP/Avahi.
 - Ogg Opus recording with standard silence packet gap padding.
+- `wd-record` native WSPRDaemon path: `-W` minute state machine, PPS sync
+  (`--sync-*`), 500 Hz I/Q notch, resync/short files, `-E`/`-q`/`-Y` and the
+  C shared-memory diagnostic block.  Non-`-W` recording still uses pcmrecord.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
   status extension TLVs.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
@@ -127,6 +131,9 @@ See `PARITY_LOG.md` open items. Highlights:
   overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.
 - `if_power_max` has no C status TLV.
+- `wd-record --raw` writes headerless data (C's WD path writes a WAV header);
+  WD diagnostics observe pcmrecord-style reordered packets and only a subset
+  of C's `user.*` xattrs.
 
 ## External-tooling caveat
 
