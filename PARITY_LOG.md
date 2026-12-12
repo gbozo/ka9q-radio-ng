@@ -26,6 +26,14 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` WD stream-skew trigger during status-only periods:
+  `AudioStream::poll_status()` is now a public bounded non-blocking drain;
+  `wd-record` calls it after every data receive attempt and refreshes existing
+  sessions from `status_channels`, so fresh status beacons advance the skew
+  clock even when no audio packets arrive.
+  C's `check_stream_skew()` `last_skew_ns` gate is ported as the pure
+  `wd::StreamSkewGate`, with tests covering status-only intervals, active/idle
+  filtering and the 1 Hz gate without sockets.
 - `2026-12-12` monitor PortAudio per-session playout clock: each SSRC now
   carries C's `wptr`/`qlen` state against the callback frame clock.  RTP
   timestamp jumps move the write cursor and insert silence or trim newest
@@ -264,7 +272,9 @@ Remaining accepted gaps:
    and timestamp diagnostics run on raw socket arrival order (before
    resequencing), `/proc/net/udp` queue depths feed diagnostics, sessions use
    C's `{SSRC, PT, sender}` identity, queue maxima reset per file, and the
-   per-second stream-skew log follows C.  Obsolete `setfilt`,
+   per-second stream-skew log follows C.  Status beacons are also drained and
+   applied to existing sessions during status-only periods, so the skew clock
+   keeps advancing when no audio packets arrive.  Obsolete `setfilt`,
    `set_xcvr`, `show-pkt`, `show-sig` are not ported.  `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 

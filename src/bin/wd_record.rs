@@ -764,13 +764,23 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
     } else {
         None
     };
-    let mut last_skew_clock_ns: i64 = 0;
+    let mut skew_gate = wd::StreamSkewGate::new();
 
     loop {
         if shutdown_requested() {
             break;
         }
         let received = stream.recv();
+        // C's input_loop() polls the data and status sockets together.  The
+        // data read can block for the socket timeout, so drain status here as
+        // well; status-only periods then still advance the status clocktime
+        // and run check_stream_skew() at ~1 Hz without busy-spinning.
+        stream.poll_status();
+        // C updates each session's `chan` from every status beacon, then calls
+        // check_stream_skew() from the status path.  Refresh the existing
+        // sessions here too, so their status clocktime advances even when no
+        // data packets arrive.
+        refresh_session_status(&mut sessions, &stream.status_channels);
 
         // C calls wd_check() from input_loop() as each datagram is read from
         // the socket, before its own resequencing queue.  Do the same here.
@@ -834,7 +844,7 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
             session.last_active_ns = gps_time_ns() as i64;
         }
         if args.wd_mode {
-            log_stream_skew(&sessions, &mut last_skew_clock_ns, &logger);
+            log_stream_skew(&sessions, &mut skew_gate, &logger);
         }
 
         match received {
@@ -1051,12 +1061,29 @@ fn raw_packet_frames(session: &Session, raw: &RawRtpPacket) -> u32 {
     0
 }
 
+/// Apply the latest status beacons to sessions that have already received
+/// data.  C updates `sp->chan` from every status packet before calling
+/// `check_stream_skew()`, so a status-only period still advances each
+/// session's clocktime.  Sessions are not created here: C's status-only
+/// sessions have a zero `last_active` and are filtered from the skew log
+/// until data arrives anyway.
+fn refresh_session_status(
+    sessions: &mut HashMap<SessionKey, Session>,
+    status_channels: &HashMap<u32, ChannelStatus>,
+) {
+    for session in sessions.values_mut() {
+        if let Some(status) = status_channels.get(&session.ssrc) {
+            session.update_status(status);
+        }
+    }
+}
+
 /// C `check_stream_skew()`: about once per status-second, log each active
-/// stream's start-time skew.  `last_clock_ns` carries the previous status
-/// clocktime so this runs at ~1 Hz, not on every datagram.
+/// stream's start-time skew.  The gate carries the previous status clocktime
+/// so this runs at ~1 Hz, not on every datagram or receive timeout.
 fn log_stream_skew(
     sessions: &HashMap<SessionKey, Session>,
-    last_clock_ns: &mut i64,
+    gate: &mut wd::StreamSkewGate,
     logger: &Logger,
 ) {
     let Some(latest) = sessions
@@ -1067,10 +1094,9 @@ fn log_stream_skew(
     else {
         return;
     };
-    if *last_clock_ns != 0 && latest.saturating_sub(*last_clock_ns) < 1_000_000_000 {
+    if !gate.due(latest) {
         return;
     }
-    *last_clock_ns = latest;
 
     let now_gps = gps_time_ns() as i64;
     let samples: Vec<wd::StreamSkewSample> = sessions

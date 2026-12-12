@@ -316,12 +316,20 @@ impl AudioStream {
     }
 
     /// Drain pending status beacons without blocking the data path.
-    fn poll_status(&mut self) {
+    ///
+    /// The status socket is non-blocking and the loop is bounded, so this is
+    /// safe to call from a receive loop that is otherwise waiting for audio
+    /// data.  `wd-record` uses it so `check_stream_skew()` still sees fresh
+    /// status clocktimes during status-only periods, just as C's
+    /// `input_loop()` polls both sockets.  Returns the number of beacons
+    /// consumed.
+    pub fn poll_status(&mut self) -> usize {
+        let before = self.status_packets;
         let mut buf = [0u8; PKTSIZE];
         for _ in 0..32 {
             let got = match self.status.as_ref() {
                 Some(sock) => sock.recv(&mut buf),
-                None => return,
+                None => break,
             };
             match got {
                 Ok((n, _)) => {
@@ -333,11 +341,12 @@ impl AudioStream {
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    return;
+                    break;
                 }
-                Err(_) => return,
+                Err(_) => break,
             }
         }
+        (self.status_packets - before) as usize
     }
 
     /// Receive one RTP packet and decode it.  Returns `None` on timeout.
@@ -827,6 +836,44 @@ mod tests {
         assert_eq!(info.channels, 1);
         assert_eq!(info.encoding, Encoding::F32Le);
         assert_eq!(ch.ssrc, 0x1234_5678);
+    }
+
+    #[test]
+    fn poll_status_services_beacons_without_audio_packets() {
+        let data = UdpReceiver::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+        data.set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let status = UdpReceiver::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+        status.socket().set_nonblocking(true).unwrap();
+        let status_addr = status.local_addr().unwrap();
+        let mut stream = AudioStream::from_receiver(data, Some(status), 24_000, 1);
+
+        // Empty status socket: non-blocking poll returns immediately.
+        assert_eq!(stream.poll_status(), 0);
+
+        let pkt = status_packet(0xabc, 118, 48_000, 2, Encoding::F32Le);
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&pkt, status_addr).unwrap();
+
+        let mut processed = 0;
+        for _ in 0..100 {
+            processed += stream.poll_status();
+            if processed > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(processed, 1);
+        assert_eq!(stream.status_packets, 1);
+        let ch = stream
+            .status_channels
+            .get(&0xabc)
+            .expect("status beacon is stored without data");
+        assert_eq!(ch.output_samprate, 48_000);
+        assert_eq!(ch.output_channels, 2);
+        assert_eq!(ch.output_encoding, Encoding::F32Le);
+        // The status-only interval must not fabricate an audio packet.
+        assert!(stream.try_recv().unwrap().is_none());
     }
 
     #[test]
