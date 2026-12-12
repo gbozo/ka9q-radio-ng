@@ -164,7 +164,7 @@ Working rules for this pass:
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 465 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 466 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -241,9 +241,9 @@ Remaining accepted gaps:
    `--sync-frequency`, `--sync-record`, PPS `--sync-pretrigger`, 500 Hz I/Q
    notch, `-E`/`-q`/`-Y`, and the C `/pcmrecord.bpsk-<pid>` diagnostic block.
    Non-WD recording still delegates to `pcmrecord`.  WD `--raw` keeps C's WAV
-   header and the xattr set now covers timing/drift fields; remaining WD
-   differences are reordered-packet diagnostics and `/proc/net/udp`
-   queue-depth/skew logging.  Obsolete `setfilt`,
+   header, xattrs cover timing/drift fields and `/proc/net/udp` queue depths
+   feed diagnostics; remaining WD differences are reordered-packet diagnostics
+   and the stream-skew log line.  Obsolete `setfilt`,
    `set_xcvr`, `show-pkt`, `show-sig` are not ported.  `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.
 

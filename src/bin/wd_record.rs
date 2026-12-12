@@ -373,6 +373,10 @@ struct Session {
     last_filter_drops: i32,
     errors_init: bool,
     wrong_mode_warned: bool,
+    max_tx_queue: u32,
+    max_rx_queue: u32,
+    max_drops: u32,
+    last_queue_check: Instant,
 }
 
 impl Session {
@@ -420,6 +424,10 @@ impl Session {
             last_filter_drops: status.filter_drops,
             errors_init: false,
             wrong_mode_warned: false,
+            max_tx_queue: 0,
+            max_rx_queue: 0,
+            max_drops: 0,
+            last_queue_check: Instant::now(),
         }
     }
 
@@ -894,6 +902,18 @@ fn wd_check(
     if let Some(d) = diag {
         d.update(|s| s.datagrams += 1);
     }
+    if session.last_queue_check.elapsed() >= std::time::Duration::from_secs(1) {
+        session.last_queue_check = Instant::now();
+        if let Some(q) = ka9q_radio::wd::read_udp_queue_stats(session.multicast) {
+            session.max_tx_queue = session.max_tx_queue.max(q.tx_queue);
+            session.max_rx_queue = session.max_rx_queue.max(q.rx_queue);
+            session.max_drops = session.max_drops.max(q.drops);
+        }
+    }
+    let queue_text = format!(
+        " (tx {} rx {} drops {})",
+        session.max_tx_queue, session.max_rx_queue, session.max_drops
+    );
     let expected_seq = session.next_seq;
     if session.errors_init {
         if let Some(expected) = expected_seq {
@@ -904,7 +924,7 @@ fn wd_check(
                 logger.log(
                     0,
                     &format!(
-                        "Weird rtp.seq: expected {}, received {} (delta {}) on SSRC {}",
+                        "Weird rtp.seq: expected {}, received {} (delta {}) on SSRC {}{queue_text}",
                         expected,
                         pkt.sequence,
                         pkt.sequence.wrapping_sub(expected) as i16,
@@ -926,7 +946,7 @@ fn wd_check(
                 logger.log(
                     0,
                     &format!(
-                        "Weird rtp.timestamp: expected {}, received {} (delta {}) on SSRC {}",
+                        "Weird rtp.timestamp: expected {}, received {} (delta {}) on SSRC {}{queue_text}",
                         expected,
                         pkt.timestamp,
                         pkt.timestamp.wrapping_sub(expected),
@@ -946,7 +966,7 @@ fn wd_check(
         logger.log(
             0,
             &format!(
-                "Weird block_drops: expected {}, received {} on SSRC {}",
+                "Weird block_drops: expected {}, received {} on SSRC {}{queue_text}",
                 session.last_filter_drops, status.filter_drops, pkt.ssrc
             ),
         );

@@ -16,6 +16,7 @@
 //! ```
 
 use std::f64::consts::PI;
+use std::net::SocketAddr;
 
 /// Default WSPRDaemon recording interval (`-W` implies 60 s).
 pub const DEFAULT_FILE_LENGTH: f64 = 60.0;
@@ -27,6 +28,56 @@ pub const DEFAULT_SUBSTANTIAL_SECONDS: f64 = 0.2;
 pub const SYNC_DIAG_MAGIC: u32 = 0xefbe_000a;
 /// C's `sync_diag_t.version`.
 pub const SYNC_DIAG_VERSION: u32 = 1;
+
+/// Queue depths and drop counter from Linux `/proc/net/udp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpQueueStats {
+    pub tx_queue: u32,
+    pub rx_queue: u32,
+    pub drops: u32,
+}
+
+/// Parse `/proc/net/udp` and find the socket bound to `dest` (or to the
+/// wildcard address on the same port).  C's `grab_queue_stats()` does the same
+/// for the IPv4 multicast group.
+pub fn parse_udp_queue_stats(table: &str, dest: SocketAddr) -> Option<UdpQueueStats> {
+    let SocketAddr::V4(dest) = dest else {
+        return None;
+    };
+    let mut octets = dest.ip().octets();
+    octets.reverse();
+    let group = format!(
+        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
+        octets[0],
+        octets[1],
+        octets[2],
+        octets[3],
+        dest.port()
+    );
+    let wildcard = format!("00000000:{:04X}", dest.port());
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 13 {
+            continue;
+        }
+        if fields[1] != group && fields[1] != wildcard {
+            continue;
+        }
+        let (tx, rx) = fields[4].split_once(':')?;
+        return Some(UdpQueueStats {
+            tx_queue: u32::from_str_radix(tx, 16).ok()?,
+            rx_queue: u32::from_str_radix(rx, 16).ok()?,
+            drops: fields[12].parse().ok()?,
+        });
+    }
+    None
+}
+
+/// Read the live queue counters for `dest`; a missing `/proc` is non-fatal.
+pub fn read_udp_queue_stats(dest: SocketAddr) -> Option<UdpQueueStats> {
+    let table = std::fs::read_to_string("/proc/net/udp").ok()?;
+    parse_udp_queue_stats(&table, dest)
+}
 
 // ---------------------------------------------------------------------------
 // Command line
@@ -1351,6 +1402,25 @@ mod tests {
         assert_eq!(d.pps_consecutive, (seconds - 1) as u64);
         // The tenth consecutive edge is what C needs to move sync_start_ts.
         assert!(edges[9].consecutive >= 10);
+    }
+
+    #[test]
+    fn udp_queue_stats_parser_matches_group_and_wildcard() {
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 030201EF:1389 00000000:0000 07 0000000A:00000005 00:00000000 00000000  1000        0 12345 2 ffff 42
+   1: 00000000:1388 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 12346 2 ffff 0
+";
+        let dest: SocketAddr = "239.1.2.3:5001".parse().unwrap();
+        let s = parse_udp_queue_stats(table, dest).expect("matching socket");
+        assert_eq!(s.tx_queue, 10);
+        assert_eq!(s.rx_queue, 5);
+        assert_eq!(s.drops, 42);
+        let wildcard: SocketAddr = "239.9.9.9:5000".parse().unwrap();
+        let w = parse_udp_queue_stats(table, wildcard).expect("wildcard socket");
+        assert_eq!(w.drops, 0);
+        let missing: SocketAddr = "239.9.9.9:5002".parse().unwrap();
+        assert!(parse_udp_queue_stats(table, missing).is_none());
     }
 
     #[test]
