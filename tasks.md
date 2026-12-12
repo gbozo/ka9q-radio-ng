@@ -291,6 +291,17 @@ Verification: 400 lib tests, all bin/integration targets, `--all-targets` and
   constraint.  Wideband keeps a time-domain history ring, averages
   `spectrum-avg` overlapping windows from it, and uses the +3 dB real-input
   gain.
+- **Spectrum unconfigured/window parity**: no bins are published until both
+  `resolution-bw` and `bin-count` are set, matching `demod_spectrum()`'s sleep
+  loop.  The shared-FFT grouping fallback was removed, so every configured
+  wideband poll windows the raw input and applies C's real-input positive-half
+  and out-of-range blanking.
+- **Narrowband sliding ring**: the demod keeps C's `fft_avg * fft_n` sample
+  ring and recomputes the whole average on each poll, so high `spectrum-avg`
+  or low RBW updates at poll cadence instead of waiting for a fresh window.
+- **Complex->complex odd FFT size**: the output bin rotation uses
+  `(s_bins + 1) / 2` for the most-negative bin and `shift - s_bins / 2` for
+  the first source bin, matching `filter.c` for odd output FFT sizes.
 - **Status completeness**: channel packets now always include
   `OUTPUT_METADATA_PACKETS`, `OUTPUT_DATA_SOURCE_SOCKET` is populated from the
   actual RTP socket, and front-end IQ imbalance/phase are encoded when set.

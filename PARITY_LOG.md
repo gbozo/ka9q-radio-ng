@@ -17,7 +17,7 @@ Working rules for this pass:
 | Noise estimator, real-input gain, IQ correction hooks | done | `src/dsp/noise.rs`, filter |
 | Linear / FM / WFM / RDS / spectrum demods | mostly | RDS group parser now handles sync correction, 2A/2B, AF/clock/DI/ECC/PTYN |
 | WFM stereo pilot, squelch, RDS feed | done | pilot-cubed coherent RDS feed |
-| Spectrum wideband/narrowband, goodchoice/lcm, bytes | yes | front-end raw ring with block fallback |
+| Spectrum wideband/narrowband, goodchoice/lcm, bytes | yes | windowed raw wideband, sliding-ring narrowband |
 | Status encode/decode, RTCP, SAP, RTP queue | done | `src/status.rs`, `src/pipeline.rs` |
 | RF gain/atten, sweep, prio, affinity | done | `src/radiod.rs`, `src/channel.rs` |
 | Config parser / presets / band plans | audit needed | `src/config.rs`, `src/modes.rs` |
@@ -66,6 +66,24 @@ Working rules for this pass:
   Tests cover RDS2/TMC-only, spectrum window/shape/overlap and `dc-cut`
   presets reaching the running demod, plus RBW/bin-count rebuilding with the
   expected narrowband FFT size and output rate.
+- `2026-12-12` spectrum-analysis parity (unconfigured idle/window, narrowband
+  sliding ring, odd FFT placement):
+  - `SpectrumDemod` now publishes no bins until both RBW and bin count are
+    configured, mirroring `demod_spectrum()`'s sleep loop.  The old shared-FFT
+    bin-grouping fallback (no analysis window and no real-input half/blanking
+    rules) is gone: configured wideband always window-frames the raw input as
+    `wideband_poll()` does, including the +3 dB real-input gain and the
+    `[0, fft_n/2]` / `[-fft_n/2, (fft_n+1)/2)` out-of-range blanking.
+  - Narrowband keeps C's `ring_size = fft_avg * fft_n` sliding ring and
+    recomputes every overlapping window on each poll, so a high
+    `SPECTRUM_AVG` / low RBW channel publishes immediately instead of waiting
+    for a full fresh average window.
+  - `FilterOutput` complex->complex selection now uses
+    `wp = (s_bins + 1) / 2` with `q = shift - s_bins / 2`, fixing the one-bin
+    rotation when the output FFT size is odd.
+  - Tests cover the windowed wideband response (Hann vs rectangular half-bin
+    tone), real-image blanking, unconfigured idle, narrowband sliding-ring
+    cadence, and an odd `out_points` centered tone.
 - `2026-12-12` WD stream-skew trigger during status-only periods:
   `AudioStream::recv_with_status()` polls the data and status descriptors
   together; `wd-record` refreshes existing sessions from `status_channels`, so

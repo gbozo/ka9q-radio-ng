@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **502 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **510 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -97,6 +97,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - Real-output WFM `(L+R)` filter; complex DC quadrature preserved (19 kHz pilot).
 - Squelch-tail flush/status cadence and four-channel staggered global polls.
 - AFSK Gardner clock recovery + 900-2500 Hz analytic bandpass.
+- Spectrum analysis: unconfigured channels idle until RBW/bin count arrive;
+  wideband always windows the raw input with C's real half/blanking rules;
+  narrowband recomputes the `fft_avg * fft_n` sliding ring on every poll; and
+  complex->complex filters place odd-size output FFT bins like `filter.c`.
 - Packetd nonblocking per-SSRC sessions, RTCP SR/RR/BYE, SAP/Avahi.
 - Ogg Opus recording with standard silence packet gap padding.
 - `wd-record` native WSPRDaemon path: `-W` minute state machine, PPS sync
@@ -130,11 +134,13 @@ structural spectrum geometry (`resolution-bw`, `bin-count`, `crossover`);
 window/shape/overlap/avg, RDS2/TMC keys and tables, `dc-cut`, TTL/update and
 the ordinary gain/squelch/filter fields reach the running demod in place.
 Per-channel C `beam` weights are applied by the main complex->complex filter.
+Spectrum analysis now idles until RBW/bin-count are configured, always windows
+wideband input, uses C's sliding narrowband ring, and handles odd output FFT
+sizes without a one-bin rotation.
 
-Still open: full RDS2 version-C/extra-stream semantics, narrowband spectrum
-publish cadence, TMC EAG/LTN clearing, PRESET-driven Opus encoder/thread
-priority changes, and the larger `tune`/`pcmsend`/`opussend`/`wd-record -x`
-CLI gaps.
+Still open: full RDS2 version-C/extra-stream semantics, TMC EAG/LTN clearing,
+PRESET-driven Opus encoder/thread priority changes, and the larger
+`tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
 
 ## Known accepted gaps
 
