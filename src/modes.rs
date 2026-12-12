@@ -284,7 +284,8 @@ pub struct ChannelConfig {
     pub tmc_locations: Option<PathBuf>,
     /// ISO 14819-6 service keys as (ENCID, 16-bit key).
     pub tmc_keys: Vec<(u8, u16)>,
-    /// Decode the additional RDS2 carriers at 66.5 and 76 kHz.
+    /// Decode the optional RDS2 upper data-streams at 66.5, 71.25 and
+    /// 76 kHz (group type C, IEC 62106-1/-2).
     pub rds2: bool,
     // Spectrum analyzer
     pub spectrum_avg: i32,

@@ -122,7 +122,10 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   `monitor` retains repeated `-I` and positional groups; only the first is
   played, and the limitation is reported explicitly.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
-  status extension TLVs.
+  RDS2 group type C containers with per-carrier state, status extension TLVs.
+- TMC: 3A LTN is the conditional-access authority; EAG supplies ENCID/LTNBE
+  without forcing encryption, and clear-LTN 3A clears stale administration
+  data.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
 - Optional Avahi publication via `avahi-publish-*` or static `/etc/avahi`.
 
@@ -135,7 +138,8 @@ retune serials, rotator TCP, mandatory `aprsfeed -u`, S16BE xattrs, runtime
 `OUTPUT_CHANNELS`/`FILTER2`, NaN command rejection, ring-lapse padding,
 spectrum poll destinations, Opus `OUTPUT_SAMPLES`, preset TTL/update,
 `FIRST_LO`, dynamic-channel defaults, RTP re-priming, `GAIN`/AGC semantics,
-Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
+Linear gain-dB reporting, the 71.25 kHz RDS2 carrier, RDS2 group type C /
+per-carrier state, and TMC EAG/LTN conditional-access handling.
 
 Live PRESET reconfiguration is now split explicitly: `preset_needs_restart()`
 rebuilds only for demod/rate/channel/encoding/filter2/decoder changes and the
@@ -145,12 +149,13 @@ the ordinary gain/squelch/filter fields reach the running demod in place.
 Per-channel C `beam` weights are applied by the main complex->complex filter.
 Spectrum analysis now idles until RBW/bin-count are configured, always windows
 wideband input, uses C's sliding narrowband ring, and handles odd output FFT
-sizes without a one-bin rotation.
+sizes without a one-bin rotation.  RDS2 upper streams now decode group type C
+containers and expose per-carrier state; TMC encryption follows the 3A LTN
+while EAGs only update ENCID/LTNBE.
 
-Still open: full RDS2 version-C/extra-stream semantics, TMC EAG/LTN clearing,
+Still open: RFT file reassembly/application-specific type C ODA semantics,
 PRESET-driven Opus encoder/thread priority changes, and `monitor` playing only
-one of multiple input groups.  The larger `tune`/`pcmsend`/`opussend`/
-`wd-record -x` CLI gaps from this audit are closed.
+one of multiple input groups.
 
 ## Known accepted gaps
 
@@ -170,6 +175,12 @@ See `PARITY_LOG.md` open items. Highlights:
   `--channel`/`--section` for the old port spellings.
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
+  RDS2 upper streams (66.5/71.25/76 kHz) decode group type C containers:
+  tunnelled legacy A/B groups, ODA channel payloads and channel-to-AID
+  assignments.  RFT file reassembly and application-specific type C ODA
+  semantics are not implemented; `WfmDemod::rds_data_for`/`rds_carriers`
+  expose each carrier independently while `rds_data` keeps the best stream
+  for status beacons.
 - Beam weights are used by the two-file `hardware = beam` source and by the
   live two-front-end `hardware = beam-live` source.  The ordinary single-input
   complex->complex filter also applies C's per-channel `beam` weights

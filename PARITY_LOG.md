@@ -15,7 +15,7 @@ Working rules for this pass:
 | Threaded reader / FFT pool / ring / channel workers | done | `src/pipeline.rs` |
 | Fast-convolution filter, overlap, exact geometry | done | `src/dsp/filter.rs` |
 | Noise estimator, real-input gain, IQ correction hooks | done | `src/dsp/noise.rs`, filter |
-| Linear / FM / WFM / RDS / spectrum demods | mostly | RDS group parser now handles sync correction, 2A/2B, AF/clock/DI/ECC/PTYN |
+| Linear / FM / WFM / RDS / spectrum demods | mostly | RDS sync correction, 2A/2B, AF/clock/DI/ECC/PTYN; RDS2 type C containers and per-carrier state |
 | WFM stereo pilot, squelch, RDS feed | done | pilot-cubed coherent RDS feed |
 | Spectrum wideband/narrowband, goodchoice/lcm, bytes | yes | windowed raw wideband, sliding-ring narrowband |
 | Status encode/decode, RTCP, SAP, RTP queue | done | `src/status.rs`, `src/pipeline.rs` |
@@ -97,6 +97,24 @@ Working rules for this pass:
   positional groups and reports the current single-stream limitation.
   Tests cover option parsing, one-shot file accounting, group retention and
   the capture fallback argv.
+- `2026-12-12` RDS2 type C and TMC conditional access:
+  RDS2 streams 1-3 are no longer parsed as bare version-A/B groups.  Their
+  block 1 high byte is the IEC 62106-2 group type C Function Header; FH=00
+  tunnels legacy A/B groups, FH=01 carries 7-byte group type C ODA channel
+  payloads, FH=10 000000 assigns channels to AIDs, and FH=10xxxx/11xxxxxx are
+  reserved.  `RdsData` carries `stream` and `rds2` state (`last_group`,
+  `oda_channels`, `oda_payloads`); `WfmDemod::rds_data_for` and
+  `rds_carriers` expose 66.5/71.25/76 kHz independently while `rds_data`
+  keeps the best-carrier status view.  RDS2 symbol offsets (1/2, 1/4, 3/4
+  symbol) are exposed and exercised in tests; 71.25 kHz no longer shares the
+  old 76 kHz test assumption.  TMC encryption now follows 3A LTN alone:
+  LTN 0 sets encrypted, any clear LTN clears it.  An EAG updates ENCID/LTNBE
+  but never forces encryption, and a later clear/nonmatching 3A clears stale
+  LTNBE/ENCID/test state.  `effective_location_table` only prefers LTNBE
+  while the service is encrypted.  Tests cover per-carrier state, type C
+  containers/tunnelling, channel assignment, EAG-after-clear, stale clearing,
+  encrypted-to-clear transitions and ISO 14819-6 round-trip decryption.
+
 - `2026-12-12` WD stream-skew trigger during status-only periods:
   `AudioStream::recv_with_status()` polls the data and status descriptors
   together; `wd-record` refreshes existing sessions from `status_channels`, so
@@ -238,8 +256,11 @@ RDS2.  Remaining findings are tracked in HANDOFF.
 ## Open items
 
 1. RDS: EON/ODA/AF/RT+/TMC subsets, RDS2-style UCS-2 text, ISO 14819-6
-   location decryption (`tmc-key = ENCID:KEY`) and optional 66.5/76 kHz RDS2
-   carriers (`rds2 = yes`) are in.  A standalone `rdsd` remains.
+   location decryption (`tmc-key = ENCID:KEY`) and optional 66.5/71.25/76 kHz
+   RDS2 carriers (`rds2 = yes`) are in.  Upper streams decode group type C
+   containers (legacy tunnelling, ODA channel payloads and channel-to-AID
+   assignments); RFT file reassembly and application-specific type C ODA
+   semantics remain with callers.  A standalone `rdsd` remains.
 2. Config/modes: per-channel beam weights and GlobalConfig are parsed.  The
    main complex->complex filter now applies the per-channel weights exactly
    as C `filter.c` does (including the DC/Nyquist special bins); real-input or
