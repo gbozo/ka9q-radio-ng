@@ -53,6 +53,10 @@ pub struct UdpSender {
     /// TTL; the configured value is only reported in status and SAP.  Tools
     /// and other senders keep the literal TTL.
     clamp_wire_ttl: bool,
+    /// Egress address resolved after the first send, cached because an
+    /// unconnected UDP socket's `local_addr()` only reports the bound port on
+    /// Linux.  Cleared when the destination or TTL changes.
+    egress_ip: OnceLock<Option<IpAddr>>,
 }
 
 impl UdpSender {
@@ -108,6 +112,7 @@ impl UdpSender {
             loopback,
             iface: iface.map(str::to_string),
             clamp_wire_ttl,
+            egress_ip: OnceLock::new(),
         })
     }
 
@@ -167,6 +172,54 @@ impl UdpSender {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    /// Local source address as reported by `getsockname()` after a send.
+    ///
+    /// The C status encoder calls `getsockname()` on the output socket every
+    /// time it builds a channel beacon (and SAP reads the stored result).
+    /// Linux leaves the address of an unconnected UDP socket unspecified, so
+    /// when that happens resolve the egress address for the destination
+    /// instead; TTL-0 multicast is forced over loopback, and an explicit
+    /// interface supplies its own address.  The bound port is always kept.
+    pub fn source_addr(&self) -> io::Result<SocketAddr> {
+        let local = self.socket.local_addr()?;
+        if !local.ip().is_unspecified() {
+            return Ok(local);
+        }
+        let Some(ip) = self.egress_ip.get_or_init(|| self.resolve_egress_ip()) else {
+            return Ok(local);
+        };
+        Ok(SocketAddr::new(*ip, local.port()))
+    }
+
+    fn resolve_egress_ip(&self) -> Option<IpAddr> {
+        // TTL 0 ignores the configured interface and sends over loopback.
+        if self.ttl == 0 && self.dest.ip().is_multicast() {
+            return Some(match self.dest {
+                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+        }
+        if let Some(name) = self.iface.as_deref() {
+            if let Some(ip) = resolve_iface_addr(name) {
+                let family_matches = ip.is_ipv4() == self.dest.is_ipv4();
+                if family_matches {
+                    return Some(ip);
+                }
+            }
+        }
+        // Mirror multicast.c's get_local_address_for(): a connected UDP socket
+        // learns the source the kernel would use without actually sending.
+        let bind: SocketAddr = if self.dest.is_ipv4() {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([0u16; 8], 0))
+        };
+        let probe = UdpSocket::bind(bind).ok()?;
+        probe.connect(self.dest).ok()?;
+        let ip = probe.local_addr().ok()?.ip();
+        (!ip.is_unspecified()).then_some(ip)
     }
 
     pub fn dest(&self) -> SocketAddr {
@@ -241,6 +294,7 @@ impl UdpSender {
             *self = fresh;
             return Ok(());
         }
+        self.egress_ip = OnceLock::new();
         self.ttl = ttl;
         if self.dest.is_ipv4() {
             self.socket.set_multicast_ttl_v4(wire as u32)
@@ -251,6 +305,7 @@ impl UdpSender {
 
     pub fn set_dest(&mut self, dest: SocketAddr) -> io::Result<()> {
         self.dest = dest;
+        self.egress_ip = OnceLock::new();
         if dest.ip().is_multicast() {
             let egress = egress_iface(dest, self.ttl, self.iface.as_deref());
             set_multicast_interface(&self.socket, dest, egress)?;
@@ -988,6 +1043,33 @@ mod tests {
         sender.send(b"again").unwrap();
         let (n, _) = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"again");
+    }
+
+    /// `getsockname()` on an unconnected UDP socket leaves the address
+    /// unspecified on Linux; `source_addr()` must still report the egress
+    /// address (and the already-bound source port) both before and after the
+    /// first send, like the C status encoder's getsockname() call.
+    #[test]
+    fn source_addr_reports_the_egress_address_after_bind() {
+        let dest: SocketAddr = "127.0.0.1:5004".parse().unwrap();
+        let sender = UdpSender::new_radio(dest, 1, true, None).unwrap();
+        let before = sender.source_addr().unwrap();
+        assert_eq!(before.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(before.port(), 0);
+        sender.send(b"x").unwrap();
+        let after = sender.source_addr().unwrap();
+        assert_eq!(after, before);
+    }
+
+    /// TTL-0 multicast is forced over loopback, so its reported source is the
+    /// loopback address rather than 0.0.0.0.
+    #[test]
+    fn zero_ttl_multicast_source_is_loopback() {
+        let group: SocketAddr = "239.255.42.44:5006".parse().unwrap();
+        let sender = UdpSender::new_radio(group, 0, true, None).unwrap();
+        let source = sender.source_addr().unwrap();
+        assert!(source.ip().is_loopback(), "source was {source}");
+        assert_ne!(source.port(), 0);
     }
 
     /// C's `listen_mcast()` joins loopback too, so a local consumer that only

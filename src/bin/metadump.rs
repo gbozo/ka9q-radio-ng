@@ -223,8 +223,8 @@ fn main() {
         eprintln!("metadump: cannot bind status ports");
         exit(1);
     }
-    // One sender socket is also the reply socket, so both C (group replies)
-    // and Rust (unicast replies) daemons are covered.
+    // Poll replies are published on the status group, as in C; there is no
+    // unicast reply to the command source.
     let mut poll_dests = Vec::new();
     for port in [group.port(), DEFAULT_STAT_PORT] {
         if port == DEFAULT_STAT_PORT && group.port() == DEFAULT_STAT_PORT {
@@ -235,10 +235,7 @@ fn main() {
         poll_dests.push(dest);
     }
     let poll_sender = match UdpSender::new(group, 5, true, iface.as_deref()) {
-        Ok(s) => {
-            let _ = s.socket().set_read_timeout(Some(timeout));
-            Some(s)
-        }
+        Ok(s) => Some(s),
         Err(e) => {
             eprintln!("metadump: cannot open poll socket: {e}");
             exit(1);
@@ -285,28 +282,6 @@ fn main() {
                     summary,
                 ) {
                     return;
-                }
-            }
-        }
-        if polling {
-            if let Some(sender) = &poll_sender {
-                let mut buf = [0u8; PKTSIZE];
-                if let Ok((n, src)) = sender.socket().recv_from(&mut buf) {
-                    got_packet = true;
-                    if process_packet(
-                        &buf[..n],
-                        src,
-                        newline,
-                        &mut seen,
-                        count,
-                        source_ip,
-                        ssrc_filter,
-                        &mut frontend,
-                        &number_format,
-                        summary,
-                    ) {
-                        return;
-                    }
                 }
             }
         }

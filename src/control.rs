@@ -71,29 +71,24 @@ impl ControlClient {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
         };
-        // Commands are sent from an ephemeral port; poll replies are unicast
-        // back to this socket as well as to the status group, so the reply
-        // port is learned from the command itself (`pkt.source`).
+        // Commands are sent from an ephemeral port.  Replies are not
+        // unicast back to the command source: like the C tools, listen on the
+        // status group itself (or the configured unicast status address).
         let cmd = UdpSocket::bind(wildcard(0))?;
-        cmd.set_read_timeout(Some(Duration::from_millis(20)))?;
         let _ = cmd.set_multicast_loop_v4(true);
         // control.c sends commands through `output_mcast` with the default EF
         // TOS byte.
         crate::multicast::set_socket_tos(&cmd, crate::multicast::DEFAULT_IP_TOS).ok();
-        // Join the status group only for multicast.  For a unicast status
-        // address radiod itself owns that port; binding it here with
-        // SO_REUSEPORT would let the kernel divert our own command datagrams
-        // away from radiod.  Unicast replies arrive on the command socket
-        // instead (`pkt.source`), so the listener is unnecessary there.
         let multicast = group.ip().is_multicast();
-        let listen = UdpReceiver::bind_source(
-            wildcard(if multicast { group.port() } else { 0 }),
-            multicast.then_some(group),
-            source,
-            iface,
-        )?;
+        let listen_local = if multicast {
+            wildcard(group.port())
+        } else {
+            group
+        };
+        let listen =
+            UdpReceiver::bind_source(listen_local, multicast.then_some(group), source, iface)?;
         let _ = set_multicast_all(listen.socket(), false);
-        listen.set_read_timeout(Some(Duration::from_millis(if multicast { 40 } else { 1 })))?;
+        listen.set_read_timeout(Some(Duration::from_millis(40)))?;
         let _ = set_multicast_interface(&cmd, group, iface);
         Ok(Self {
             cmd,
@@ -401,21 +396,13 @@ impl ControlClient {
         })
     }
 
-    /// Receive one status packet from the passive status group or from a
-    /// unicast poll reply, updating `frontend` and `channels`.
-    ///
-    /// The status group is always serviced first.  If the command-reply
-    /// socket were read first it would consume its full timeout on every
-    /// call, so an all-channel poll would only collect one channel per
-    /// timeout instead of draining the burst of beacons.
+    /// Receive one status packet from the passive status group (or the
+    /// configured unicast status address), updating `frontend` and
+    /// `channels`.
     pub fn recv(&mut self) -> Option<StatusEvent> {
         let mut buf = [0u8; PKTSIZE];
         for _ in 0..8 {
-            let got = match self.listen.recv(&mut buf) {
-                Ok(v) => Some(v),
-                Err(_) => self.cmd.recv_from(&mut buf).ok(),
-            };
-            let Some((n, src)) = got else {
+            let Ok((n, src)) = self.listen.recv(&mut buf) else {
                 return None;
             };
             if n < 2 || buf[0] != PacketType::Status as u8 {
@@ -835,21 +822,35 @@ mod tests {
         ));
     }
 
-    /// A unicast status address (`control -s 127.0.0.1`) has no multicast
-    /// group to listen on; the poll reply must come back on the command
-    /// socket, which is the source address radiod sees in the poll.
+    /// Build a local multicast status group plus a peer that can receive the
+    /// poll and publish replies on the same group, like radiod does.
+    fn local_status_group(ip: [u8; 4]) -> (SocketAddr, UdpReceiver, crate::multicast::UdpSender) {
+        let group_ip = std::net::Ipv4Addr::from(ip);
+        // Joining with port 0 is fine (IGMP is per group); binding port 0
+        // gives each test a unique status port.
+        let recv = UdpReceiver::bind(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            Some(SocketAddr::new(group_ip.into(), 0)),
+            None,
+        )
+        .unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let group = SocketAddr::new(group_ip.into(), port);
+        recv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sender = crate::multicast::UdpSender::new(group, 0, true, None).unwrap();
+        (group, recv, sender)
+    }
+
+    /// Poll replies arrive on the status group, not unicast back to the
+    /// command socket.
     #[test]
-    fn unicast_poll_reply_arrives_on_the_command_socket() {
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let addr = server.local_addr().unwrap();
-        let mut client = ControlClient::connect(&addr.to_string(), None).unwrap();
+    fn poll_reply_arrives_on_the_status_group() {
+        let (group, server, sender) = local_status_group([239, 255, 42, 71]);
+        let mut client = ControlClient::connect(&group.to_string(), None).unwrap();
         client.poll_all(0x1234).unwrap();
 
         let mut buf = [0u8; PKTSIZE];
-        let (n, requester) = server.recv_from(&mut buf).unwrap();
+        let (n, requester) = server.recv(&mut buf).unwrap();
         assert_eq!(buf[0], PacketType::Command as u8);
         let poll = crate::channel::decode_commands(&buf[1..n], requester);
         assert_eq!(poll.ssrc, u32::MAX);
@@ -861,12 +862,12 @@ mod tests {
         channel.ssrc = 0x00ab_cdef;
         channel.tune_freq = 14_074_000.0;
         let reply = crate::status::encode_channel_status(&frontend, &channel);
-        server.send_to(&reply, requester).unwrap();
+        sender.send(&reply).unwrap();
 
         let events = client.wait(Duration::from_millis(500));
         assert!(
             events.iter().any(|e| e.ssrc == 0x00ab_cdef),
-            "unicast status reply was not decoded: {events:?}"
+            "group status reply was not decoded: {events:?}"
         );
         assert_eq!(
             client.channels.get(&0x00ab_cdef).map(|c| c.tune_freq),
@@ -874,20 +875,16 @@ mod tests {
         );
     }
 
-    /// `control --list` now also polls the front end; its unicast reply is
-    /// decoded from the command socket like any channel reply.
+    /// `control --list` also polls the front end; the reply comes over the
+    /// same status group as every other beacon.
     #[test]
-    fn unicast_frontend_poll_reply_updates_frontend() {
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let addr = server.local_addr().unwrap();
-        let mut client = ControlClient::connect(&addr.to_string(), None).unwrap();
+    fn frontend_poll_reply_updates_frontend() {
+        let (group, server, sender) = local_status_group([239, 255, 42, 72]);
+        let mut client = ControlClient::connect(&group.to_string(), None).unwrap();
         client.poll_frontend().unwrap();
 
         let mut buf = [0u8; PKTSIZE];
-        let (n, requester) = server.recv_from(&mut buf).unwrap();
+        let (n, requester) = server.recv(&mut buf).unwrap();
         let poll = crate::channel::decode_commands(&buf[1..n], requester);
         assert_eq!(poll.ssrc, 0);
         assert!(poll.is_poll);
@@ -897,7 +894,7 @@ mod tests {
         frontend.samprate = 2_400_000.0;
         frontend.description = "loopback".into();
         let reply = crate::status::encode_frontend_status(&frontend);
-        server.send_to(&reply, requester).unwrap();
+        sender.send(&reply).unwrap();
 
         let events = client.wait(Duration::from_millis(300));
         assert!(!events.is_empty());
