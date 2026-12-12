@@ -351,8 +351,16 @@ impl Drop for DiagShm {
 // Native WSPRDaemon recorder
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SessionKey {
+    ssrc: u32,
+    payload_type: u8,
+    source: SocketAddr,
+}
+
 struct Session {
     ssrc: u32,
+    payload_type: u8,
     rate: u32,
     channels: u8,
     encoding: Encoding,
@@ -389,7 +397,7 @@ struct Session {
 
 impl Session {
     fn new(pkt: &AudioPacket, status: &ChannelStatus, args: &WdArgs) -> Self {
-        Self::from_status(
+        let mut session = Self::from_status(
             pkt.ssrc,
             pkt.source,
             pkt.sequence,
@@ -398,7 +406,9 @@ impl Session {
             pkt.channels.max(1),
             pkt.encoding,
             args,
-        )
+        );
+        session.payload_type = pkt.payload_type;
+        session
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -436,6 +446,7 @@ impl Session {
         machine.substantial_secs = args.substantial_file_time;
         Self {
             ssrc,
+            payload_type: 0,
             rate: rate.max(1),
             channels: channels.max(1),
             encoding,
@@ -490,6 +501,10 @@ impl Session {
         if self.sink.is_some() {
             return Ok(());
         }
+        // C clear_queue_counters() when a new file starts.
+        self.max_tx_queue = 0;
+        self.max_rx_queue = 0;
+        self.max_drops = 0;
         self.start_seq = pkt.sequence;
         if let Some(ns) = wd::calculated_starting_timesnap(
             self.clocktime_ns,
@@ -739,7 +754,7 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
         &format!("wd-record {} listening on {spec}", ka9q_radio::VERSION),
     );
 
-    let mut sessions: HashMap<u32, Session> = HashMap::new();
+    let mut sessions: HashMap<SessionKey, Session> = HashMap::new();
     let mut pps: Option<PpsDetector> = None;
     let mut sync_ssrc = args.sync_ssrc;
     let mut sync_frequency = args.sync_frequency;
@@ -790,21 +805,28 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                 stream.encoding
             };
             let description = stream.frontend.description.clone();
-            let session = sessions.entry(raw.ssrc).or_insert_with(|| {
-                let mut s = Session::from_status(
-                    raw.ssrc,
-                    raw.source,
-                    raw.sequence,
-                    &status,
-                    fallback_rate,
-                    fallback_channels,
-                    fallback_encoding,
-                    args,
-                );
-                s.multicast = dest;
-                s.description = description.clone();
-                s
-            });
+            let session = sessions
+                .entry(SessionKey {
+                    ssrc: raw.ssrc,
+                    payload_type: raw.payload_type,
+                    source: raw.source,
+                })
+                .or_insert_with(|| {
+                    let mut s = Session::from_status(
+                        raw.ssrc,
+                        raw.source,
+                        raw.sequence,
+                        &status,
+                        fallback_rate,
+                        fallback_channels,
+                        fallback_encoding,
+                        args,
+                    );
+                    s.payload_type = raw.payload_type;
+                    s.multicast = dest;
+                    s.description = description.clone();
+                    s
+                });
             session.update_status(&status);
             session.description = description;
             wd_check_raw(session, raw, &status, &mut diag, &logger);
@@ -853,12 +875,18 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
                 // standard status port.
                 let control_group = stream.frontend.metadata_dest.or(control_group);
                 let is_sync = sync_ssrc != 0 && pkt.ssrc == sync_ssrc;
-                let session = sessions.entry(pkt.ssrc).or_insert_with(|| {
-                    let mut s = Session::new(&pkt, &status, args);
-                    s.multicast = dest;
-                    s.description = stream.frontend.description.clone();
-                    s
-                });
+                let session = sessions
+                    .entry(SessionKey {
+                        ssrc: pkt.ssrc,
+                        payload_type: pkt.payload_type,
+                        source: pkt.source,
+                    })
+                    .or_insert_with(|| {
+                        let mut s = Session::new(&pkt, &status, args);
+                        s.multicast = dest;
+                        s.description = stream.frontend.description.clone();
+                        s
+                    });
                 session.update_status(&status);
                 session.description = stream.frontend.description.clone();
 
@@ -966,7 +994,7 @@ fn run_wd(args: &WdArgs) -> Result<(), String> {
             }
             Ok(None) => {
                 let now = Instant::now();
-                let stale: Vec<u32> = sessions
+                let stale: Vec<SessionKey> = sessions
                     .iter()
                     .filter(|(_, s)| {
                         now.duration_since(s.last_active).as_secs_f64()
@@ -1026,7 +1054,11 @@ fn raw_packet_frames(session: &Session, raw: &RawRtpPacket) -> u32 {
 /// C `check_stream_skew()`: about once per status-second, log each active
 /// stream's start-time skew.  `last_clock_ns` carries the previous status
 /// clocktime so this runs at ~1 Hz, not on every datagram.
-fn log_stream_skew(sessions: &HashMap<u32, Session>, last_clock_ns: &mut i64, logger: &Logger) {
+fn log_stream_skew(
+    sessions: &HashMap<SessionKey, Session>,
+    last_clock_ns: &mut i64,
+    logger: &Logger,
+) {
     let Some(latest) = sessions
         .values()
         .map(|s| s.clocktime_ns)

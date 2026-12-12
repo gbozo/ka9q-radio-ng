@@ -262,7 +262,8 @@ Remaining accepted gaps:
    Non-WD recording still delegates to `pcmrecord`.  WD `--raw` keeps C's WAV
    header, xattrs cover timing/drift/`Start timesnap`/linear `gain`, sequence
    and timestamp diagnostics run on raw socket arrival order (before
-   resequencing), `/proc/net/udp` queue depths feed diagnostics, and the
+   resequencing), `/proc/net/udp` queue depths feed diagnostics, sessions use
+   C's `{SSRC, PT, sender}` identity, queue maxima reset per file, and the
    per-second stream-skew log follows C.  Obsolete `setfilt`,
    `set_xcvr`, `show-pkt`, `show-sig` are not ported.  `pcmspawn`,
    `jt-decoded`, `rdsd` and `stereod` have functional replacements.

@@ -141,7 +141,8 @@ See `PARITY_LOG.md` open items. Highlights:
 - WD `--raw` now keeps C's WAV header, the xattr set includes timing/drift,
   `Start timesnap` and linear non-AGC `gain` fields, sequence/timestamp
   diagnostics use raw socket arrival order, `/proc/net/udp` queue depths feed
-  the diagnostics, and the per-second stream-skew log follows C.  The
+  the diagnostics, sessions use C's `{SSRC, PT, sender}` identity, queue
+  maxima reset per file, and the per-second stream-skew log follows C.  The
   non-WD `starting offset` xattr remains zero (as in C's WD path); non-`-W`
   recording still delegates to `pcmrecord`.
 - PortAudio now carries C's per-session `wptr`/`qlen` correction against the
