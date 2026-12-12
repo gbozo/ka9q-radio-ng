@@ -121,9 +121,12 @@ Working rules for this pass:
 1. RDS: EON/ODA/AF/RT+/TMC subsets, RDS2-style UCS-2 text, ISO 14819-6
    location decryption (`tmc-key = ENCID:KEY`) and optional 66.5/76 kHz RDS2
    carriers (`rds2 = yes`) are in.  A standalone `rdsd` remains.
-2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
-   not used by the single-input filter.  `advertise`/`dns`/`static` are wired
-   to the Avahi helper, with static mode requiring write access to /etc/avahi.
+2. Config/modes: per-channel beam weights and GlobalConfig are parsed.  The
+   single-input filter still does not consume per-channel weights, but
+   `hardware = beam-live` provides a live two-front-end combiner using the
+   front-end `a-amp`/`a-phase`/`b-amp`/`b-phase` weights.  `advertise`/`dns`/
+   `static` are wired to the Avahi helper, with static mode requiring write
+   access to /etc/avahi.
 3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump/opusd/opussend
    now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
    mixing, exact payloads and deterministic control selection. Remaining:
@@ -197,9 +200,12 @@ Remaining accepted gaps:
    ISO 14819-6 location decryption (`tmc-key`) and optional RDS2 carriers at
    66.5/76 kHz (`rds2 = yes`) are present.  A standalone `rdsd` and full
    provider key-table management remain.
-2. Two-file `hardware = beam` combining, configurable coherent spur notches
-   and a true raw-A/D sample ring are in.  Wideband history reads the ring;
-   overlap-save reconstruction remains as a fallback after a ring lapse.
+2. Two-file `hardware = beam` and live two-front-end `hardware = beam-live`
+   combining, configurable coherent spur notches and a true raw-A/D sample
+   ring are in.  The live combiner requires equal actual rates and
+   frequencies and a shared reference clock; without one it can align blocks
+   but not phase.  Wideband history reads the ring; overlap-save
+   reconstruction remains as a fallback after a ring lapse.
 3. Native HackRF (`libhackrf`), Airspy (`libairspy`, INT16 IQ), Airspy HF+
    (`libairspyhf`), BladeRF (`libbladeRF`) and HydraSDR (`libhydrasdr`) are
    wired ahead of Soapy with C gain-stage/AGC/bias/converter semantics.

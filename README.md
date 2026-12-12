@@ -66,8 +66,40 @@ paths with SoapySDR fallback.  Airspy HF+ uses a native libairspyhf path, BladeR
 HydraSDR uses native libhydrasdr.  ELAD, RX-888, Pluto, SDRplay, Lime, Fobos
 and Funcube are supported through SoapySDR when `hardware = soapy`.
 `hardware = beam` combines two coherent IQ files using the same complex
-`a-amp`/`a-phase` and `b-amp`/`b-phase` weights as C; `spur = 14.074m,...`
-enables the input-FFT coherent spur notches.
+`a-amp`/`a-phase` and `b-amp`/`b-phase` weights as C.  `hardware = beam-live`
+combines two live front ends instead, each configured in its own `[a]`/`[b]`
+section.  Both inputs must report the same actual sample rate and frequency;
+mismatches are rejected rather than resampled or silently mixed.  `spur =
+14.074m,...` enables the input-FFT coherent spur notches.
+
+```ini
+[global]
+hardware = beam-live
+samprate = 2400000
+frequency = 100m
+
+[beam-live]
+a-section = a
+b-section = b
+a-amp = 1.0
+a-phase = 0
+b-amp = 1.0
+b-phase = 0
+
+[a]
+hardware = rtlsdr
+serial = 00000001
+gain = 20
+
+[b]
+hardware = rtlsdr
+serial = 00000002
+gain = 20
+```
+
+True phase coherence needs the two devices to share a reference clock/local
+oscillator; the combiner enforces equal rates/frequencies and pairs blocks by
+position, but cannot recover an unshared LO.
 
 `monitor` also opens `libportaudio.so.2` at run time, so no PortAudio
 development package is needed to build.  `monitor -L` lists output devices,

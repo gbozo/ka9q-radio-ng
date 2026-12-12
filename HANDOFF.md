@@ -109,8 +109,13 @@ See `PARITY_LOG.md` open items. Highlights:
 
 - Full ISO RDS/TMC databases and a standalone `rdsd` are not implemented.
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
-- Beam weights are used by the two-file `hardware = beam` source, not by a
-  live two-front-end combiner.
+- Beam weights are used by the two-file `hardware = beam` source and by the
+  live two-front-end `hardware = beam-live` source.  The latter rejects
+  unequal actual sample rates or frequencies instead of resampling and cannot
+  recover phase if the two devices do not share a reference clock/LO.
+  Per-channel `beam` weights in the single-input FFT path remain parsed but
+  unused, matching the C filter only when the source is a dual-real-channel
+  device such as Fobos direct sampling.
 - SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.
 - Monitor playback now defaults to a runtime `dlopen` PortAudio output; the
