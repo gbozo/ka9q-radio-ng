@@ -1,27 +1,34 @@
 //! PortAudio output for the Rust `monitor`, loaded at run time with `dlopen`.
 //!
-//! The C `monitor` uses PortAudio as its playback clock: a callback pulls
-//! mixed samples from per-session buffers and writes the sound card's output.
-//! This module keeps the same shape without a build-time dependency on
-//! PortAudio.  [`PortAudioOutput`] owns a PortAudio stream and a single
-//! bounded, lock-free S16 ring.  The producer side is the monitor receive
-//! loop; the consumer side is the PortAudio callback.  The callback never
-//! locks, allocates or blocks: it drains the ring, fills any shortfall with
-//! silence and advances a shared [`PlaybackClock`].
+//! The C `monitor` uses PortAudio as its playback clock: the callback walks
+//! every active session's own output buffer, sums the samples at a single
+//! global read position and writes the sound card's output.  This module keeps
+//! the same shape without a build-time dependency on PortAudio.
+//!
+//! [`SessionRings`] owns one bounded, lock-free f32 ring per session, indexed
+//! by absolute output-frame position exactly like C `monitor`'s
+//! `BINDEX(rptr, ...)`.  The receive/mixing thread is the only producer; the
+//! PortAudio callback is the only consumer.  Because each session has its own
+//! ring, resetting one session cannot disturb another or leave that session's
+//! already-mixed frames queued in a shared buffer.
+//!
+//! The callback never locks, allocates or blocks: it loads each session's
+//! write pointer, sums the available frames, leaves silence for every
+//! shortfall and advances a shared [`PlaybackClock`].
 //!
 //! If `libportaudio` is not installed, or the requested device cannot be
 //! opened, the constructor returns [`crate::Error::Unavailable`] and the
 //! caller can fall back to `aplay`, a named pipe, stdout or a WAV file.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_ulong, c_void};
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use libloading::Library;
 
-use crate::util::f32_to_i16_sat;
 use crate::{Error, Result};
 
 const PA_NO_ERROR: c_int = 0;
@@ -471,268 +478,397 @@ impl OutputClock for PlaybackClock {
     }
 }
 
-struct RingShared {
-    data: Box<[AtomicU16]>,
-    capacity: usize,
+/// C `monitor.h` `BUFFERSIZE`: interleaved output samples in one session's
+/// ring.  It is a power of two so the callback can mask instead of dividing.
+pub const SESSION_BUFFER_SAMPLES: usize = 1 << 18;
+
+/// C `monitor.h` `NSESSIONS`: the maximum number of session slots.  Ring
+/// storage is allocated lazily, so unused slots cost only an atomic pointer.
+pub const MAX_SESSIONS: usize = 1000;
+
+/// One session's output ring.  Samples are addressed by absolute output
+/// frame position; there is deliberately no per-session read pointer.
+pub struct SessionRing {
+    data: Box<[AtomicU32]>,
+    sample_capacity: usize,
     channels: usize,
-    read: AtomicUsize,
-    write: AtomicUsize,
-    dropped: AtomicU64,
-    overruns: AtomicU64,
+    wptr: AtomicU64,
     underruns: AtomicU64,
     underflow_frames: AtomicU64,
+    dropped_frames: AtomicU64,
+    overruns: AtomicU64,
 }
 
-/// A bounded interleaved S16 ring.  One producer (the receive/mixing thread)
-/// and one consumer (the PortAudio callback) share it without locks.
-pub struct PlaybackRing;
-
-impl PlaybackRing {
-    /// Create a ring holding `frames` interleaved frames of `channels` S16
-    /// samples.  Returns the producer and consumer halves.
-    pub fn new(frames: usize, channels: usize) -> (RingProducer, RingConsumer) {
+impl SessionRing {
+    fn new(channels: usize) -> Self {
         let channels = channels.max(1);
-        let frames = frames.max(1);
-        let capacity = frames.saturating_mul(channels);
-        let data = (0..capacity)
-            .map(|_| AtomicU16::new(0))
+        let sample_capacity = SESSION_BUFFER_SAMPLES.max(channels);
+        let data = (0..sample_capacity)
+            .map(|_| AtomicU32::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let shared = Arc::new(RingShared {
+        Self {
             data,
-            capacity,
+            sample_capacity,
             channels,
-            read: AtomicUsize::new(0),
-            write: AtomicUsize::new(0),
-            dropped: AtomicU64::new(0),
-            overruns: AtomicU64::new(0),
+            wptr: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             underflow_frames: AtomicU64::new(0),
-        });
-        (
-            RingProducer {
-                inner: Arc::clone(&shared),
-            },
-            RingConsumer { inner: shared },
-        )
+            dropped_frames: AtomicU64::new(0),
+            overruns: AtomicU64::new(0),
+        }
     }
-}
 
-/// Producer half of a [`PlaybackRing`].
-pub struct RingProducer {
-    inner: Arc<RingShared>,
-}
-
-impl RingProducer {
     pub fn channels(&self) -> usize {
-        self.inner.channels
+        self.channels
     }
 
+    /// Frames the ring can hold.
     pub fn capacity_frames(&self) -> usize {
-        self.inner.capacity / self.inner.channels
+        self.sample_capacity / self.channels
     }
 
-    /// Frames currently waiting for the callback.
-    pub fn buffered_frames(&self) -> usize {
-        self.available_samples() / self.inner.channels
+    /// C `sp->wptr`: next absolute output frame to write, in device frames.
+    pub fn wptr(&self) -> u64 {
+        self.wptr.load(Ordering::Acquire)
     }
 
-    fn available_samples(&self) -> usize {
-        let write = self.inner.write.load(Ordering::Acquire);
-        let read = self.inner.read.load(Ordering::Acquire);
-        write.wrapping_sub(read).min(self.inner.capacity)
+    /// Update the write cursor without touching samples (used when a
+    /// timestamp jump trims or advances the queue).
+    pub fn set_wptr(&self, wptr: u64) {
+        self.wptr.store(wptr, Ordering::Release);
     }
 
-    /// Discard all buffered samples (used on stop/restart).
-    pub fn clear(&self) {
-        let write = self.inner.write.load(Ordering::Acquire);
-        self.inner.read.store(write, Ordering::Release);
+    /// Frames queued for playback at `rptr` (C `wptr - Output_time`).
+    pub fn buffered_frames(&self, rptr: u64) -> usize {
+        self.wptr()
+            .saturating_sub(rptr)
+            .min(self.capacity_frames() as u64) as usize
     }
 
-    /// Total samples discarded because the ring was full.  The newest
-    /// samples win: the oldest unread samples are dropped.
-    pub fn dropped_samples(&self) -> u64 {
-        self.inner.dropped.load(Ordering::Relaxed)
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
-    /// Number of writes that had to discard at least one sample.
     pub fn overruns(&self) -> u64 {
-        self.inner.overruns.load(Ordering::Relaxed)
+        self.overruns.load(Ordering::Relaxed)
     }
 
-    /// Interleaved S16 samples written.  Returns the number of input samples
-    /// accepted (after any overrun trimming).
-    pub fn write_i16(&self, samples: &[i16]) -> usize {
-        self.write_checked(samples)
+    fn mask(&self) -> usize {
+        self.sample_capacity - 1
     }
 
-    /// Convert interleaved f32 samples to S16 and write them.  `gain` is a
-    /// linear multiplier applied before saturating conversion.
-    pub fn write_f32(&self, samples: &[f32], gain: f32) -> usize {
-        let cap = self.inner.capacity;
-        let (samples, mut dropped) = if samples.len() > cap {
-            let skip = samples.len() - cap;
-            (&samples[skip..], skip)
-        } else {
-            (samples, 0)
-        };
-        dropped += self.reserve(samples.len());
-        self.note_overrun(dropped);
+    fn base_sample(&self, frame: u64) -> usize {
+        (frame as usize).wrapping_mul(self.channels) & self.mask()
+    }
 
-        let write = self.inner.write.load(Ordering::Relaxed);
-        for (i, &sample) in samples.iter().enumerate() {
-            let value = f32_to_i16_sat(sample * gain * 32768.0) as u16;
-            self.inner.data[(write + i) % cap].store(value, Ordering::Relaxed);
+    /// Write interleaved f32 samples starting at absolute frame `start`.
+    /// Oversized writes keep the newest frames.  Returns frames written.
+    pub fn write_at(&self, start: u64, samples: &[f32]) -> usize {
+        let ch = self.channels;
+        let total_frames = samples.len() / ch;
+        let frames = total_frames.min(self.capacity_frames());
+        let skip = (total_frames - frames) * ch;
+        let src = &samples[skip..];
+        if skip > 0 {
+            self.dropped_frames
+                .fetch_add((skip / ch) as u64, Ordering::Relaxed);
+            self.overruns.fetch_add(1, Ordering::Relaxed);
         }
-        self.inner
-            .write
-            .store(write.wrapping_add(samples.len()), Ordering::Release);
-        samples.len()
-    }
-
-    fn write_checked(&self, samples: &[i16]) -> usize {
-        let cap = self.inner.capacity;
-        let (samples, mut dropped) = if samples.len() > cap {
-            let skip = samples.len() - cap;
-            (&samples[skip..], skip)
-        } else {
-            (samples, 0)
-        };
-        dropped += self.reserve(samples.len());
-        self.note_overrun(dropped);
-
-        let write = self.inner.write.load(Ordering::Relaxed);
-        for (i, &sample) in samples.iter().enumerate() {
-            self.inner.data[(write + i) % cap].store(sample as u16, Ordering::Relaxed);
+        let mask = self.mask();
+        let mut index = self.base_sample(start);
+        for &sample in src {
+            self.data[index].store(sample.to_bits(), Ordering::Relaxed);
+            index = (index + 1) & mask;
         }
-        self.inner
-            .write
-            .store(write.wrapping_add(samples.len()), Ordering::Release);
-        samples.len()
+        frames
     }
 
-    /// Make room for `len` samples by advancing the consumer's read pointer
-    /// (dropping the oldest unread samples).  Returns samples dropped.
-    fn reserve(&self, len: usize) -> usize {
-        if len == 0 {
+    /// Materialize `frames` of silence starting at absolute frame `start`.
+    pub fn write_silence_at(&self, start: u64, frames: usize) {
+        let frames = frames.min(self.capacity_frames());
+        let mask = self.mask();
+        let mut index = self.base_sample(start);
+        for _ in 0..frames * self.channels {
+            self.data[index].store(0, Ordering::Relaxed);
+            index = (index + 1) & mask;
+        }
+    }
+
+    /// Append at the current write pointer.  Convenience for the hardware
+    /// probe and direct users; the mixer usually calls [`write_at`] so it can
+    /// update C's `wptr` in the same step as a timestamp adjustment.
+    pub fn push(&self, samples: &[f32]) -> usize {
+        let start = self.wptr();
+        let frames = self.write_at(start, samples);
+        self.set_wptr(start.wrapping_add(frames as u64));
+        frames
+    }
+
+    /// C `reset_playout()` store: place the write cursor at `wptr` and make
+    /// the fresh playout cushion silent.  `dropped` is diagnostic and counts
+    /// audio abandoned beyond the new cushion.
+    pub fn reset_at(&self, rptr: u64, wptr: u64, dropped: usize) {
+        if wptr > rptr {
+            self.write_silence_at(rptr, (wptr - rptr) as usize);
+        }
+        self.set_wptr(wptr);
+        if dropped > 0 {
+            self.dropped_frames
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Zero the whole ring (slot reuse).  Called by the producer while the
+    /// slot is inactive.
+    fn clear(&self) {
+        for sample in self.data.iter() {
+            sample.store(0, Ordering::Relaxed);
+        }
+        self.wptr.store(0, Ordering::Release);
+        self.underruns.store(0, Ordering::Relaxed);
+        self.underflow_frames.store(0, Ordering::Relaxed);
+        self.dropped_frames.store(0, Ordering::Relaxed);
+        self.overruns.store(0, Ordering::Relaxed);
+    }
+
+    /// Sum this session into `out` for `frames` output frames starting at
+    /// absolute frame `rptr`.  Missing frames stay untouched (silence).
+    /// Returns frames contributed.
+    pub(crate) fn sum_into(&self, rptr: u64, frames: usize, out: &mut [f32]) -> usize {
+        let wptr = self.wptr.load(Ordering::Acquire);
+        if wptr <= rptr {
             return 0;
         }
-        let cap = self.inner.capacity;
-        let mut dropped = 0usize;
-        loop {
-            let write = self.inner.write.load(Ordering::Relaxed);
-            let read = self.inner.read.load(Ordering::Acquire);
-            let used = write.wrapping_sub(read);
-            if used.saturating_add(len) <= cap {
-                return dropped;
-            }
-            // `len <= cap`, so `need <= used`: never advance past `write`.
-            let need = used + len - cap;
-            let new_read = read.wrapping_add(need);
-            let previous = self.inner.read.fetch_max(new_read, Ordering::AcqRel);
-            if previous == read {
-                dropped += need;
-            }
-            // If the consumer moved the read pointer concurrently, retry with
-            // the new occupancy instead of counting a phantom drop.
+        let available = (wptr - rptr) as usize;
+        // C treats a queue at or beyond the whole buffer as "all too early":
+        // the read pointer is no longer inside the valid data window.
+        if available >= self.capacity_frames() {
+            return 0;
         }
+        let frames = frames.min(available);
+        if frames == 0 {
+            return 0;
+        }
+        let ch = self.channels;
+        let mask = self.mask();
+        let mut index = self.base_sample(rptr);
+        for frame in 0..frames {
+            for channel in 0..ch {
+                let value = f32::from_bits(self.data[index].load(Ordering::Relaxed));
+                out[frame * ch + channel] += value;
+                index = (index + 1) & mask;
+            }
+        }
+        frames
     }
 
-    fn note_overrun(&self, dropped: usize) {
-        if dropped > 0 {
-            self.inner
-                .dropped
-                .fetch_add(dropped as u64, Ordering::Relaxed);
-            self.inner.overruns.fetch_add(1, Ordering::Relaxed);
+    fn note_underrun(&self, missing: usize) {
+        if missing > 0 {
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+            self.underflow_frames
+                .fetch_add(missing as u64, Ordering::Relaxed);
         }
     }
 }
 
-/// Consumer half of a [`PlaybackRing`]; used by the audio callback.
-pub struct RingConsumer {
-    inner: Arc<RingShared>,
+struct SessionSlot {
+    ring: AtomicPtr<SessionRing>,
+    active: AtomicBool,
+    ssrc: AtomicU32,
 }
 
-impl RingConsumer {
+#[derive(Default)]
+struct RegistryState {
+    map: HashMap<u32, usize>,
+    free: Vec<usize>,
+    rings: Vec<Option<Arc<SessionRing>>>,
+}
+
+/// The registry of per-session rings shared by the mixer and the PortAudio
+/// callback.  The producer is the only thread that joins/leaves sessions; the
+/// callback only walks the slot array and reads active rings.
+pub struct SessionRings {
+    slots: Box<[SessionSlot]>,
+    registry: Mutex<RegistryState>,
+    channels: usize,
+    rate: u32,
+}
+
+/// Aggregate result of one callback read across all sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MixRead {
+    /// Largest number of frames any active session supplied.
+    pub frames_with_audio: usize,
+    /// Active sessions examined.
+    pub sessions: usize,
+}
+
+/// Aggregate per-session counters for status reporting.
+#[derive(Debug, Clone, Default)]
+pub struct SessionAggregate {
+    pub sessions: usize,
+    pub buffered_frames: usize,
+    pub min_buffered_frames: usize,
+    pub underruns: u64,
+    pub underflow_frames: u64,
+    pub dropped_frames: u64,
+    pub overruns: u64,
+}
+
+impl SessionRings {
+    pub fn new(channels: usize, rate: u32) -> Arc<Self> {
+        let channels = channels.max(1);
+        let slots = (0..MAX_SESSIONS)
+            .map(|_| SessionSlot {
+                ring: AtomicPtr::new(std::ptr::null_mut()),
+                active: AtomicBool::new(false),
+                ssrc: AtomicU32::new(0),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let free = (0..MAX_SESSIONS).rev().collect();
+        Arc::new(Self {
+            slots,
+            registry: Mutex::new(RegistryState {
+                map: HashMap::new(),
+                free,
+                rings: (0..MAX_SESSIONS).map(|_| None).collect(),
+            }),
+            channels,
+            rate,
+        })
+    }
+
     pub fn channels(&self) -> usize {
-        self.inner.channels
+        self.channels
     }
 
-    pub fn buffered_frames(&self) -> usize {
-        let write = self.inner.write.load(Ordering::Acquire);
-        let read = self.inner.read.load(Ordering::Acquire);
-        write.wrapping_sub(read).min(self.inner.capacity) / self.inner.channels
+    pub fn rate(&self) -> u32 {
+        self.rate
     }
 
-    pub fn underruns(&self) -> u64 {
-        self.inner.underruns.load(Ordering::Relaxed)
-    }
-
-    pub fn underflow_frames(&self) -> u64 {
-        self.inner.underflow_frames.load(Ordering::Relaxed)
-    }
-
-    /// Read up to `out.len()` interleaved f32 samples.  Missing samples are
-    /// filled with silence.  Returns the number of samples actually read.
-    pub fn read_f32(&self, out: &mut [f32]) -> usize {
-        let channels = self.inner.channels;
-        let out_frames = out.len() / channels;
-        let available = self.available_samples() / channels;
-        let frames = out_frames.min(available);
-        let samples = frames * channels;
-        out.fill(0.0);
-        let read = self.inner.read.load(Ordering::Relaxed);
-        for (i, slot) in out[..samples].iter_mut().enumerate() {
-            let value =
-                self.inner.data[(read + i) % self.inner.capacity].load(Ordering::Relaxed) as i16;
-            *slot = value as f32 / 32768.0;
+    /// Attach `ssrc` to a slot and return its ring.  Reuses a free slot and
+    /// its lazily allocated ring when possible.
+    pub fn join(&self, ssrc: u32) -> Arc<SessionRing> {
+        let mut registry = self.registry.lock().expect("session registry");
+        if let Some(&index) = registry.map.get(&ssrc) {
+            self.slots[index].active.store(true, Ordering::Release);
+            return registry.rings[index]
+                .as_ref()
+                .expect("joined session ring")
+                .clone();
         }
-        self.inner
-            .read
-            .fetch_max(read.wrapping_add(samples), Ordering::AcqRel);
-        self.note_underrun(samples, out.len());
-        samples
+        let index = registry.free.pop().expect("session slots exhausted");
+        let ring = match registry.rings[index].as_ref() {
+            Some(ring) => {
+                ring.clear();
+                ring.clone()
+            }
+            None => {
+                let ring = Arc::new(SessionRing::new(self.channels));
+                registry.rings[index] = Some(ring.clone());
+                ring
+            }
+        };
+        let slot = &self.slots[index];
+        slot.ring
+            .store(Arc::as_ptr(&ring).cast_mut(), Ordering::Release);
+        slot.ssrc.store(ssrc, Ordering::Relaxed);
+        slot.active.store(true, Ordering::Release);
+        registry.map.insert(ssrc, index);
+        ring
     }
 
-    /// Read interleaved S16 samples (test/debug path).
-    pub fn read_i16(&self, out: &mut [i16]) -> usize {
-        let channels = self.inner.channels;
-        let out_frames = out.len() / channels;
-        let available = self.available_samples() / channels;
-        let frames = out_frames.min(available);
-        let samples = frames * channels;
-        out[samples..].fill(0);
-        let read = self.inner.read.load(Ordering::Relaxed);
-        for (i, slot) in out[..samples].iter_mut().enumerate() {
-            *slot =
-                self.inner.data[(read + i) % self.inner.capacity].load(Ordering::Relaxed) as i16;
+    /// Mark a session inactive.  The ring allocation is retained for reuse
+    /// and stays valid for the callback until the stream is closed.
+    pub fn leave(&self, ssrc: u32) {
+        let mut registry = self.registry.lock().expect("session registry");
+        let Some(index) = registry.map.remove(&ssrc) else {
+            return;
+        };
+        let slot = &self.slots[index];
+        slot.active.store(false, Ordering::Release);
+        slot.ssrc.store(0, Ordering::Relaxed);
+        registry.free.push(index);
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.active.load(Ordering::Acquire))
+            .count()
+    }
+
+    /// Sum every active session at `rptr` into `out` (which must be zeroed
+    /// first), counting per-session shortfalls.
+    pub fn sum_at(&self, rptr: u64, frames: usize, out: &mut [f32]) -> MixRead {
+        let mut read = MixRead::default();
+        for slot in self.slots.iter() {
+            if !slot.active.load(Ordering::Acquire) {
+                continue;
+            }
+            let ptr = slot.ring.load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            // The ring allocation lives in the registry until the stream is
+            // dropped, so a slot reuse cannot invalidate this pointer.
+            let ring = unsafe { &*ptr };
+            let supplied = ring.sum_into(rptr, frames, out);
+            ring.note_underrun(frames.saturating_sub(supplied));
+            read.frames_with_audio = read.frames_with_audio.max(supplied);
+            read.sessions += 1;
         }
-        self.inner
-            .read
-            .fetch_max(read.wrapping_add(samples), Ordering::AcqRel);
-        self.note_underrun(samples, out.len());
-        samples
+        read
     }
 
-    fn available_samples(&self) -> usize {
-        let write = self.inner.write.load(Ordering::Acquire);
-        let read = self.inner.read.load(Ordering::Acquire);
-        write.wrapping_sub(read).min(self.inner.capacity)
+    /// Everything buffered by the session with the most audio (used to start
+    /// the stream once the first session has something to play).
+    pub fn max_buffered_frames(&self, rptr: u64) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.active.load(Ordering::Acquire))
+            .filter_map(|slot| {
+                let ptr = slot.ring.load(Ordering::Acquire);
+                (!ptr.is_null()).then(|| unsafe { &*ptr }.buffered_frames(rptr))
+            })
+            .max()
+            .unwrap_or(0)
     }
 
-    fn note_underrun(&self, read: usize, requested: usize) {
-        if read < requested {
-            self.inner.underruns.fetch_add(1, Ordering::Relaxed);
-            self.inner.underflow_frames.fetch_add(
-                (requested.saturating_sub(read) / self.inner.channels) as u64,
-                Ordering::Relaxed,
-            );
+    pub fn aggregate(&self, rptr: u64) -> SessionAggregate {
+        let mut aggregate = SessionAggregate {
+            min_buffered_frames: usize::MAX,
+            ..SessionAggregate::default()
+        };
+        for slot in self.slots.iter() {
+            if !slot.active.load(Ordering::Acquire) {
+                continue;
+            }
+            let ptr = slot.ring.load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            let ring = unsafe { &*ptr };
+            aggregate.sessions += 1;
+            let buffered = ring.buffered_frames(rptr);
+            aggregate.buffered_frames = aggregate.buffered_frames.max(buffered);
+            aggregate.min_buffered_frames = aggregate.min_buffered_frames.min(buffered);
+            aggregate.underruns += ring.underruns.load(Ordering::Relaxed);
+            aggregate.underflow_frames += ring.underflow_frames.load(Ordering::Relaxed);
+            aggregate.dropped_frames += ring.dropped_frames.load(Ordering::Relaxed);
+            aggregate.overruns += ring.overruns.load(Ordering::Relaxed);
         }
+        if aggregate.min_buffered_frames == usize::MAX {
+            aggregate.min_buffered_frames = 0;
+        }
+        aggregate
     }
 }
 
 struct CallbackState {
-    ring: RingConsumer,
+    rings: Arc<SessionRings>,
     clock: Arc<PlaybackClock>,
 }
 
@@ -763,7 +899,11 @@ pub struct PortAudioOutput {
     stream: *mut c_void,
     state: *mut CallbackState,
     clock: Arc<PlaybackClock>,
-    producer: RingProducer,
+    rings: Arc<SessionRings>,
+    /// Implicit session for callers that push already-mixed f32 samples
+    /// directly (the hardware probe).  The monitor mixer writes each SSRC's
+    /// ring itself and never uses this.
+    aux_ring: Option<Arc<SessionRing>>,
     started: bool,
     prefill_frames: usize,
     first_write: Option<Instant>,
@@ -780,15 +920,16 @@ impl PortAudioOutput {
     /// Open an output stream.  `frames_per_buffer` may be
     /// [`PA_FRAMES_PER_BUFFER_UNSPECIFIED`] to let PortAudio choose.
     /// `playout_ms` is the number of frames buffered before the stream is
-    /// started (0 starts on the first write).  `buffer_seconds` sizes the
-    /// ring that absorbs arrival jitter and overruns.
+    /// started (0 starts on the first write).  `buffer_seconds` is retained
+    /// for API compatibility; C sizes each session ring with `BUFFERSIZE`, so
+    /// this port does the same.
     pub fn open(
         device: &str,
         rate: u32,
         channels: u8,
         frames_per_buffer: u32,
         playout_ms: f64,
-        buffer_seconds: f64,
+        _buffer_seconds: f64,
     ) -> Result<Self> {
         if rate == 0 {
             return Err(Error::Config("PortAudio sample rate must be > 0".into()));
@@ -809,17 +950,11 @@ impl PortAudioOutput {
         } else {
             0
         };
-        let nominal = (buffer_seconds.max(0.25) * rate as f64).round() as usize;
-        let ring_frames = nominal
-            .max(prefill_frames.saturating_mul(2))
-            .max(frames_per_buffer as usize * 4)
-            .max(rate as usize / 4)
-            .max(1024);
-        let (producer, consumer) = PlaybackRing::new(ring_frames, channels);
+        let rings = SessionRings::new(channels, rate);
         let clock = Arc::new(PlaybackClock::default());
         clock.set_sample_rate(rate);
         let mut state = Box::new(CallbackState {
-            ring: consumer,
+            rings: Arc::clone(&rings),
             clock: Arc::clone(&clock),
         });
 
@@ -860,7 +995,8 @@ impl PortAudioOutput {
             stream,
             state: Box::into_raw(state),
             clock,
-            producer,
+            rings,
+            aux_ring: None,
             started: false,
             prefill_frames,
             first_write: None,
@@ -886,12 +1022,21 @@ impl PortAudioOutput {
         Arc::clone(&self.clock)
     }
 
-    pub fn buffered_frames(&self) -> usize {
-        self.producer.buffered_frames()
+    /// The per-session rings shared with the mixer.  Attach this to
+    /// [`crate::mixer::RawMixer::set_playback`] so packet writes land in the
+    /// callback's clock domain.
+    pub fn rings(&self) -> Arc<SessionRings> {
+        Arc::clone(&self.rings)
     }
 
-    /// Push mixed f32 samples into the ring and start the stream once the
-    /// configured playout cushion (or a one-second timeout) is available.
+    pub fn buffered_frames(&self) -> usize {
+        self.rings.max_buffered_frames(self.clock.frames_played())
+    }
+
+    /// Push already-mixed f32 samples into a dedicated aux session ring and
+    /// start the stream once the configured playout cushion (or a one-second
+    /// timeout) is available.  The monitor mixer writes per-SSRC rings
+    /// directly; this convenience path is used by the hardware probe.
     pub fn push_f32(&mut self, samples: &[f32], gain: f32) -> Result<()> {
         if samples.is_empty() {
             return Ok(());
@@ -899,7 +1044,15 @@ impl PortAudioOutput {
         if self.first_write.is_none() {
             self.first_write = Some(Instant::now());
         }
-        self.producer.write_f32(samples, gain);
+        if self.aux_ring.is_none() {
+            self.aux_ring = Some(self.rings.join(u32::MAX));
+        }
+        let scaled: Vec<f32> = if gain == 1.0 {
+            samples.to_vec()
+        } else {
+            samples.iter().map(|&sample| sample * gain).collect()
+        };
+        self.aux_ring.as_ref().expect("aux ring").push(&scaled);
         self.start_if_ready()
     }
 
@@ -910,8 +1063,12 @@ impl PortAudioOutput {
         if self.started {
             return Ok(());
         }
-        let enough = self.prefill_frames == 0
-            || self.producer.buffered_frames() >= self.prefill_frames
+        if self.first_write.is_none() && self.rings.active_sessions() > 0 {
+            self.first_write = Some(Instant::now());
+        }
+        let buffered = self.rings.max_buffered_frames(self.clock.frames_played());
+        let enough = (self.prefill_frames == 0 && buffered > 0)
+            || buffered >= self.prefill_frames && self.prefill_frames > 0
             || self
                 .first_write
                 .map(|t| t.elapsed().as_millis() >= 1000)
@@ -960,26 +1117,20 @@ impl PortAudioOutput {
     }
 
     pub fn stats(&self) -> PlaybackStats {
+        let rptr = self.clock.frames_played();
+        let aggregate = self.rings.aggregate(rptr);
         PlaybackStats {
             device: self.device.clone(),
             rate: self.rate,
             channels: self.channels as u32,
-            frames_played: self.clock.frames_played(),
+            frames_played: rptr,
             callbacks: self.clock.callbacks(),
             silent_frames: self.clock.silent_frames(),
-            buffered_frames: self.producer.buffered_frames(),
-            underruns: self
-                .state
-                .is_null()
-                .then_some(0)
-                .unwrap_or_else(|| unsafe { (*self.state).ring.underruns() }),
-            underflow_frames: if self.state.is_null() {
-                0
-            } else {
-                unsafe { (*self.state).ring.underflow_frames() }
-            },
-            dropped_samples: self.producer.dropped_samples(),
-            overruns: self.producer.overruns(),
+            buffered_frames: aggregate.buffered_frames,
+            underruns: aggregate.underruns,
+            underflow_frames: aggregate.underflow_frames,
+            dropped_samples: aggregate.dropped_frames,
+            overruns: aggregate.overruns,
             dac_delay_us: self.clock.last_dac_delay_us(),
             clock_drift_frames: self.clock.clock_drift_frames(),
             callback_quantum: self.clock.callback_quantum(),
@@ -1028,7 +1179,7 @@ unsafe extern "C" fn pa_callback(
     if frames == 0 {
         return PA_CONTINUE;
     }
-    let channels = state.ring.channels();
+    let channels = state.rings.channels();
     let samples = frames.saturating_mul(channels);
     let dac_delay = if time_info.is_null() {
         0.0
@@ -1039,9 +1190,13 @@ unsafe extern "C" fn pa_callback(
     // depth while this buffer plays see the elapsed portion (C's
     // Last_callback_time).
     state.clock.begin_callback(frames, dac_delay);
+    let rptr = state.clock.frames_played();
     let out = std::slice::from_raw_parts_mut(output as *mut f32, samples);
-    let played = state.ring.read_f32(out);
-    state.clock.finish_callback(frames, played / channels);
+    // C clears the output buffer, then sums every active session at the same
+    // absolute read position.  Missing sessions/frames remain silence.
+    out.fill(0.0);
+    let read = state.rings.sum_at(rptr, frames, out);
+    state.clock.finish_callback(frames, read.frames_with_audio);
     PA_CONTINUE
 }
 
@@ -1058,86 +1213,175 @@ pub fn list_output_devices() -> Result<(Vec<DeviceInfo>, Option<i32>)> {
 mod tests {
     use super::*;
 
-    fn drain_i16(consumer: &RingConsumer, n: usize) -> Vec<i16> {
-        let mut out = vec![0i16; n];
-        let got = consumer.read_i16(&mut out);
-        assert_eq!(got, n);
+    fn render(state: &CallbackState, frames: usize) -> Vec<f32> {
+        let channels = state.rings.channels();
+        let mut out = vec![f32::NAN; frames * channels];
+        let ret = unsafe {
+            pa_callback(
+                std::ptr::null(),
+                out.as_mut_ptr().cast(),
+                frames as c_ulong,
+                std::ptr::null(),
+                0,
+                state as *const CallbackState as *mut c_void,
+            )
+        };
+        assert_eq!(ret, PA_CONTINUE);
         out
     }
 
-    #[test]
-    fn ring_round_trips_and_wraps() {
-        let (producer, consumer) = PlaybackRing::new(8, 2);
-        assert_eq!(producer.capacity_frames(), 8);
-        assert_eq!(producer.channels(), 2);
-        assert_eq!(producer.write_i16(&[1, 2, 3, 4, 5, 6]), 6);
-        assert_eq!(producer.buffered_frames(), 3);
-        assert_eq!(drain_i16(&consumer, 6), vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(consumer.buffered_frames(), 0);
-
-        // Wrap: write across the physical end of the ring, then read it back.
-        assert_eq!(producer.write_i16(&[10, 11, 12, 13, 14, 15]), 6);
-        assert_eq!(drain_i16(&consumer, 6), vec![10, 11, 12, 13, 14, 15]);
-        assert_eq!(producer.dropped_samples(), 0);
-        assert_eq!(consumer.underruns(), 0);
+    fn test_state(rings: &Arc<SessionRings>) -> (CallbackState, Arc<PlaybackClock>) {
+        let clock = Arc::new(PlaybackClock::default());
+        clock.set_sample_rate(rings.rate());
+        (
+            CallbackState {
+                rings: Arc::clone(rings),
+                clock: Arc::clone(&clock),
+            },
+            clock,
+        )
     }
 
     #[test]
-    fn ring_overrun_drops_oldest_samples() {
-        let (producer, consumer) = PlaybackRing::new(4, 1);
-        producer.write_i16(&[1, 2, 3, 4]);
-        // Six more samples into a four-sample ring: the first two are
-        // discarded, the newest four remain.
-        producer.write_i16(&[5, 6, 7, 8, 9, 10]);
-        // The ring was already full with 1..4; keeping the newest four means
-        // dropping those four plus the first two new samples.
-        assert_eq!(producer.dropped_samples(), 6);
-        assert_eq!(producer.overruns(), 1);
-        assert_eq!(drain_i16(&consumer, 4), vec![7, 8, 9, 10]);
+    fn session_ring_round_trips_and_wraps() {
+        let ring = SessionRing::new(2);
+        assert_eq!(ring.channels(), 2);
+        let capacity = ring.capacity_frames();
+        // Write the last in-ring frame and one that wraps to sample zero.
+        let start = capacity as u64 - 1;
+        assert_eq!(ring.write_at(start, &[1.0, -1.0, 2.0, -2.0]), 2);
+        ring.set_wptr(start + 2);
+        assert_eq!(ring.wptr(), start + 2);
+        assert_eq!(ring.buffered_frames(start), 2);
+
+        let mut out = vec![0.0f32; 4];
+        assert_eq!(ring.sum_into(start, 2, &mut out), 2);
+        assert_eq!(out, vec![1.0, -1.0, 2.0, -2.0]);
+        assert_eq!(ring.dropped_frames(), 0);
     }
 
     #[test]
-    fn ring_underrun_fills_silence() {
-        let (producer, consumer) = PlaybackRing::new(16, 2);
-        producer.write_i16(&[100, -100, 200, -200]);
-        let mut out = vec![1.0f32; 8];
-        let got = consumer.read_f32(&mut out);
-        assert_eq!(got, 4);
-        assert!(out[0] > 0.0);
-        assert!(out[1] < 0.0);
-        assert_eq!(out[4..], [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(consumer.underruns(), 1);
-        // Two frames were requested but only two were available, so two
-        // frames of silence were inserted.
-        assert_eq!(consumer.underflow_frames(), 2);
+    fn session_ring_oversized_write_keeps_newest_frames() {
+        let ring = SessionRing::new(1);
+        let capacity = ring.capacity_frames();
+        let mut samples = vec![7.0f32; capacity + 3];
+        samples[..3].fill(1.0);
+        assert_eq!(ring.write_at(0, &samples), capacity);
+        ring.set_wptr(capacity as u64);
+        assert_eq!(ring.dropped_frames(), 3);
+        assert_eq!(ring.overruns(), 1);
+        let mut out = vec![0.0f32; 1];
+        assert_eq!(ring.sum_into(3, 1, &mut out), 1);
+        assert_eq!(out, vec![7.0]);
     }
 
     #[test]
-    fn ring_bounds_oversized_writes_to_newest_samples() {
-        let (producer, consumer) = PlaybackRing::new(3, 1);
-        producer.write_i16(&[1, 2, 3, 4, 5]);
-        assert_eq!(producer.dropped_samples(), 2);
-        assert_eq!(drain_i16(&consumer, 3), vec![3, 4, 5]);
+    fn callback_sums_two_sessions_with_different_writes() {
+        let rings = SessionRings::new(2, 48_000);
+        let (state, clock) = test_state(&rings);
+        let a = rings.join(0x1111);
+        let b = rings.join(0x2222);
+        // A has two stereo frames, B has four.  The first two callback frames
+        // are the sum; the last two are B alone.
+        a.push(&[0.5; 4]);
+        b.push(&[0.25; 8]);
+
+        let out = render(&state, 4);
+        assert_eq!(out.len(), 8);
+        for (i, sample) in out.iter().enumerate() {
+            let expected = if i < 4 { 0.75 } else { 0.25 };
+            assert!((*sample - expected).abs() < 1e-6, "sample {i} = {sample}");
+        }
+        assert_eq!(clock.frames_played(), 4);
+        assert_eq!(clock.callbacks(), 1);
+        // A supplied two of four frames, so its shortfall is two frames.
+        assert_eq!(rings.aggregate(4).underruns, 1);
+        assert_eq!(rings.aggregate(4).underflow_frames, 2);
     }
 
     #[test]
-    fn ring_clear_discards_buffered_audio() {
-        let (producer, consumer) = PlaybackRing::new(8, 1);
-        producer.write_i16(&[1, 2, 3]);
-        producer.clear();
-        assert_eq!(producer.buffered_frames(), 0);
-        let mut out = vec![0i16; 2];
-        assert_eq!(consumer.read_i16(&mut out), 0);
-        assert_eq!(out, vec![0, 0]);
-        assert_eq!(consumer.underruns(), 1);
+    fn callback_underrun_fills_silence() {
+        let rings = SessionRings::new(1, 48_000);
+        let (state, _clock) = test_state(&rings);
+        let a = rings.join(1);
+        a.push(&[0.5]);
+        let out = render(&state, 4);
+        assert_eq!(out, vec![0.5, 0.0, 0.0, 0.0]);
+        let agg = rings.aggregate(4);
+        assert_eq!(agg.underruns, 1);
+        assert_eq!(agg.underflow_frames, 3);
     }
 
     #[test]
-    fn ring_converts_f32_with_gain_and_saturation() {
-        let (producer, consumer) = PlaybackRing::new(8, 1);
-        producer.write_f32(&[0.5, -0.5, 2.0, -2.0], 2.0);
-        // 0.5*2 -> 1.0 -> 32767; -2.0*2 saturates to -32767.
-        assert_eq!(drain_i16(&consumer, 4), vec![32767, -32767, 32767, -32767]);
+    fn reset_isolates_one_session_from_the_other() {
+        let rings = SessionRings::new(2, 48_000);
+        let (state, _clock) = test_state(&rings);
+        let a = rings.join(0xAAAA);
+        let b = rings.join(0xBBBB);
+        a.push(&[0.5; 8]);
+        b.push(&[0.25; 8]);
+        let out = render(&state, 4);
+        assert!(out.iter().all(|s| (*s - 0.75).abs() < 1e-6));
+
+        // Both sessions now have a second four-frame block queued at frame 4.
+        a.push(&[0.5; 8]);
+        b.push(&[0.25; 8]);
+
+        // Reset only A back to the current read pointer, abandoning its four
+        // queued frames, then write a fresh negative block.
+        a.reset_at(4, 4, 4);
+        a.push(&[-0.5; 8]);
+
+        let out = render(&state, 4);
+        // A's old +0.5 block is gone; B's +0.25 block is untouched.
+        assert!(out.iter().all(|s| (*s + 0.25).abs() < 1e-6), "{out:?}");
+        assert_eq!(b.wptr(), 8);
+        assert_eq!(a.wptr(), 8);
+        assert_eq!(a.dropped_frames(), 4);
+        assert_eq!(b.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn reset_playout_cushion_is_silent_and_session_local() {
+        let rings = SessionRings::new(2, 48_000);
+        let (state, _clock) = test_state(&rings);
+        let a = rings.join(1);
+        let b = rings.join(2);
+        a.push(&[0.5; 8]);
+        b.push(&[0.25; 8]);
+        assert!(render(&state, 4).iter().all(|s| (*s - 0.75).abs() < 1e-6));
+
+        a.push(&[0.5; 8]);
+        b.push(&[0.25; 8]);
+        // Reset A with a two-frame cushion at the current read pointer.
+        a.reset_at(4, 6, 4);
+        let out = render(&state, 2);
+        // A contributes silence for its cushion; B still contributes audio.
+        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-6), "{out:?}");
+        assert_eq!(a.wptr(), 6);
+        assert_eq!(b.wptr(), 8);
+    }
+
+    #[test]
+    fn join_and_leave_do_not_leak_audio_between_sessions() {
+        let rings = SessionRings::new(2, 48_000);
+        let (state, _clock) = test_state(&rings);
+        let a = rings.join(0xDEAD);
+        a.push(&[0.5; 4]);
+        rings.leave(0xDEAD);
+        assert_eq!(rings.active_sessions(), 0);
+
+        // The slot (and its lazy ring) is reused, but it must start silent.
+        let b = rings.join(0xBEEF);
+        b.push(&[0.25; 4]);
+        let out = render(&state, 2);
+        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-6), "{out:?}");
+        assert_eq!(rings.active_sessions(), 1);
+
+        rings.leave(0xBEEF);
+        let out = render(&state, 2);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!(rings.active_sessions(), 0);
     }
 
     #[test]
@@ -1154,40 +1398,6 @@ mod tests {
         assert_eq!(clock.silent_frames(), 480);
         assert_eq!(clock.last_dac_delay_us(), Some(21_000));
         assert_eq!(clock.callback_quantum(), 960);
-    }
-
-    #[test]
-    fn callback_pulls_from_ring_and_counts_silence_without_hardware() {
-        let (producer, consumer) = PlaybackRing::new(8, 2);
-        let clock = Arc::new(PlaybackClock::default());
-        let state = Box::new(CallbackState {
-            ring: consumer,
-            clock: Arc::clone(&clock),
-        });
-        let user = Box::into_raw(state).cast::<c_void>();
-        producer.write_f32(&[0.25; 4], 1.0); // two stereo frames
-
-        let mut out = vec![0.0f32; 8]; // four stereo frames requested
-        let ret = unsafe {
-            pa_callback(
-                std::ptr::null(),
-                out.as_mut_ptr().cast(),
-                4,
-                std::ptr::null(),
-                0,
-                user,
-            )
-        };
-        assert_eq!(ret, PA_CONTINUE);
-        // First two frames carry audio; the missing two become silence.
-        assert!(out[..4].iter().all(|s| (*s - 0.25).abs() < 1e-6));
-        assert_eq!(out[4..], [0.0; 4]);
-        assert_eq!(clock.frames_played(), 4);
-        assert_eq!(clock.callbacks(), 1);
-        assert_eq!(clock.silent_frames(), 2);
-        unsafe {
-            drop(Box::from_raw(user.cast::<CallbackState>()));
-        }
     }
 
     #[test]
@@ -1221,8 +1431,10 @@ mod tests {
             .expect("open default output device");
         assert_eq!(out.channels(), 2);
         assert!(!out.device().is_empty());
-        // Start on the first write and let a few callbacks run.
-        out.push_f32(&[0.0; 960 * 2], 1.0).expect("start stream");
+        // Start on the first session write and let a few callbacks run.
+        let ring = out.rings().join(1);
+        ring.push(&[0.0; 960 * 2]);
+        out.start_if_ready().expect("start stream");
         std::thread::sleep(std::time::Duration::from_millis(60));
         let stats = out.stats();
         assert!(stats.callbacks > 0, "callback clock did not advance");

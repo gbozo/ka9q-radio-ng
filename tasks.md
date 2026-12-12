@@ -1,5 +1,31 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-12 — monitor PortAudio per-session output rings
+
+Removed the last PortAudio architectural difference from C `monitor`:
+
+- Replaced the single shared mixed S16 ring with one C-style f32 output ring
+  per SSRC (`SessionRings`/`SessionRing` in `src/portaudio.rs`).  Each ring is
+  `BUFFERSIZE` interleaved samples (1<<18) and is addressed by absolute output
+  frame position.
+- The receive/mixing thread writes resampled frames directly at that session's
+  `wptr`.  The PortAudio callback clears its output and sums every active
+  session at the global `Output_time` read pointer, so C's callback shape is
+  preserved.
+- `reset_playout()` now moves only the reset session's cursor and silences its
+  fresh playout cushion.  It abandons that session's queued frames without
+  touching other sessions or leaving stale audio in a shared mix.
+- Join/leave uses fixed slots with lazily allocated rings; leaving marks a slot
+  inactive while keeping its ring valid for the callback until the stream is
+  closed.  Reuse zeroes the ring first.
+- Preserved per-session `wptr`, playout cushion, timestamp jump trim/silence,
+  marker/restart reset, 0..1.5 s queue bounds and callback-clock accounting.
+- Hardware-free tests cover two sessions with different writes, callback
+  summation, join/leave reuse, underrun/overrun, playout-cushion resets and
+  reset isolation.  The ignored hardware probe now writes one session ring.
+- Legacy pipe/stdout/WAV mixing keeps the pending queue, gap padding and 1.5 s
+  oldest-drop bound unchanged.
+
 ## 2026-12-12 — monitor per-session PortAudio playout clock
 
 Closed the remaining PortAudio parity gap from C `monitor-data.c`:
@@ -16,9 +42,8 @@ Closed the remaining PortAudio parity gap from C `monitor-data.c`:
 - Exposed per-session `wptr`, queue/drift frames, resets, early/late counts,
   inserted/dropped frames, and callback quantum/drift for hardware-free tests.
 - Legacy pipe/stdout/WAV mixing keeps the existing gap padding and 1.5 s
-  oldest-drop bound.  Remaining difference: one shared mixed ring cannot
-  abandon a single session's already-mixed frames on reset the way C's
-  per-session rings can.
+  oldest-drop bound.  Superseded by the per-session ring entry above, which
+  removes the shared-ring reset limitation.
 
 ## 2026-12-11 — fresh convergence audit fixes
 

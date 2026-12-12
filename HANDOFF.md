@@ -125,15 +125,15 @@ See `PARITY_LOG.md` open items. Highlights:
 - SDRplay / Airspy HF+ / ELAD have attenuator-only gain, not calibrated dB gain.
 - F16 WAV uses C's nonstandard format; locale grouping is approximate.
 - Monitor playback now defaults to a runtime `dlopen` PortAudio output; the
-  callback is the clock and pulls mixed S16 samples from a bounded ring
-  (silence on underrun, drop-oldest on overrun).  Each session tracks C's
-  `wptr`/`qlen` against the callback clock: timestamp jumps insert/trim
-  frames, markers and restarts reset to `playout + Output_time`, and queues
-  outside 0..1.5 s are reset.  Per-session queue, drift, reset,
-  inserted/dropped-frame and callback-clock counters are public for tests.
-  PortAudio failure falls back to `aplay`, then WAV.  Remaining difference is
-  architectural: C has one ring per session, so this port's single mixed ring
-  cannot discard one session's already-mixed frames on reset.
+  callback is the clock.  Like C, each session has its own output ring and the
+  callback sums every active session at the global `Output_time` read pointer
+  (silence on underrun, C's early/late trimming on overrun).  Each session
+  tracks C's `wptr`/`qlen`: timestamp jumps insert/trim frames, markers and
+  restarts reset to `playout + Output_time`, and queues outside 0..1.5 s are
+  reset.  A reset only touches that session's ring, so its queued frames are
+  abandoned without disturbing other sessions.  Per-session queue, drift,
+  reset, inserted/dropped-frame and callback-clock counters are public for
+  tests.  PortAudio failure falls back to `aplay`, then WAV.
 - Spectrum wideband prefers the raw A/D ring and only reconstructs from
   overlap-save blocks after a ring lapse.
 - Receiver payload map is per tool, not per sender.
@@ -145,11 +145,13 @@ See `PARITY_LOG.md` open items. Highlights:
   maxima reset per file, and the per-second stream-skew log follows C.  The
   non-WD `starting offset` xattr remains zero (as in C's WD path); non-`-W`
   recording still delegates to `pcmrecord`.
-- PortAudio now carries C's per-session `wptr`/`qlen` correction against the
-  callback clock, including timestamp-jump trim/silence, marker/restart
-  resets and 0..1.5 s bounds.  The residual difference is architectural: one
-  shared mixed ring cannot discard one session's already-mixed frames on a
-  reset the way C's per-session rings can.
+- PortAudio now has C's one-ring-per-session architecture.  The callback sums
+  every active session at a single global read pointer, so a
+  timestamp-jump/marker/queue reset abandons only the reset session's queued
+  frames.  Per-session `wptr`/`qlen`, timestamp-jump trim/silence,
+  marker/restart resets, 0..1.5 s bounds and callback-clock accounting are
+  preserved; join/leave reuses slots while keeping ring memory valid for the
+  callback.
 
 ## External-tooling caveat
 

@@ -7,13 +7,15 @@
 //! callback (or the monitor's wall-clock pacer for pipe/stdout) consumes the
 //! frames it produces.
 //!
-//! For the PortAudio path the mixer also carries C `monitor`'s per-session
-//! `wptr`/`rptr` playout accounting.  The callback owns the read clock; each
-//! session keeps a write cursor in output frames.  RTP timestamp jumps move
-//! the write cursor, markers/restarts put it back at `playout + Output_time`,
-//! and a queue outside C's 0..1.5 s window is reset instead of accumulating
-//! unbounded latency.  The accounting is independent of the audio device so
-//! tests can drive it with a manual clock.
+//! For the PortAudio path the mixer writes each session's resampled output
+//! into its own C-style ring (see [`crate::portaudio::SessionRings`]).  The
+//! callback owns the global read clock; each session keeps a write cursor in
+//! output frames.  RTP timestamp jumps move the write cursor, markers/restarts
+//! put it back at `playout + Output_time`, and a queue outside C's 0..1.5 s
+//! window is reset instead of accumulating unbounded latency.  A reset only
+//! touches that session's ring, so it abandons that session's queued frames
+//! without disturbing any other session.  The accounting is independent of
+//! the audio device so tests can drive it with a manual clock.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::LinearResampler;
 use crate::netaudio::{AudioPacket, MAX_GAP_FRAMES};
-use crate::portaudio::OutputClock;
+use crate::portaudio::{OutputClock, SessionRing, SessionRings};
 
 /// C `monitor.h`'s `BUFFERSIZE`, in interleaved output samples.  C compares a
 /// queue depth in frames against `BUFFERSIZE/2`; keep the same number for the
@@ -104,48 +106,26 @@ impl SessionPlayout {
     }
 
     /// C `reset_playout()`: place the write cursor `playout` frames after the
-    /// callback's current read position.  The caller supplies the pending
-    /// queue so stale audio is abandoned and the playout cushion materialized.
-    fn reset(
-        &mut self,
-        clock: &dyn OutputClock,
-        pending: &mut VecDeque<f32>,
-        out_ch: usize,
-    ) -> usize {
+    /// callback's current read position.  Returns `(rptr, new_wptr, dropped)`
+    /// where `dropped` counts queued frames abandoned beyond the new cushion.
+    /// The caller applies the new cursor to the session's own ring; no other
+    /// session is touched.
+    fn begin_reset(&mut self, clock: &dyn OutputClock) -> (u64, u64, usize) {
+        let rptr = clock.frames_played();
         let old_q = self.queue_len(clock);
-        let pending_frames = pending.len() / out_ch;
-        pending.clear();
+        let wptr = self.playout_frames.saturating_add(rptr);
         self.resets = self.resets.saturating_add(1);
-        self.wptr = Some(self.playout_frames.saturating_add(clock.frames_played()));
+        self.wptr = Some(wptr);
         self.inserted_frames = self.inserted_frames.saturating_add(self.playout_frames);
-        pending.extend(std::iter::repeat(0.0).take(self.playout_frames as usize * out_ch));
         self.consec_earlies = 0;
         self.consec_lates = 0;
         self.last_queue = self.queue_len(clock);
-        // C abandons everything beyond the fresh playout cushion.  Pending
-        // frames are a subset of qlen; use the larger logical count so the
-        // diagnostic still reports abandoned audio that has already entered
-        // the shared mixed ring.
-        let abandoned = if old_q > self.playout_frames as i64 {
+        let dropped = if old_q > self.playout_frames as i64 {
             (old_q - self.playout_frames as i64) as usize
         } else {
             0
         };
-        pending_frames.max(abandoned)
-    }
-
-    fn adjust_wptr(&mut self, delta: i64) {
-        let Some(wptr) = self.wptr else {
-            return;
-        };
-        let adjusted = (wptr as i128 + delta as i128).clamp(0, u64::MAX as i128);
-        self.wptr = Some(adjusted as u64);
-    }
-
-    fn advance(&mut self, frames: usize) {
-        if let Some(wptr) = self.wptr {
-            self.wptr = Some(wptr.saturating_add(frames as u64));
-        }
+        (rptr, wptr, dropped)
     }
 
     fn stats(&self, clock: &dyn OutputClock) -> PlayoutStats {
@@ -169,15 +149,26 @@ struct MixSession {
     in_ch: u8,
     resampler: LinearResampler,
     /// Interleaved samples already converted to the output rate/channels.
+    /// Used only by the legacy pipe/stdout/WAV path; the PortAudio path writes
+    /// directly into [`Self::ring`].
     pending: VecDeque<f32>,
     last_seen: Instant,
     /// Legacy (no callback clock) timestamp tracking.
     last_timestamp: Option<u32>,
     playout: SessionPlayout,
+    /// The session's own output ring on the PortAudio path.
+    ring: Option<Arc<SessionRing>>,
 }
 
 impl MixSession {
-    fn new(in_rate: u32, in_ch: u8, out_rate: u32, out_ch: usize, playout_frames: usize) -> Self {
+    fn new(
+        in_rate: u32,
+        in_ch: u8,
+        out_rate: u32,
+        out_ch: usize,
+        playout_frames: usize,
+        ring: Option<Arc<SessionRing>>,
+    ) -> Self {
         Self {
             in_rate,
             in_ch,
@@ -186,6 +177,7 @@ impl MixSession {
             last_seen: Instant::now(),
             last_timestamp: None,
             playout: SessionPlayout::new(playout_frames),
+            ring,
         }
     }
 
@@ -196,16 +188,6 @@ impl MixSession {
     fn push_silence(&mut self, frames: usize, out_ch: usize) {
         self.pending
             .extend(std::iter::repeat(0.0).take(frames.saturating_mul(out_ch)));
-    }
-
-    /// Trim the newest queued frames, mirroring a backward `wptr` move that
-    /// overwrites audio already written but not yet played.
-    fn drop_newest(&mut self, frames: usize, out_ch: usize) -> usize {
-        let samples = frames.saturating_mul(out_ch);
-        let keep = self.pending.len().saturating_sub(samples);
-        let dropped = (self.pending.len() - keep) / out_ch;
-        self.pending.truncate(keep);
-        dropped
     }
 }
 
@@ -220,6 +202,8 @@ pub struct RawMixer {
     playout_frames: usize,
     sessions: HashMap<u32, MixSession>,
     clock: Option<Arc<dyn OutputClock>>,
+    rings: Option<Arc<SessionRings>>,
+    gain: f32,
 }
 
 impl RawMixer {
@@ -230,6 +214,8 @@ impl RawMixer {
             playout_frames: 0,
             sessions: HashMap::new(),
             clock: None,
+            rings: None,
+            gain: 1.0,
         }
     }
 
@@ -241,10 +227,18 @@ impl RawMixer {
         };
     }
 
-    /// Attach the PortAudio callback clock.  Without it the mixer keeps the
-    /// legacy wall/packet-paced pending queue used by pipe/stdout/WAV.
-    pub fn set_output_clock(&mut self, clock: Arc<dyn OutputClock>) {
+    /// Attach the PortAudio callback clock and its per-session rings.  Without
+    /// them the mixer keeps the legacy wall/packet-paced pending queue used by
+    /// pipe/stdout/WAV.
+    pub fn set_playback(&mut self, clock: Arc<dyn OutputClock>, rings: Arc<SessionRings>) {
         self.clock = Some(clock);
+        self.rings = Some(rings);
+    }
+
+    /// Global output gain applied on the PortAudio path before samples enter a
+    /// session ring.  The legacy mixer path is scaled by `monitor` itself.
+    pub fn set_gain(&mut self, gain: f32) {
+        self.gain = gain;
     }
 
     pub fn rate(&self) -> u32 {
@@ -259,11 +253,21 @@ impl RawMixer {
     /// backend can report this next to its callback clock to show per-session
     /// playout health.
     pub fn buffered_frames(&self) -> usize {
-        self.sessions
-            .values()
-            .map(|s| s.frames(self.channels))
-            .min()
-            .unwrap_or(0)
+        match (&self.clock, &self.rings) {
+            (Some(clock), Some(_)) => self
+                .sessions
+                .values()
+                .filter_map(|s| s.ring.as_ref())
+                .map(|ring| ring.buffered_frames(clock.frames_played()))
+                .min()
+                .unwrap_or(0),
+            _ => self
+                .sessions
+                .values()
+                .map(|s| s.frames(self.channels))
+                .min()
+                .unwrap_or(0),
+        }
     }
 
     pub fn session_count(&self) -> usize {
@@ -302,38 +306,76 @@ impl RawMixer {
         }
     }
 
-    /// Convert one packet to the output format, add any lost-frame silence
-    /// and return the frames that every queued session can provide now.
+    /// Convert one packet to the output format.  On the PortAudio path the
+    /// resampled frames go straight into this SSRC's own ring and the return
+    /// value is empty; the callback pulls and sums them.  On the legacy path
+    /// this returns the frames every queued session can provide now.
     pub fn push(&mut self, pkt: &AudioPacket) -> Vec<f32> {
         let out_rate = self.rate;
         let out_ch = self.channels;
         let in_rate = pkt.rate.max(1);
         let in_ch = pkt.channels.max(1);
-        let in_frames = pkt.samples.len() / in_ch as usize;
 
         // Sender restarted with a different format: start clean so the old
-        // rate's samples are not replayed at the new one.
+        // rate's samples are not replayed at the new one.  Dropping the
+        // session also deactivates only that SSRC's ring.
         if self
             .sessions
             .get(&pkt.ssrc)
             .is_some_and(|s| s.in_rate != in_rate || s.in_ch != in_ch)
         {
-            self.sessions.remove(&pkt.ssrc);
+            self.remove_session(pkt.ssrc);
         }
         let playout_frames = self.playout_frames;
         let clock = self.clock.clone();
-        let entry = self
-            .sessions
-            .entry(pkt.ssrc)
-            .or_insert_with(|| MixSession::new(in_rate, in_ch, out_rate, out_ch, playout_frames));
+        let rings = self.rings.clone();
+        let gain = self.gain;
+        let entry = self.sessions.entry(pkt.ssrc).or_insert_with(|| {
+            let ring = match (&clock, &rings) {
+                (Some(_), Some(rings)) => Some(rings.join(pkt.ssrc)),
+                _ => None,
+            };
+            MixSession::new(in_rate, in_ch, out_rate, out_ch, playout_frames, ring)
+        });
         entry.last_seen = Instant::now();
 
-        match clock.as_deref() {
-            Some(clock) => clocked_packet(entry, pkt, clock, in_rate, in_frames, out_rate, out_ch),
-            None => legacy_packet(entry, pkt, out_rate, out_ch),
+        let output_ring = entry.ring.clone();
+        match (clock.as_deref(), output_ring.as_ref()) {
+            (Some(clock), Some(ring)) => {
+                clocked_packet(entry, pkt, clock, out_rate, out_ch, gain, ring)
+            }
+            _ => legacy_packet(entry, pkt, out_rate, out_ch),
         }
 
-        self.mix_available()
+        if self.clock.is_some() && self.rings.is_some() {
+            self.cleanup_sessions();
+            Vec::new()
+        } else {
+            self.mix_available()
+        }
+    }
+
+    fn remove_session(&mut self, ssrc: u32) {
+        self.sessions.remove(&ssrc);
+        if let Some(rings) = &self.rings {
+            rings.leave(ssrc);
+        }
+    }
+
+    /// Forget sessions that have been quiet for a while.  This only marks the
+    /// session's ring inactive; the callback keeps the allocation until the
+    /// stream closes.
+    fn cleanup_sessions(&mut self) {
+        let now = Instant::now();
+        let stale: Vec<u32> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| now.duration_since(session.last_seen) >= Duration::from_secs(10))
+            .map(|(&ssrc, _)| ssrc)
+            .collect();
+        for ssrc in stale {
+            self.remove_session(ssrc);
+        }
     }
 
     /// Pop the frames every queued session can provide and sum them.
@@ -346,14 +388,7 @@ impl RawMixer {
             .map(|s| s.frames(out_ch))
             .min()
             .unwrap_or(0);
-        let need = if self.clock.is_some() {
-            // With a callback clock the per-session reset already
-            // materializes the playout cushion; there is no reason to batch
-            // packets behind a second gate.
-            1
-        } else {
-            self.playout_frames.max(1)
-        };
+        let need = self.playout_frames.max(1);
         if frames < need {
             return Vec::new();
         }
@@ -373,9 +408,7 @@ impl RawMixer {
         }
         // Forget sessions that have been quiet for a while so a transient
         // stream cannot pin memory or the mix forever.
-        let now = Instant::now();
-        self.sessions
-            .retain(|_, s| now.duration_since(s.last_seen) < Duration::from_secs(10));
+        self.cleanup_sessions();
         mixed
     }
 }
@@ -417,11 +450,15 @@ fn clocked_packet(
     entry: &mut MixSession,
     pkt: &AudioPacket,
     clock: &dyn OutputClock,
-    in_rate: u32,
-    in_frames: usize,
     out_rate: u32,
     out_ch: usize,
+    gain: f32,
+    ring: &SessionRing,
 ) {
+    let in_rate = pkt.rate.max(1);
+    let in_ch = pkt.channels.max(1);
+    let in_frames = pkt.samples.len() / in_ch as usize;
+
     let seq_diff = entry
         .playout
         .next_seq
@@ -440,8 +477,7 @@ fn clocked_packet(
         // First packet, marker, or a resynchronization: C sets
         // next_timestamp to this packet and calls reset_playout().
         entry.playout.next_timestamp = Some(pkt.timestamp);
-        let dropped = entry.playout.reset(clock, &mut entry.pending, out_ch);
-        entry.playout.dropped_frames = entry.playout.dropped_frames.saturating_add(dropped as u64);
+        reset_session(entry, clock, ring);
     } else if seq_diff > 0 {
         // Give up on the missing packets and jump to the current timestamp.
         // C does not advance wptr for a plain sequence gap.
@@ -453,20 +489,31 @@ fn clocked_packet(
 
     // A timestamp discontinuity relative to the previous packet moves the
     // write cursor by the equivalent number of output frames.  Forward jumps
-    // materialize silence; backward jumps trim the newest queued frames.
+    // materialize silence; backward jumps leave the newer samples unread.
     if let Some(expected) = entry.playout.next_timestamp {
         let jump = pkt.timestamp.wrapping_sub(expected) as i32;
         if jump != 0 {
             let adjust = (jump as i64 * out_rate as i64) / in_rate as i64;
-            entry.playout.adjust_wptr(adjust);
-            if adjust > 0 {
-                entry.push_silence(adjust as usize, out_ch);
-                entry.playout.inserted_frames =
-                    entry.playout.inserted_frames.saturating_add(adjust as u64);
-            } else if adjust < 0 {
-                let dropped = entry.drop_newest((-adjust) as usize, out_ch);
-                entry.playout.dropped_frames =
-                    entry.playout.dropped_frames.saturating_add(dropped as u64);
+            if adjust != 0 {
+                let wptr = entry.playout.wptr.unwrap_or_else(|| clock.frames_played());
+                if adjust > 0 {
+                    let frames = adjust as usize;
+                    ring.write_silence_at(wptr, frames);
+                    let new_wptr = wptr.wrapping_add(adjust as u64);
+                    entry.playout.wptr = Some(new_wptr);
+                    ring.set_wptr(new_wptr);
+                    entry.playout.inserted_frames =
+                        entry.playout.inserted_frames.saturating_add(frames as u64);
+                } else {
+                    let frames = (-adjust) as u64;
+                    let new_wptr = wptr.saturating_sub(frames);
+                    entry.playout.wptr = Some(new_wptr);
+                    ring.set_wptr(new_wptr);
+                    entry.playout.dropped_frames = entry
+                        .playout
+                        .dropped_frames
+                        .saturating_add(frames.min(wptr));
+                }
             }
         }
     }
@@ -501,26 +548,38 @@ fn clocked_packet(
         reset = true;
     }
     if reset {
-        let dropped = entry.playout.reset(clock, &mut entry.pending, out_ch);
-        entry.playout.dropped_frames = entry.playout.dropped_frames.saturating_add(dropped as u64);
+        reset_session(entry, clock, ring);
     }
 
-    let output = entry.resampler.process(&pkt.samples);
+    let mut output = entry.resampler.process(&pkt.samples);
     let output_frames = output.len() / out_ch;
-    entry.pending.extend(output);
-    entry.playout.advance(output_frames);
-
-    // Safety bound for a sender that somehow bypasses the qlen checks.
-    let cap = (3 * out_rate as usize / 2).max(1);
-    let max_samples = cap.saturating_mul(out_ch);
-    if entry.pending.len() > max_samples {
-        let drop_samples = entry.pending.len() - max_samples;
-        entry.pending.drain(..drop_samples);
-        entry.playout.dropped_frames = entry
-            .playout
-            .dropped_frames
-            .saturating_add((drop_samples / out_ch) as u64);
+    if output_frames > 0 {
+        // The old S16 ring saturated on write.  Keep the same bound now that
+        // samples stay f32, so a hot input or positive gain cannot overflow
+        // the sound card's float format.
+        for sample in &mut output {
+            *sample = (*sample * gain).clamp(-1.0, 1.0);
+        }
+        let wptr = entry.playout.wptr.unwrap_or_else(|| clock.frames_played());
+        let written = ring.write_at(wptr, &output);
+        let new_wptr = wptr.wrapping_add(written as u64);
+        entry.playout.wptr = Some(new_wptr);
+        ring.set_wptr(new_wptr);
+        if written < output_frames {
+            entry.playout.dropped_frames = entry
+                .playout
+                .dropped_frames
+                .saturating_add((output_frames - written) as u64);
+        }
     }
+}
+
+/// C `reset_playout()`: move only this session's write cursor and make its
+/// fresh cushion silent.  Other sessions' rings are untouched.
+fn reset_session(entry: &mut MixSession, clock: &dyn OutputClock, ring: &SessionRing) {
+    let (rptr, wptr, dropped) = entry.playout.begin_reset(clock);
+    ring.reset_at(rptr, wptr, dropped);
+    entry.playout.dropped_frames = entry.playout.dropped_frames.saturating_add(dropped as u64);
 }
 
 #[cfg(test)]
@@ -577,13 +636,14 @@ mod tests {
         }
     }
 
-    fn clocked_mixer(playout_ms: f64) -> (RawMixer, Arc<ManualClock>) {
+    fn clocked_mixer(playout_ms: f64) -> (RawMixer, Arc<ManualClock>, Arc<SessionRings>) {
         let clock = Arc::new(ManualClock::default());
         clock.set(0, 0, 960);
+        let rings = SessionRings::new(2, 48_000);
         let mut m = RawMixer::new(48_000, 2);
         m.set_playout_ms(playout_ms);
-        m.set_output_clock(clock.clone());
-        (m, clock)
+        m.set_playback(clock.clone(), rings.clone());
+        (m, clock, rings)
     }
 
     #[test]
@@ -628,7 +688,7 @@ mod tests {
         let mut m = RawMixer::new(48_000, 2);
         for ssrc in [0x11, 0x22] {
             m.sessions
-                .insert(ssrc, MixSession::new(48_000, 2, 48_000, 2, 0));
+                .insert(ssrc, MixSession::new(48_000, 2, 48_000, 2, 0, None));
             m.sessions.get_mut(&ssrc).unwrap().pending = VecDeque::from(vec![0.25f32; 16]);
         }
         let out = m.mix_available();
@@ -668,7 +728,7 @@ mod tests {
 
     #[test]
     fn playout_timestamp_jump_advances_wptr_and_inserts_silence() {
-        let (mut m, _clock) = clocked_mixer(0.0);
+        let (mut m, _clock, _rings) = clocked_mixer(0.0);
         let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
         first.timestamp = 1_000;
         first.sequence = 10;
@@ -692,7 +752,7 @@ mod tests {
 
     #[test]
     fn playout_marker_resets_to_playout_plus_callback_time() {
-        let (mut m, clock) = clocked_mixer(100.0);
+        let (mut m, clock, _rings) = clocked_mixer(100.0);
         clock.set(10_000, 0, 960);
         let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
         first.timestamp = 1_000;
@@ -718,32 +778,36 @@ mod tests {
     fn playout_negative_jump_trims_newest_frames() {
         let clock = ManualClock::default();
         clock.set(0, 0, 960);
-        let mut session = MixSession::new(48_000, 2, 48_000, 2, 0);
+        let rings = SessionRings::new(2, 48_000);
+        let ring = rings.join(1);
+        let mut session = MixSession::new(48_000, 2, 48_000, 2, 0, Some(ring.clone()));
         let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
         first.timestamp = 1_000;
         first.sequence = 1;
-        clocked_packet(&mut session, &first, &clock, 48_000, 480, 48_000, 2);
+        clocked_packet(&mut session, &first, &clock, 48_000, 2, 1.0, &ring);
 
         let mut second = raw_packet(1, 48_000, 2, 480, 0.25);
         second.timestamp = 1_480;
         second.sequence = 2;
-        clocked_packet(&mut session, &second, &clock, 48_000, 480, 48_000, 2);
-        assert_eq!(session.frames(2), 960);
+        clocked_packet(&mut session, &second, &clock, 48_000, 2, 1.0, &ring);
+        assert_eq!(session.playout.wptr, Some(960));
+        assert_eq!(ring.wptr(), 960);
 
         // The next packet overlaps by 240 input frames.  C moves wptr back,
-        // overwriting the newest queued frames.
+        // so the overlapping (newest) frames are no longer queued.
         let mut overlap = raw_packet(1, 48_000, 2, 480, -0.25);
         overlap.timestamp = 1_960 - 240;
         overlap.sequence = 3;
-        clocked_packet(&mut session, &overlap, &clock, 48_000, 480, 48_000, 2);
+        clocked_packet(&mut session, &overlap, &clock, 48_000, 2, 1.0, &ring);
         let stats = session.playout.stats(&clock);
         assert_eq!(stats.dropped_frames, 240);
-        assert_eq!(session.frames(2), 960 - 240 + 480);
+        assert_eq!(stats.wptr, Some(960 - 240 + 480));
+        assert_eq!(ring.wptr(), 960 - 240 + 480);
     }
 
     #[test]
     fn playout_queue_overrun_resets_and_refills() {
-        let (mut m, clock) = clocked_mixer(0.0);
+        let (mut m, clock, _rings) = clocked_mixer(0.0);
         clock.set(0, 0, 960);
         // Push more than 1.5 s without the callback advancing.
         let mut reset = false;
@@ -767,7 +831,7 @@ mod tests {
 
     #[test]
     fn playout_late_session_refills_with_playout_silence() {
-        let (mut m, clock) = clocked_mixer(100.0);
+        let (mut m, clock, _rings) = clocked_mixer(100.0);
         clock.set(0, 0, 960);
         let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
         first.timestamp = 0;
@@ -795,9 +859,10 @@ mod tests {
         // is reachable.
         let clock = Arc::new(ManualClock::default());
         clock.set(0, 0, 480);
+        let rings = SessionRings::new(2, 192_000);
         let mut m = RawMixer::new(192_000, 2);
         m.set_playout_ms(0.0);
-        m.set_output_clock(clock);
+        m.set_playback(clock, rings);
         for seq in 0..400u16 {
             let mut p = raw_packet(1, 192_000, 2, 480, 0.0);
             p.timestamp = seq as u32 * 480;
@@ -811,8 +876,55 @@ mod tests {
     }
 
     #[test]
+    fn playout_marker_reset_is_session_local() {
+        let (mut m, clock, _rings) = clocked_mixer(0.0);
+        clock.set(0, 0, 960);
+        for seq in 0..2u16 {
+            let mut a = raw_packet(0xAAAA, 48_000, 2, 480, 0.5);
+            a.timestamp = seq as u32 * 480;
+            a.sequence = seq;
+            m.push(&a);
+            let mut b = raw_packet(0xBBBB, 48_000, 2, 480, 0.25);
+            b.timestamp = seq as u32 * 480;
+            b.sequence = seq;
+            m.push(&b);
+        }
+        assert_eq!(m.session_playout(0xAAAA).unwrap().wptr, Some(960));
+        assert_eq!(m.session_playout(0xBBBB).unwrap().wptr, Some(960));
+
+        // The callback has consumed the first 480 frames.  A marker on A must
+        // abandon A's queued 480 frames and refill from its own ring only.
+        clock.set(480, 0, 960);
+        let mut marker = raw_packet(0xAAAA, 48_000, 2, 480, -0.5);
+        marker.timestamp = 99_999;
+        marker.sequence = 10;
+        marker.marker = true;
+        m.push(&marker);
+
+        let a = m.session_playout(0xAAAA).unwrap();
+        let b = m.session_playout(0xBBBB).unwrap();
+        assert_eq!(a.resets, 2);
+        assert_eq!(b.resets, 1);
+        assert!(a.dropped_frames >= 480);
+        assert_eq!(b.dropped_frames, 0);
+        assert_eq!(a.wptr, Some(960));
+        assert_eq!(b.wptr, Some(960));
+
+        // The rings themselves show A's fresh marker audio and B's untouched
+        // original audio for the same absolute frames.
+        let ring_a = m.sessions[&0xAAAA].ring.clone().unwrap();
+        let ring_b = m.sessions[&0xBBBB].ring.clone().unwrap();
+        let mut out_a = vec![0.0f32; 480 * 2];
+        let mut out_b = vec![0.0f32; 480 * 2];
+        assert_eq!(ring_a.sum_into(480, 480, &mut out_a), 480);
+        assert_eq!(ring_b.sum_into(480, 480, &mut out_b), 480);
+        assert!(out_a.iter().all(|s| (*s + 0.5).abs() < 1e-6));
+        assert!(out_b.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
     fn playout_queue_len_subtracts_partial_callback_buffer() {
-        let (mut m, clock) = clocked_mixer(0.0);
+        let (mut m, clock, _rings) = clocked_mixer(0.0);
         clock.set(1_000, 0, 960);
         let mut first = raw_packet(1, 48_000, 2, 480, 0.25);
         first.timestamp = 0;
