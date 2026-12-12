@@ -8,6 +8,7 @@ use crate::dsp::fft::{next_fast_len, plan, FftPlan};
 use crate::dsp::filter::{InputFrame, InputSpec};
 use crate::dsp::window::{make_window_periodic, noise_bandwidth, normalize_coherent, WindowType};
 use crate::modes::ChannelConfig;
+use crate::pipeline::SharedInput;
 
 /// Build the analysis window the way `generate_window()` in spectrum.c does:
 /// periodic (length `n + 1` evaluated at `n` points) and normalized to unity
@@ -262,6 +263,7 @@ impl SpectrumDemod {
         shift: i32,
         input_rate: f64,
         input_real: bool,
+        raw: Option<&SharedInput>,
     ) {
         let n = frame.spectrum.len();
         if n < 8 {
@@ -276,7 +278,7 @@ impl SpectrumDemod {
             let fft_n = ((input_rate / self.rbw_override as f64).round() as usize)
                 .clamp(64, frame.block_len.max(64));
             if fft_n >= 32 {
-                self.push_raw_history(frame, input_real, fft_n);
+                self.push_raw_history(frame, input_real, fft_n, raw);
                 self.wideband_powers(shift, input_rate, fft_n, input_real, frame.points);
                 return;
             }
@@ -336,27 +338,40 @@ impl SpectrumDemod {
 
     /// Maintain a contiguous raw-sample history for the wideband path.
     ///
-    /// `InputFrame` carries no raw samples: it holds the complex DFT of the
-    /// `points`-sample overlap-save window, and the time-domain buffer is
-    /// dropped once the FFT has run.  C's `wideband_poll()` instead reads the
-    /// front-end's mirrored input ring buffer directly.  Retaining that
-    /// N-point buffer in every frame (≈0.8 MB per 20 ms frame at 2.4 MSPS,
-    /// for every deployment, even with no wideband spectrum channel) is a poor
-    /// trade, so the demod reconstructs the very same window with one
-    /// normalized inverse FFT and keeps its own ring:
+    /// C's `wideband_poll()` reads the front-end's mirrored input ring buffer
+    /// directly.  The reader now retains the same raw samples in
+    /// [`SharedInput`], so the demod prefers that window and only falls back
+    /// to reconstructing the overlap-save window from the DFT when the ring
+    /// has already lapped it (a slow or newly started channel):
     ///
     /// * On a fresh start (or after a jump in `sample_index`, i.e. a dropped
-    ///   frame or an idle channel) the whole reconstructed window is used.
-    ///   That is precisely what C's ring holds at that instant, including the
-    ///   `M - 1` history samples.
+    ///   frame or an idle channel) the whole window is used.
     /// * Otherwise only the window's newest `block_len` samples are appended;
     ///   consecutive windows overlap by exactly those samples (`filter.c`'s
     ///   overlap-save contract), so the ring stays contiguous.
     ///
     /// The ring is trimmed to the `avg_target` overlapped frames the current
-    /// analysis size needs (`fft_n + avg_target * hop`), so a long block time
-    /// costs no more memory than C's input ring does for the same settings.
-    fn push_raw_history(&mut self, frame: &InputFrame, input_real: bool, fft_n: usize) {
+    /// analysis size needs (`fft_n + avg_target * hop`).
+    fn push_raw_history(
+        &mut self,
+        frame: &InputFrame,
+        input_real: bool,
+        fft_n: usize,
+        shared: Option<&SharedInput>,
+    ) {
+        let hop = ((fft_n as f32 * (1.0 - self.overlap)) as usize).max(1);
+        let keep = fft_n + self.avg_target.max(1) as usize * hop;
+        let end = frame.sample_index + frame.block_len as u64;
+        if let Some(window) = shared.and_then(|s| s.raw_window(end, keep)) {
+            self.raw = window;
+            self.raw_next = Some(end);
+            return;
+        }
+        if let Some(window) = shared.and_then(|s| s.raw_window(end, fft_n)) {
+            self.raw = window;
+            self.raw_next = Some(end);
+            return;
+        }
         let mut win = frame.time_domain_full();
         if input_real {
             // C reads the A/D ring directly; our real sources are stored as
@@ -376,8 +391,6 @@ impl SpectrumDemod {
             self.raw.extend_from_slice(&win);
         }
         self.raw_next = Some(frame.sample_index + block as u64);
-        let hop = ((fft_n as f32 * (1.0 - self.overlap)) as usize).max(1);
-        let keep = fft_n + self.avg_target.max(1) as usize * hop;
         if self.raw.len() > keep {
             let excess = self.raw.len() - keep;
             self.raw.drain(..excess);
@@ -786,7 +799,7 @@ mod tests {
         assert!(!d.is_narrowband());
         let points = 1024usize;
         let frame = tone_frame(points, 512, 16, 1.0);
-        d.process_input(&frame, 0, 96000.0, false);
+        d.process_input(&frame, 0, 96000.0, false, None);
         let bins = d.bins();
         assert_eq!(bins.len(), 256);
         let group = points / 256; // 4
@@ -812,7 +825,7 @@ mod tests {
             spectrum,
         };
         let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
-        d.process_input(&frame, 0, 96000.0, true);
+        d.process_input(&frame, 0, 96000.0, true, None);
         let bins = d.bins();
         assert!(
             (bins[idx] - 0.5).abs() < 0.01,
@@ -870,7 +883,7 @@ mod tests {
         spectrum[180] = Complex32::new(a, 0.0);
         let frame = frame_from(spectrum, points, points, 0);
         // shift < 0 => inverted front end; the signal is 60 bins below centre.
-        d.process_input(&frame, -60, 24000.0, true);
+        d.process_input(&frame, -60, 24000.0, true, None);
         let bins = d.bins();
         assert_eq!(bins.len(), points);
         // The -f image lands on the centre bin with the usual Hann sidelobes.
@@ -911,7 +924,7 @@ mod tests {
         spectrum[60] = Complex32::new(a, 0.0);
         spectrum[180] = Complex32::new(a, 0.0);
         let frame = frame_from(spectrum, points, points, 0);
-        d.process_input(&frame, 60, 24000.0, true);
+        d.process_input(&frame, 60, 24000.0, true, None);
         let bins = d.bins();
         assert!((bins[0] - 0.5).abs() < 0.02, "centre bin {}", bins[0]);
         // The -f image would need a negative input bin: blanked.
@@ -933,7 +946,7 @@ mod tests {
         let mut spectrum = vec![Complex32::new(0.0, 0.0); points];
         spectrum[16] = Complex32::new(points as f32, 0.0); // unit complex tone
         let frame = frame_from(spectrum, points, points, 0);
-        d.process_input(&frame, 0, rate, false);
+        d.process_input(&frame, 0, rate, false, None);
         let bins = d.bins();
         assert!((bins[16] - 1.0).abs() < 0.02, "bin {}", bins[16]);
         assert_eq!(d.rbw(), 100.0, "configured RBW");
@@ -973,6 +986,7 @@ mod tests {
             0,
             rate,
             false,
+            None,
         );
         assert_eq!(d.avg_count(), 4, "clamped to the available frames");
         assert!(
@@ -987,6 +1001,7 @@ mod tests {
             0,
             rate,
             false,
+            None,
         );
         assert_eq!(d.avg_count(), 5);
 
@@ -997,6 +1012,7 @@ mod tests {
             0,
             rate,
             false,
+            None,
         );
         assert_eq!(d.avg_count(), 4);
     }
@@ -1016,7 +1032,7 @@ mod tests {
         let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
         let spectrum = vec![Complex32::new(1.0, 0.0); points];
         let frame = frame_from(spectrum, points, 500, 0);
-        d.process_input(&frame, 0, 96000.0, false);
+        d.process_input(&frame, 0, 96000.0, false, None);
         let bins = d.bins();
         assert_eq!(bins.len(), 300);
         let scale = 1.0 / (points as f32 * points as f32);
@@ -1026,5 +1042,42 @@ mod tests {
             (total - expect).abs() < expect * 1e-4,
             "total {total} expect {expect}"
         );
+    }
+
+    #[test]
+    fn wideband_prefers_shared_raw_ring() {
+        let cfg = ChannelConfig {
+            demod: DemodType::Spectrum,
+            samprate: 96000,
+            spectrum_bin_count: 64,
+            spectrum_avg: 1,
+            spectrum_rbw: 20000.0,
+            ..Default::default()
+        };
+        let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
+        let shared = SharedInput::new(4, 128);
+        let mut raw = Vec::new();
+        for n in 0..64 {
+            let ph = std::f32::consts::TAU * 8.0 * n as f32 / 64.0;
+            raw.push(Complex32::new(ph.cos(), ph.sin()));
+        }
+        shared.push_raw(0, &raw);
+        let frame = InputFrame {
+            jobnum: 0,
+            sample_index: 0,
+            block_len: 64,
+            points: 128,
+            spectrum: vec![Complex32::new(0.0, 0.0); 128],
+        };
+        d.process_input(&frame, 0, 96000.0, false, Some(&shared));
+        let bins = d.bins();
+        assert_eq!(bins.len(), 64);
+        let peak = bins
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(peak, 8, "raw ring tone should land in bin 8: {bins:?}");
     }
 }

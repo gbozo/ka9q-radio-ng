@@ -15,6 +15,7 @@ use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::dsp::noise::estimate_noise_density_shifted;
 use crate::modes::{ChannelConfig, WFM_COMPOSITE_SAMPRATE, WFM_OUTPUT_SAMPRATE};
 use crate::multicast::UdpSender;
+use crate::pipeline::SharedInput;
 use crate::rtp::{Encoding, RtpSender};
 use crate::status::{
     ChannelStatus, DemodType, FrontendStatus, RdsStatus, SpectrumStatus, StatusType,
@@ -1012,6 +1013,7 @@ impl ChannelRuntime {
         &mut self,
         frame: &InputFrame,
         frontend_freq: f64,
+        raw: Option<&SharedInput>,
     ) -> Result<Option<FrameOutput>> {
         // C reports `chan->filter.out.sample_index`, the absolute front-end
         // sample index of the block start (not a per-channel counter).
@@ -1063,7 +1065,7 @@ impl ChannelRuntime {
                 s.process(&baseband, self.last_n0);
             } else {
                 let shift = self.filter.shift;
-                s.process_input(frame, shift, self.input_rate, self.spec.input_real);
+                s.process_input(frame, shift, self.input_rate, self.spec.input_real, raw);
             }
             self.spectrum.window = self.cfg.spectrum_window;
             self.spectrum.rbw = s.rbw();

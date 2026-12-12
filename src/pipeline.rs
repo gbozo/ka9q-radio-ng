@@ -51,13 +51,55 @@ pub struct SharedInput {
     inner: Mutex<RingInner>,
     cond: Condvar,
     nd: usize,
+    /// Raw front-end samples retained for `wideband_poll()`, independent of
+    /// the FFT ring.  C's input ring holds the same mirrored A/D data.
+    raw: Mutex<RawRing>,
+}
+
+struct RawRing {
+    samples: Vec<Complex32>,
+    /// Absolute sample index of `samples[0]`.
+    base: u64,
+    capacity: usize,
+}
+
+impl RawRing {
+    fn push(&mut self, start: u64, samples: &[Complex32]) {
+        let expected = self.base + self.samples.len() as u64;
+        if start != expected {
+            self.samples.clear();
+            self.base = start;
+        }
+        self.samples.extend_from_slice(samples);
+        if self.samples.len() > self.capacity {
+            let drop = self.samples.len() - self.capacity;
+            self.samples.drain(..drop);
+            self.base += drop as u64;
+        }
+    }
+
+    fn window(&self, end: u64, len: usize) -> Option<Vec<Complex32>> {
+        if len == 0 || end < len as u64 {
+            return None;
+        }
+        let start = end - len as u64;
+        let base_end = self.base + self.samples.len() as u64;
+        if start < self.base || end > base_end {
+            return None;
+        }
+        let off = (start - self.base) as usize;
+        Some(self.samples[off..off + len].to_vec())
+    }
 }
 
 impl SharedInput {
     /// `nd` ring slots (the `ring` config key).  It must be at least
     /// `fft_threads + 1` so a worker can never overwrite an in-flight frame.
-    pub fn new(nd: usize, _points: usize) -> Arc<Self> {
+    pub fn new(nd: usize, points: usize) -> Arc<Self> {
         let nd = nd.max(2);
+        // Enough for the longest wideband FFT plus its averaged frames.  The
+        // cap bounds memory when `points` is unusually large.
+        let capacity = (nd * points.max(1024) * 2).max(65_536).min(8 * 1024 * 1024);
         Arc::new(Self {
             inner: Mutex::new(RingInner {
                 slots: (0..nd).map(|_| None).collect(),
@@ -66,7 +108,27 @@ impl SharedInput {
             }),
             cond: Condvar::new(),
             nd,
+            raw: Mutex::new(RawRing {
+                samples: Vec::with_capacity(capacity.min(262_144)),
+                base: 0,
+                capacity,
+            }),
         })
+    }
+
+    /// Append raw front-end samples.  `start` is the absolute sample index.
+    pub fn push_raw(&self, start: u64, samples: &[Complex32]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.raw.lock().unwrap().push(start, samples);
+    }
+
+    /// Copy a contiguous raw window ending at `end` (exclusive).  Returns
+    /// `None` if the ring has already advanced past it; callers then fall back
+    /// to reconstructing the overlap-save window.
+    pub fn raw_window(&self, end: u64, len: usize) -> Option<Vec<Complex32>> {
+        self.raw.lock().unwrap().window(end, len)
     }
 
     pub fn nd(&self) -> usize {
@@ -111,6 +173,10 @@ pub struct FrameCursor {
 }
 
 impl FrameCursor {
+    pub fn shared(&self) -> &Arc<SharedInput> {
+        &self.shared
+    }
+
     fn take_locked(&mut self, g: &mut RingInner) -> Option<Arc<InputFrame>> {
         loop {
             let slot = (self.next_jobnum % self.shared.nd as u64) as usize;
@@ -331,6 +397,7 @@ pub fn spawn_reader(
                         *z *= scale;
                     }
                 }
+                shared.push_raw(paced_samples, &readbuf[..n]);
                 paced_samples += n as u64;
                 if pace {
                     let target = Duration::from_secs_f64(paced_samples as f64 / sample_rate);
@@ -679,7 +746,7 @@ pub fn spawn_channel(
                     }
                 }
                 let fe = frontend.lock().unwrap().clone();
-                let result = runtime.process(&frame, fe.frequency);
+                let result = runtime.process(&frame, fe.frequency, Some(cursor.shared()));
                 match result {
                     Ok(Some(FrameOutput::Audio(samples))) => {
                         let silent = runtime.silence;
@@ -1034,6 +1101,20 @@ mod tests {
         let first = cursor.next_timeout(Duration::from_millis(10)).unwrap();
         assert_eq!(first.jobnum, 4);
         assert!(cursor.dropped >= 4);
+    }
+
+    #[test]
+    fn raw_ring_returns_contiguous_windows() {
+        let shared = SharedInput::new(4, 32);
+        let a: Vec<_> = (0..64).map(|i| Complex32::new(i as f32, 0.0)).collect();
+        shared.push_raw(0, &a);
+        let w = shared.raw_window(64, 16).unwrap();
+        assert_eq!(w[0], Complex32::new(48.0, 0.0));
+        assert_eq!(w[15], Complex32::new(63.0, 0.0));
+        // A gap resets the ring rather than inventing continuity.
+        shared.push_raw(100, &a[..8]);
+        assert!(shared.raw_window(64, 16).is_none());
+        assert_eq!(shared.raw_window(108, 8).unwrap().len(), 8);
     }
 
     #[test]

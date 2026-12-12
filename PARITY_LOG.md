@@ -17,7 +17,7 @@ Working rules for this pass:
 | Noise estimator, real-input gain, IQ correction hooks | done | `src/dsp/noise.rs`, filter |
 | Linear / FM / WFM / RDS / spectrum demods | mostly | RDS group parser now handles sync correction, 2A/2B, AF/clock/DI/ECC/PTYN |
 | WFM stereo pilot, squelch, RDS feed | done | pilot-cubed coherent RDS feed |
-| Spectrum wideband/narrowband, goodchoice/lcm, bytes | mostly | history reconstructed from blocks |
+| Spectrum wideband/narrowband, goodchoice/lcm, bytes | yes | front-end raw ring with block fallback |
 | Status encode/decode, RTCP, SAP, RTP queue | done | `src/status.rs`, `src/pipeline.rs` |
 | RF gain/atten, sweep, prio, affinity | done | `src/radiod.rs`, `src/channel.rs` |
 | Config parser / presets / band plans | audit needed | `src/config.rs`, `src/modes.rs` |
@@ -140,8 +140,9 @@ Working rules for this pass:
    full reorder/resequence queues are not.  AFSK now uses Gardner-style clock
    recovery and a 900-2500 Hz analytic filter.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
-   averaging clamps and full-span groups; it still reconstructs history from
-   overlap-save blocks rather than a front-end raw-A/D ring.
+   averaging clamps and full-span groups; wideband history now uses a true
+   front-end raw-sample ring and only reconstructs from overlap-save blocks
+   when the ring has lapped the requested window.
 8. Real-input filter bin selection, RTP epoch, static startup LO, C control
    port 5006, fresh poll responses, raw tool payloads, squelch-tail/poll
    cadence, DNS gating, Avahi, TTL-0 loopback and IGMP output joins now match C.
@@ -153,7 +154,7 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 409 lib tests plus all bin/integration targets pass.
+10. Tests: 411 lib tests plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -194,9 +195,9 @@ Remaining accepted gaps:
    external ISO 14819-2/3 CSV event/location tables (`tmc-events`,
    `tmc-locations`) are present.  TMC conditional-access decryption and
    multi-carrier RDS2 tuning remain.
-2. Two-file `hardware = beam` combining and configurable coherent spur
-   notches are in.  A true raw-A/D sample ring is still not retained; wideband
-   history is reconstructed from overlap-save blocks.
+2. Two-file `hardware = beam` combining, configurable coherent spur notches
+   and a true raw-A/D sample ring are in.  Wideband history reads the ring;
+   overlap-save reconstruction remains as a fallback after a ring lapse.
 3. Native HackRF (`libhackrf`), Airspy (`libairspy`, INT16 IQ), Airspy HF+
    (`libairspyhf`), BladeRF (`libbladeRF`) and HydraSDR (`libhydrasdr`) are
    wired ahead of Soapy with C gain-stage/AGC/bias/converter semantics.

@@ -179,8 +179,8 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
 * `[global] prio = N` opts into SCHED_FIFO priorities and
   `[global] affinity = yes` pins threads round-robin across online CPUs.
 * Spectrum analysis implements both wideband and narrowband paths with the C
-  `goodchoice`/lcm setup; wideband history is reconstructed from recent
-  blocks rather than the front-end A/D ring.
+  `goodchoice`/lcm setup; wideband history comes from the front-end raw
+  sample ring, with overlap-save reconstruction as a fallback after a lapse.
 * RDS decoding is integrated in WFM but is not a full standalone `rdsd`
   behavioral match.  Ring-lap drops emit one zero block to preserve RTP
   timestamp continuity.
