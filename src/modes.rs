@@ -279,6 +279,9 @@ pub struct ChannelConfig {
     /// Channel thread priority (`prio`), capped at [`DEFAULT_PRIO`].
     pub prio: i32,
     pub decoder: Option<String>,
+    /// Optional external TMC event/location CSV tables (ISO 14819-2/3).
+    pub tmc_events: Option<PathBuf>,
+    pub tmc_locations: Option<PathBuf>,
     // Spectrum analyzer
     pub spectrum_avg: i32,
     pub spectrum_shape: f32,
@@ -360,6 +363,8 @@ impl Default for ChannelConfig {
             use_dns: false,
             prio: DEFAULT_PRIO,
             decoder: None,
+            tmc_events: None,
+            tmc_locations: None,
             spectrum_avg: DEFAULT_FFT_AVG,
             spectrum_shape: DEFAULT_SPECTRUM_SHAPE,
             spectrum_crossover: DEFAULT_CROSSOVER,
@@ -693,6 +698,19 @@ impl ChannelConfig {
         if let Some(v) = sec.get("decoder").or_else(|| sec.get("decode")) {
             if !v.is_empty() {
                 self.decoder = Some(v.to_string());
+            }
+        }
+        if let Some(v) = sec.get("tmc-events").or_else(|| sec.get("tmc_events")) {
+            if !v.is_empty() {
+                self.tmc_events = Some(PathBuf::from(v));
+            }
+        }
+        if let Some(v) = sec
+            .get("tmc-locations")
+            .or_else(|| sec.get("tmc_locations"))
+        {
+            if !v.is_empty() {
+                self.tmc_locations = Some(PathBuf::from(v));
             }
         }
         if let Some(v) = sec

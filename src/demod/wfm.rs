@@ -10,7 +10,7 @@
 
 use num_complex::Complex32;
 
-use super::rds::{RdsData, RdsDecoder};
+use super::rds::{RdsData, RdsDecoder, TmcDatabase};
 use super::{DemodBlock, DemodStats};
 use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::modes::{ChannelConfig, WFM_OUTPUT_SAMPRATE};
@@ -150,6 +150,20 @@ impl WfmDemod {
         // and this gain stay in the same units as wfm.c.
         let output_gain = 2.0 * cfg.headroom * fs_in as f32 / bw;
         let mut rds = Some(RdsDecoder::new(audio as f32));
+        if let (Some(events), Some(locations)) = (&cfg.tmc_events, &cfg.tmc_locations) {
+            match TmcDatabase::load(events, locations) {
+                Ok(db) => {
+                    if let Some(r) = &mut rds {
+                        r.set_tmc_database(std::sync::Arc::new(db));
+                    }
+                }
+                Err(e) => eprintln!(
+                    "wfm: cannot load TMC tables {} / {}: {e}",
+                    events.display(),
+                    locations.display()
+                ),
+            }
+        }
         if let Some(r) = &mut rds {
             r.set_tuned_frequency_mhz(Some((cfg.freq / 1e6) as f32));
         }

@@ -153,7 +153,7 @@ Working rules for this pass:
    status beacon copies, per-tool TOS defaults, and P2/P3 tool CLI details
    (monitor option names, pcmrecord short-option meanings, opusd option
    subset).
-10. Tests: 408 lib tests plus all bin/integration targets pass.
+10. Tests: 409 lib tests plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
@@ -190,8 +190,9 @@ Fixed in this pass:
 
 Remaining accepted gaps:
 
-1. RDS: core groups, AF/EON/RT+/TMC framing and RDS2-style UCS-2 text
-   decoding are present; full ISO location databases, TMC decryption and
+1. RDS: core groups, AF/EON/RT+/TMC framing, RDS2-style UCS-2 text and
+   external ISO 14819-2/3 CSV event/location tables (`tmc-events`,
+   `tmc-locations`) are present.  TMC conditional-access decryption and
    multi-carrier RDS2 tuning remain.
 2. Two-file `hardware = beam` combining and configurable coherent spur
    notches are in.  A true raw-A/D sample ring is still not retained; wideband

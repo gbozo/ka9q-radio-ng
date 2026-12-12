@@ -99,7 +99,9 @@ Everything on the wire is intentionally compatible:
    (`sched.c` `affinity`/`prio`) is the remaining scheduling difference.
 2. **Wideband spectrum algorithm.**  Implemented: `SPECT_DEMOD`/
    `SPECT2_DEMOD` read the shared front-end FFT directly (`SpectrumDemod::
-   process_input`) and report a full-span bin vector.
+   process_input`) and report a full-span bin vector.  TMC events/locations
+   can be loaded from CSV with `tmc-events` / `tmc-locations` in a channel
+   or preset section.
 3. **Vendor drivers.**  RTL-SDR uses `librtlsdr`; HackRF uses `libhackrf`;
    Airspy uses `libairspy` (INT16 IQ); Airspy HF+ uses `libairspyhf`;
    BladeRF uses `libbladeRF`.  HydraSDR, ELAD, RX-888, Pluto, SDRplay,

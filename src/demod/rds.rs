@@ -29,7 +29,7 @@
 //! single corrupt block does not throw away the surrounding group.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use num_complex::Complex32;
 
@@ -911,6 +911,73 @@ impl TmcDirection {
     }
 }
 
+/// External TMC event/location table.  The broadcast only carries numeric
+/// codes; ISO 14819-2 (events) and ISO 14819-3 (locations) databases are
+/// distributed separately.  This loader accepts the common simple CSV form
+/// `code,text` with optional `0x` hexadecimal codes and `#` comments.
+#[derive(Debug, Clone, Default)]
+pub struct TmcDatabase {
+    events: HashMap<u16, String>,
+    locations: HashMap<u16, String>,
+}
+
+impl TmcDatabase {
+    pub fn load(events: &std::path::Path, locations: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            events: load_tmc_csv(events)?,
+            locations: load_tmc_csv(locations)?,
+        })
+    }
+
+    pub fn from_tables(events: HashMap<u16, String>, locations: HashMap<u16, String>) -> Self {
+        Self { events, locations }
+    }
+
+    pub fn event_name(&self, code: u16) -> Option<&str> {
+        self.events.get(&code).map(String::as_str)
+    }
+
+    pub fn location_name(&self, code: u16) -> Option<&str> {
+        self.locations.get(&code).map(String::as_str)
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn location_count(&self) -> usize {
+        self.locations.len()
+    }
+}
+
+fn load_tmc_csv(path: &std::path::Path) -> std::io::Result<HashMap<u16, String>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(parse_tmc_csv(&text))
+}
+
+fn parse_tmc_csv(text: &str) -> HashMap<u16, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((code, name)) = line.split_once(',') else {
+            continue;
+        };
+        let code = code.trim();
+        let code = if let Some(hex) = code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+            u16::from_str_radix(hex, 16)
+        } else {
+            code.parse::<u16>()
+        };
+        if let Ok(code) = code {
+            out.insert(code, name.trim().to_string());
+        }
+    }
+    out
+}
+
 /// One TMC (Alert-C) user message decoded from group 8A.
 ///
 /// Only the basic single-group fields are decoded; the event and location
@@ -964,6 +1031,21 @@ pub struct TmcMessage {
 impl TmcMessage {
     pub fn is_multi_group(&self) -> bool {
         !self.single_group
+    }
+
+    /// Event description from an external ISO 14819-2 database, falling back
+    /// to the built-in subset.
+    pub fn event_text<'a>(&self, db: &'a TmcDatabase) -> Option<&'a str> {
+        db.event_name(self.event)
+            .or_else(|| self.event_description())
+    }
+
+    /// Location name from an external ISO 14819-3 database, when available.
+    pub fn location_text<'a>(&self, db: &'a TmcDatabase) -> Option<&'a str> {
+        if self.location_encrypted {
+            return None;
+        }
+        db.location_name(self.location)
     }
 
     /// Continuity index shared by the groups of a multi-group message.
@@ -3515,6 +3597,8 @@ pub struct RdsDecoder {
     /// Group count at the last clock sample, so the source is polled only
     /// when a group has actually been decoded.
     last_clock_groups: u64,
+    /// Optional external TMC event/location database.
+    tmc_db: Option<Arc<TmcDatabase>>,
 }
 
 impl RdsDecoder {
@@ -3543,7 +3627,26 @@ impl RdsDecoder {
             clock: None,
             now_ms: None,
             last_clock_groups: 0,
+            tmc_db: None,
         }
+    }
+
+    pub fn set_tmc_database(&mut self, db: Arc<TmcDatabase>) {
+        self.tmc_db = Some(db);
+    }
+
+    /// Current TMC event text from the external database, falling back to the
+    /// built-in ISO subset.
+    pub fn tmc_event_text(&self) -> Option<String> {
+        let message = self.pipelines.get(self.best)?.data.tmc?;
+        let db = self.tmc_db.as_deref()?;
+        message.event_text(db).map(str::to_string)
+    }
+
+    pub fn tmc_location_text(&self) -> Option<String> {
+        let message = self.pipelines.get(self.best)?.data.tmc?;
+        let db = self.tmc_db.as_deref()?;
+        message.location_text(db).map(str::to_string)
     }
 
     pub fn reset(&mut self) {
@@ -5552,6 +5655,25 @@ mod tests {
         assert!(!registration.cb);
         assert_eq!(registration.server_control_bits, 0x0f);
         assert_eq!(registration.template_number, 5);
+    }
+
+    #[test]
+    fn tmc_external_database_resolves_codes() {
+        let mut events = HashMap::new();
+        events.insert(5, "queue".to_string());
+        let mut locations = HashMap::new();
+        locations.insert(0x1234, "Main Street".to_string());
+        let db = TmcDatabase::from_tables(events, locations);
+        let msg = TmcMessage {
+            event: 5,
+            location: 0x1234,
+            ..Default::default()
+        };
+        assert_eq!(msg.event_text(&db), Some("queue"));
+        assert_eq!(msg.location_text(&db), Some("Main Street"));
+        let parsed = parse_tmc_csv("# comment\n5,queue\n0x20,slow traffic\n");
+        assert_eq!(parsed.get(&5).map(String::as_str), Some("queue"));
+        assert_eq!(parsed.get(&0x20).map(String::as_str), Some("slow traffic"));
     }
 
     #[test]
