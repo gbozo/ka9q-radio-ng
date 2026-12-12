@@ -66,6 +66,31 @@ Working rules for this pass:
     without an early flush, priority selection/policy (section over global,
     rejection keeps the old value, suppressed retry and recovery), and status
     carrying the effective priority.  Full lib suite: 524 passed, 1 ignored.
+- `2026-12-12` status/source/destination parity:
+  - C destination matrix now matched exactly.  SSRC 0 front-end polls send
+    one beacon to `Frontend.metadata_dest_socket` (no output-group copy, no
+    command-source unicast).  Numbered channel polls and commands send to the
+    metadata group and to the channel's `data-group:5006` status destination
+    (spectrum polls: metadata only, because C does not copy `BIN_DATA` to the
+    data group).  Staggered all-channel polls send metadata only.  Periodic
+    output-timer beacons send only to `data-group:5006`.  Forced
+    `response_needed` updates (squelch close) use the poll destination set.
+    `ChannelRequest`/`PollScheduler` no longer carry a requester address;
+    tools (`control`, `metadump`, `powers`) listen on the proper status
+    group/address instead of command-source unicast replies.
+  - `OUTPUT_DATA_SOURCE_SOCKET` is resolved while encoding from the data
+    output socket (`UdpSender::source_addr()`), not from the bind-time
+    snapshot.  On platforms where an unconnected UDP socket keeps `0.0.0.0`,
+    the egress address is resolved from an explicit interface, TTL-0
+    loopback, or a connected probe socket (C `get_local_address_for`
+    semantics); the bound source port is preserved.  SAP/SDP uses the same
+    source address.
+  - `OUTPUT_METADATA_PACKETS` advances once per destination actually sent
+    (deduplicated); a failed `sendto` increments `OUTPUT_ERRORS` once, and a
+    front-end-only failure does not charge a channel.  Tests cover the full
+    destination matrix, spectrum/all-channel/front-end cases, deduplication,
+    source-address population (TTL 0 and unicast) and send-error counting.
+
 - `2026-12-12` per-channel complex beam weights: the main downconverter now
   applies C's `filter.c` complex->complex beam synthesis for channels with
   `beam = yes`.  `a-amp`/`a-phase` and `b-amp`/`b-phase` are converted by

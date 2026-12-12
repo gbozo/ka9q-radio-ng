@@ -575,12 +575,9 @@ pub fn spawn_fft_worker(
 pub struct ChannelRequest {
     pub tag: u64,
     pub commands: Vec<ChannelCommand>,
-    /// When set, send a status packet back to this requester after applying.
-    pub reply: Option<SocketAddr>,
     /// Staggered all-channel poll (`chan->status.global_timer` in radio.c):
-    /// reply with one status beacon on the global metadata group (and to
-    /// `reply` when set), and leave the tag, command counter and lifetime
-    /// untouched.
+    /// reply with one status beacon on the global metadata group, and leave
+    /// the tag, command counter and lifetime untouched.
     pub global_poll: bool,
 }
 
@@ -676,7 +673,7 @@ pub fn spawn_channel(
             let sap_id = (ssrc ^ sap_start as u32) as u16;
             // sap_send() announces immediately, then every 5 s.
             let mut last_sap = Instant::now() - Duration::from_secs(5);
-            let mut pending_status: Option<(Option<SocketAddr>, bool)> = None;
+            let mut pending_status: Option<bool> = None;
             loop {
                 if !running.load(Ordering::Relaxed) {
                     break;
@@ -784,7 +781,7 @@ pub fn spawn_channel(
                             // iteration, after downconvert() has refreshed
                             // second_LO and the power estimates.  Defer the
                             // reply until the next processed frame.
-                            pending_status = Some((req.reply, req.global_poll));
+                            pending_status = Some(req.global_poll);
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -874,24 +871,20 @@ pub fn spawn_channel(
                     runtime.output_timer = 1;
                 }
                 let armed = timer_was_idle && runtime.output_timer != 0;
-                if let Some((reply, global_poll)) = pending_status.take() {
+                if let Some(global_poll) = pending_status.take() {
                     // Deferred command/poll reply, built after this frame was
                     // processed (C's response() runs on the next iteration).
                     runtime.response_needed = false;
                     runtime.output_timer = runtime.update;
-                    let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
-                    let count =
-                        status_destinations(status_dest, status_addr, reply, global_poll).len();
-                    runtime.status_packets += count as u64;
                     let status = runtime.status(&fe);
                     *status_shared.lock().unwrap() = status.clone();
                     send_status(
                         &mut runtime,
                         &fe,
                         &status,
-                        reply,
                         &status_addr,
                         global_status.as_ref(),
+                        !global_poll,
                         global_poll,
                     );
                 } else {
@@ -910,38 +903,22 @@ pub fn spawn_channel(
                         }
                     }
                     if status_due {
-                        let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
-                        let mut count =
-                            status_destinations(status_dest, status_addr, None, false).len();
-                        if forced {
-                            count +=
-                                status_destinations(status_dest, status_addr, None, true).len();
-                        }
-                        runtime.status_packets += count as u64;
                         let status = runtime.status(&fe);
                         *status_shared.lock().unwrap() = status.clone();
+                        // A timer expiry is output-stream status only; a
+                        // forced response (squelch close) also publishes on
+                        // the metadata group, as radio.c `response()` does.
+                        // Spectrum has no data-group copy of a poll/forced
+                        // response, even when `forced` is set.
                         send_status(
                             &mut runtime,
                             &fe,
                             &status,
-                            None,
                             &status_addr,
                             global_status.as_ref(),
+                            forced,
                             false,
                         );
-                        if forced {
-                            // radio.c `response()` sends a forced update to the
-                            // global metadata group as well as the output stream.
-                            send_status(
-                                &mut runtime,
-                                &fe,
-                                &status,
-                                None,
-                                &status_addr,
-                                global_status.as_ref(),
-                                true,
-                            );
-                        }
                     }
                 }
                 // 4. Lifetime.
@@ -989,10 +966,13 @@ fn send_sap(
     let Some(dest) = runtime.cfg.dest else {
         return;
     };
+    // rtcp.c `sap_send()` announces the output socket's source address.
+    // Resolve it after the first send so an unconnected socket reports the
+    // egress address rather than the wildcard bind address.
     let source_ip = runtime
         .out
         .as_ref()
-        .and_then(|s| s.local_addr().ok())
+        .and_then(|s| s.source_addr().ok())
         .map(|a| a.ip())
         .or_else(|| match dest {
             std::net::SocketAddr::V4(_) => {
@@ -1076,13 +1056,20 @@ fn rtcp_destination(mut dest: SocketAddr) -> SocketAddr {
 
 /// Destinations for one status packet, deduplicated in send order.
 ///
-/// A poll reply can name the channel's own status group or the global
-/// metadata group explicitly; sending twice to the same address wastes
-/// bandwidth and makes clients see duplicate status packets.
+/// C's `response()` has three paths:
+/// * a periodic output-stream beacon goes only to `chan->status.dest_socket`
+///   (the data group on port 5006);
+/// * a single-channel poll/command reply goes to that status destination and
+///   to `Frontend.metadata_dest_socket`;
+/// * a staggered all-channel poll reply goes only to the metadata socket.
+///
+/// C never unicasts to the command source.  Deduplication keeps a configured
+/// metadata group that happens to be the channel's status group from making
+/// clients see the same beacon twice.
 fn status_destinations(
     status_out: Option<SocketAddr>,
     metadata_addr: SocketAddr,
-    reply: Option<SocketAddr>,
+    poll_reply: bool,
     global_only: bool,
 ) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
@@ -1092,51 +1079,59 @@ fn status_destinations(
         }
     };
     if global_only {
-        // A staggered all-channel poll publishes on the metadata group and,
-        // when the requester is known, unicasts the same beacon back.  A tool
-        // configured with a unicast status address has no group listener, so
-        // the metadata copy alone would be invisible to it.
         push(metadata_addr);
-        if let Some(dst) = reply {
-            push(dst);
-        }
         return out;
+    }
+    // radio.c sends the metadata copy of a poll/command reply first.
+    if poll_reply {
+        push(metadata_addr);
     }
     // Periodic channel status belongs on the channel's data group:5006.
     push(status_out.unwrap_or(metadata_addr));
-    // Poll replies go to the same group plus the global metadata group and
-    // the requester (for clients that listen unicast).
-    if reply.is_some() {
-        push(metadata_addr);
-        if let Some(dst) = reply {
-            push(dst);
-        }
-    }
     out
+}
+
+/// Full destination set for one channel status packet, including the
+/// spectrum-only rule from radio.c.
+fn status_packet_destinations(
+    demod: DemodType,
+    status_out: Option<SocketAddr>,
+    metadata_addr: SocketAddr,
+    poll_reply: bool,
+    global_only: bool,
+) -> Vec<SocketAddr> {
+    if matches!(demod, DemodType::Spectrum | DemodType::Spectrum2) && poll_reply {
+        // radio.c sends a spectrum poll reply only to the metadata socket;
+        // the full BIN_DATA vector is not copied to the channel data group.
+        vec![metadata_addr]
+    } else {
+        status_destinations(status_out, metadata_addr, poll_reply, global_only)
+    }
 }
 
 fn send_status(
     runtime: &mut ChannelRuntime,
     frontend: &FrontendStatus,
     status: &ChannelStatus,
-    reply: Option<SocketAddr>,
     metadata_addr: &SocketAddr,
     global: Option<&UdpSender>,
+    poll_reply: bool,
     global_only: bool,
 ) {
     let fe_packet = encode_channel_status(frontend, status);
     let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
-    let destinations = if matches!(
+    let destinations = status_packet_destinations(
         runtime.cfg.demod,
-        DemodType::Spectrum | DemodType::Spectrum2
-    ) && reply.is_some()
-    {
-        // radio.c sends a spectrum poll reply only to the metadata socket;
-        // the full BIN_DATA vector is not copied to the channel data group.
-        vec![*metadata_addr]
-    } else {
-        status_destinations(status_dest, *metadata_addr, reply, global_only)
-    };
+        status_dest,
+        *metadata_addr,
+        poll_reply,
+        global_only,
+    );
+    // radio_status.c increments OUTPUT_METADATA_PACKETS before each send
+    // call, once per destination actually used.
+    runtime.status_packets = runtime
+        .status_packets
+        .saturating_add(destinations.len() as u64);
     let mut failures = 0u64;
     for addr in destinations {
         let failed = if let Some(s) = &runtime.out {
@@ -1301,31 +1296,67 @@ mod tests {
         );
     }
 
-    /// `[global] status` keeps its configured port for front-end and poll
-    /// metadata; only the per-channel status is forced onto 5006.
+    /// Exact destination matrix from radio.c `response()`/radio_status.c:
+    ///
+    /// | path                         | metadata | channel status |
+    /// |------------------------------|----------|----------------|
+    /// | SSRC 0 front-end poll        | yes      | no             |
+    /// | numbered poll / command      | yes      | yes            |
+    /// | all-channel poll             | yes      | no             |
+    /// | periodic output beacon       | no       | yes            |
+    /// | spectrum poll                | yes      | no             |
+    ///
+    /// The command source is never a destination.
     #[test]
-    fn global_metadata_replies_keep_the_configured_status_port() {
+    fn status_destination_matrix_matches_c() {
         let channel: SocketAddr = "239.1.2.3:5006".parse().unwrap();
         let configured: SocketAddr = "239.10.0.1:5017".parse().unwrap();
-        // Poll reply: channel's own group, then the configured metadata group.
+        // Numbered poll / command reply.
         assert_eq!(
-            status_destinations(Some(channel), configured, Some(channel), false),
-            vec![channel, configured]
+            status_packet_destinations(DemodType::Linear, Some(channel), configured, true, false),
+            vec![configured, channel]
         );
-        // Staggered all-channel polls answer on the metadata group and, when
-        // the requester is known, also unicast to it.
-        let requester: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        // Periodic output-stream beacon.
         assert_eq!(
-            status_destinations(Some(channel), configured, Some(requester), true),
-            vec![configured, requester]
+            status_packet_destinations(DemodType::Linear, Some(channel), configured, false, false),
+            vec![channel]
         );
+        // Staggered all-channel poll: metadata only.
         assert_eq!(
-            status_destinations(Some(channel), configured, None, true),
+            status_packet_destinations(DemodType::Linear, Some(channel), configured, true, true),
             vec![configured]
         );
         assert_eq!(
-            status_destinations(None, configured, None, true),
+            status_packet_destinations(DemodType::Linear, Some(channel), configured, false, true),
             vec![configured]
+        );
+        // Spectrum polls go to the metadata socket only, even for a numbered
+        // channel, because the BIN_DATA vector is not copied to the data group.
+        assert_eq!(
+            status_packet_destinations(DemodType::Spectrum, Some(channel), configured, true, false),
+            vec![configured]
+        );
+        assert_eq!(
+            status_packet_destinations(
+                DemodType::Spectrum2,
+                Some(channel),
+                configured,
+                true,
+                false
+            ),
+            vec![configured]
+        );
+        // Spectrum has no automatic output interval, but a forced response
+        // still uses the channel status destination like C's timer path.
+        assert_eq!(
+            status_packet_destinations(
+                DemodType::Spectrum,
+                Some(channel),
+                configured,
+                false,
+                false
+            ),
+            vec![channel]
         );
     }
 
@@ -1347,31 +1378,100 @@ mod tests {
         let status: SocketAddr = "239.1.2.3:5006".parse().unwrap();
         let global: SocketAddr = "239.0.0.1:5006".parse().unwrap();
         assert_eq!(
-            status_destinations(Some(status), global, Some(status), false),
-            vec![status, global]
+            status_destinations(Some(status), global, true, false),
+            vec![global, status]
         );
         assert_eq!(
-            status_destinations(Some(status), global, None, false),
+            status_destinations(Some(status), global, false, false),
             vec![status]
         );
-        // The requester may also be the global group.
+        // Metadata and the channel status destination may be the same group.
         assert_eq!(
-            status_destinations(Some(global), global, Some(global), false),
+            status_destinations(Some(global), global, true, false),
             vec![global]
         );
-        assert_eq!(status_destinations(None, global, None, true), vec![global]);
-        // A unicast all-channel requester is reached even though it is not
-        // listening on the metadata group.
-        let requester: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        assert_eq!(status_destinations(None, global, true, true), vec![global]);
+        // An all-channel poll has only the metadata destination, even if a
+        // command source was recorded elsewhere.
         assert_eq!(
-            status_destinations(Some(global), global, Some(requester), true),
-            vec![global, requester]
-        );
-        // A requester that is the metadata group itself is not sent twice.
-        assert_eq!(
-            status_destinations(None, global, Some(global), true),
+            status_destinations(Some(status), global, true, true),
             vec![global]
         );
+    }
+
+    fn test_frontend() -> FrontendStatus {
+        FrontendStatus {
+            samprate: 24_000.0,
+            frequency: 10_000_000.0,
+            bitspersample: 16,
+            ..Default::default()
+        }
+    }
+
+    fn test_runtime() -> ChannelRuntime {
+        let input = FilterInput::new(480, 24_000.0, 4);
+        let spec = input.spec();
+        let mut cfg = crate::modes::ChannelConfig::default();
+        cfg.name = "test".into();
+        cfg.demod = DemodType::Linear;
+        cfg.freq = 10_000_000.0;
+        cfg.samprate = 12_000;
+        cfg.low = -3_000.0;
+        cfg.high = 3_000.0;
+        cfg.dest = Some("127.0.0.1:5004".parse().unwrap());
+        ChannelRuntime::new(cfg, 0x1234, &spec, 0.02, &test_frontend(), None).unwrap()
+    }
+
+    /// A failed status `sendto` increments OUTPUT_ERRORS once per failed
+    /// destination; successful copies do not.
+    #[test]
+    fn status_send_failures_increment_output_errors() {
+        let mut rt = test_runtime();
+        let fe = test_frontend();
+        let status = rt.status(&fe);
+        let bad: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        rt.out.as_mut().unwrap().set_dest(bad).unwrap();
+        rt.status_out.as_mut().unwrap().set_dest(bad).unwrap();
+
+        // All-channel/global path: one bad destination.
+        let before_errors = rt.errors;
+        let before_packets = rt.status_packets;
+        send_status(&mut rt, &fe, &status, &bad, None, true, true);
+        assert_eq!(rt.errors, before_errors + 1);
+        assert_eq!(rt.status_packets, before_packets + 1);
+
+        // Periodic channel status: one bad destination.
+        let before_errors = rt.errors;
+        let before_packets = rt.status_packets;
+        send_status(&mut rt, &fe, &status, &bad, None, false, false);
+        assert_eq!(rt.errors, before_errors + 1);
+        assert_eq!(rt.status_packets, before_packets + 1);
+
+        // Numbered poll: status group fails, a distinct metadata group
+        // succeeds.  The counter advances for both destinations but only the
+        // failure is charged to OUTPUT_ERRORS.
+        let good: SocketAddr = "127.0.0.1:5006".parse().unwrap();
+        let before_errors = rt.errors;
+        let before_packets = rt.status_packets;
+        send_status(&mut rt, &fe, &status, &good, None, true, false);
+        assert_eq!(rt.errors, before_errors + 1);
+        assert_eq!(rt.status_packets, before_packets + 2);
+    }
+
+    /// A deduplicated poll reply transmits and counts one packet, not two.
+    #[test]
+    fn deduplicated_poll_reply_counts_one_send() {
+        let mut rt = test_runtime();
+        let fe = test_frontend();
+        let status = rt.status(&fe);
+        let same: SocketAddr = "127.0.0.1:5006".parse().unwrap();
+        rt.out.as_mut().unwrap().set_dest(same).unwrap();
+        rt.status_out.as_mut().unwrap().set_dest(same).unwrap();
+        let before_packets = rt.status_packets;
+        let before_errors = rt.errors;
+        send_status(&mut rt, &fe, &status, &same, None, true, false);
+        assert_eq!(rt.status_packets, before_packets + 1);
+        assert_eq!(rt.errors, before_errors);
     }
 
     /// The worker's exit event identifies the exact channel generation so a

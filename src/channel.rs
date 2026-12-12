@@ -1676,7 +1676,14 @@ impl ChannelRuntime {
             rtp_pt: self.payload_type,
             output_ttl: self.cfg.ttl as i32,
             output_dest: self.cfg.dest,
-            output_source: self.source_socket,
+            // radio_status.c calls getsockname() on the data output socket
+            // while encoding, after transmission.  Resolve the egress address
+            // now rather than trusting the snapshot taken at bind time.
+            output_source: self
+                .out
+                .as_ref()
+                .and_then(|s| s.source_addr().ok())
+                .or(self.source_socket),
             bb_power: stats.bb_power,
             n0: self.last_n0,
             foffset: stats.foffset,
@@ -3232,13 +3239,17 @@ mod stream_tests {
         let after = rt.source_socket.expect("source socket after TTL=1");
         assert_eq!(after, rt.out.as_ref().unwrap().local_addr().unwrap());
         assert_eq!(after.port(), before.port(), "source port stays bound");
-        assert_eq!(rt.status(&test_frontend()).output_source, Some(after));
+        let reported = rt.status(&test_frontend()).output_source.unwrap();
+        assert_eq!(reported.port(), after.port());
+        assert!(reported.ip().is_loopback(), "status source was {reported}");
 
         assert!(!rt.apply(ChannelCommand::SetTtl(0), 0.02));
         let back = rt.source_socket.expect("source socket after TTL=0");
         assert_eq!(back, rt.out.as_ref().unwrap().local_addr().unwrap());
         assert_eq!(back.port(), before.port(), "source port stays bound");
-        assert_eq!(rt.status(&test_frontend()).output_source, Some(back));
+        let reported = rt.status(&test_frontend()).output_source.unwrap();
+        assert_eq!(reported.port(), back.port());
+        assert!(reported.ip().is_loopback(), "status source was {reported}");
     }
 }
 

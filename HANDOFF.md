@@ -92,6 +92,14 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
 - Front-end reader, FFT workers, shared ring and one worker per channel.
 - C-compatible control/status port **5006**, data groups on **5004**, per-channel
   status on `data-group:5006`.
+- Status destination matrix follows C: SSRC 0 and all-channel polls publish
+  on the metadata group only; numbered polls/commands publish metadata plus
+  `data-group:5006` (spectrum: metadata only); periodic beacons publish only
+  `data-group:5006`.  The command source is never a destination.
+- `OUTPUT_DATA_SOURCE_SOCKET`/SAP announce the data output socket's resolved
+  egress address (TTL-0 loopback, explicit interface, or a route probe when
+  the kernel leaves an unconnected socket at `0.0.0.0`), preserving the bound
+  source port.
 - TTL 0 means loopback/IGMP semantics; TTL > 0 joins output groups.
 - Process-global dynamic RTP payload map; status `RTP_PT` and packets agree.
 - Real-output WFM `(L+R)` filter; complex DC quadrature preserved (19 kHz pilot).
