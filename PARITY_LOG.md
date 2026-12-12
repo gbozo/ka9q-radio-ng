@@ -162,7 +162,7 @@ Working rules for this pass:
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 427 lib tests plus all bin/integration targets pass.
+10. Tests: 464 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
