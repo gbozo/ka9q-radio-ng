@@ -291,7 +291,7 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             StatusType::BIN_COUNT => {
                 poll_only = false;
-                let v = t.as_i32().abs();
+                let v = t.as_i32().checked_abs().unwrap_or(i32::MAX);
                 if v > 0 {
                     cmds.push(ChannelCommand::SetBinCount(v));
                 }
@@ -1330,7 +1330,13 @@ impl ChannelRuntime {
             } else {
                 encode_pcm(&block, self.cfg.encoding, &mut payload);
             }
-            self.output_samples += chunk as u64;
+            self.output_samples += if self.opus.is_some() {
+                // C adds `chunk` at the channel's output rate; only the RTP
+                // timestamp is scaled to Opus's 48 kHz clock.
+                ((chunk as u64 * self.audio_rate as u64) / self.opus_rate.max(1) as u64).max(1)
+            } else {
+                chunk as u64
+            };
             if !payload.is_empty() {
                 self.rtp
                     .packet(&payload, chunk as u32, marker, &mut self.data_packet);
@@ -1613,13 +1619,27 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetChannels(c) => {
                 // radio_status.c flushes and changes the field in place; the
-                // linear demodulator reads it live, and the per-frame stats
-                // check reallocates the payload type on the next block.
-                self.cfg.channels = c.clamp(1, 2);
+                // output payload type and status beacon must follow on the
+                // same block, including Linear demods whose stats stay zero.
+                let channels = c.clamp(1, 2);
+                // Flush under the old channel count, as C does before it
+                // updates output.channels.
+                let _ = self.flush();
+                self.cfg.channels = channels;
+                self.output_channels = channels;
                 self.demod.apply_config(&self.cfg);
+                if let Err(err) = self.rebuild_output_encoder(channels) {
+                    self.errors += 1;
+                    eprintln!("channel {:08x} channel-count rebuild: {err}", self.ssrc);
+                }
                 return false;
             }
             ChannelCommand::SetEncoding(e) => {
+                // C accepts NO_ENCODING only to discover that it cannot build
+                // a payload type, then restores the previous encoding.
+                if e == Encoding::NoEncoding {
+                    return false;
+                }
                 // Keep the runtime running: rebuild only the encoder/PT chain.
                 self.cfg.encoding = e;
                 let channels = self.output_channels.max(1);
@@ -1670,10 +1690,14 @@ impl ChannelRuntime {
                 enable,
             } => {
                 if let Some(x) = open_db {
-                    self.cfg.squelch_open = crate::util::dB2power(x);
+                    if x.is_finite() {
+                        self.cfg.squelch_open = crate::util::dB2power(x);
+                    }
                 }
                 if let Some(x) = close_db {
-                    self.cfg.squelch_close = crate::util::dB2power(x);
+                    if x.is_finite() {
+                        self.cfg.squelch_close = crate::util::dB2power(x);
+                    }
                 }
                 if let Some(x) = tail {
                     self.cfg.squelch_tail = x;
@@ -1692,20 +1716,28 @@ impl ChannelRuntime {
             // Handled by the channel worker (routed to the front-end reader).
             ChannelCommand::SetRfGain(_) | ChannelCommand::SetRfAttenuation(_) => {}
             ChannelCommand::SetHeadroomDb(x) => {
-                self.cfg.headroom = crate::util::dB2voltage(-x.abs());
-                self.demod.apply_config(&self.cfg);
+                if x.is_finite() {
+                    self.cfg.headroom = crate::util::dB2voltage(-x.abs());
+                    self.demod.apply_config(&self.cfg);
+                }
             }
             ChannelCommand::SetThresholdDb(x) => {
-                self.cfg.threshold = crate::util::dB2voltage(-x.abs());
-                self.demod.apply_config(&self.cfg);
+                if x.is_finite() {
+                    self.cfg.threshold = crate::util::dB2voltage(-x.abs());
+                    self.demod.apply_config(&self.cfg);
+                }
             }
             ChannelCommand::SetHangtime(x) => {
-                self.cfg.hangtime = x.abs();
-                self.demod.apply_config(&self.cfg);
+                if x.is_finite() {
+                    self.cfg.hangtime = x.abs();
+                    self.demod.apply_config(&self.cfg);
+                }
             }
             ChannelCommand::SetRecoveryDb(x) => {
-                self.cfg.recovery_rate = crate::util::dB2voltage(x.abs());
-                self.demod.apply_config(&self.cfg);
+                if x.is_finite() {
+                    self.cfg.recovery_rate = crate::util::dB2voltage(x.abs());
+                    self.demod.apply_config(&self.cfg);
+                }
             }
             ChannelCommand::SetAgc(v) => {
                 self.cfg.agc = v;
@@ -1776,10 +1808,26 @@ impl ChannelRuntime {
                 self.cfg.tone_freq = v.abs();
                 self.demod.apply_config(&self.cfg);
             }
-            ChannelCommand::SetSweepRate(v) => self.cfg.sweep_rate = v,
-            ChannelCommand::SetSweepDuration(v) => self.cfg.sweep_duration = v.abs(),
-            ChannelCommand::SetSweepPeriod(v) => self.cfg.sweep_period = v.abs(),
-            ChannelCommand::SetSweepStart(v) => self.cfg.sweep_start = v,
+            ChannelCommand::SetSweepRate(v) => {
+                if v.is_finite() {
+                    self.cfg.sweep_rate = v;
+                }
+            }
+            ChannelCommand::SetSweepDuration(v) => {
+                if v.is_finite() {
+                    self.cfg.sweep_duration = v.abs();
+                }
+            }
+            ChannelCommand::SetSweepPeriod(v) => {
+                if v.is_finite() {
+                    self.cfg.sweep_period = v.abs();
+                }
+            }
+            ChannelCommand::SetSweepStart(v) => {
+                if v.is_finite() {
+                    self.cfg.sweep_start = v;
+                }
+            }
             ChannelCommand::SetIndependentSideband(v) => {
                 self.cfg.independent_sideband = v;
                 // ISB is unpacked by the secondary filter; the main filter
@@ -1829,19 +1877,23 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetMaxDelay(v) => {
                 // radio_status.c takes the absolute value and rejects >12.
-                let v = v.abs();
+                let v = v.checked_abs().unwrap_or(i32::MAX);
                 if v <= 12 {
                     self.cfg.buffer = v;
                 }
             }
             ChannelCommand::SetFilter2(v) => {
-                let v = v.abs();
+                let v = v.checked_abs().unwrap_or(i32::MAX);
                 if v <= 10 {
                     let old = self.cfg.filter2;
                     self.cfg.filter2 = v;
                     if old > 0 && v > 0 {
-                        // C keeps the demod running and only recalculates
-                        // the secondary response.
+                        if old != v {
+                            // The secondary filter's blocking factor belongs
+                            // to SecondaryFilter construction; C recreates it.
+                            return true;
+                        }
+                        // Same blocking: only the response changes.
                         self.refresh_filters_in_place();
                         return false;
                     }
@@ -1945,6 +1997,13 @@ impl ChannelRuntime {
     pub(crate) fn apply_preset_in_place(&mut self) {
         self.demod.apply_config(&self.cfg);
         self.refresh_filters_in_place();
+        if let Some(out) = &mut self.out {
+            let _ = out.set_ttl(self.cfg.ttl);
+        }
+        if let Some(status) = &mut self.status_out {
+            let _ = status.set_ttl(self.cfg.ttl);
+        }
+        self.update = self.cfg.update;
     }
 
     /// Rebuild the main and secondary filter responses from the live
@@ -2480,9 +2539,30 @@ mod stream_tests {
         // restart the demodulator thread for them).
         assert!(!rt.apply(ChannelCommand::SetEncoding(Encoding::S16Le), 0.02));
         assert!(!rt.apply(ChannelCommand::SetChannels(2), 0.02));
+        assert_eq!(rt.output_channels, 2);
+        assert_eq!(
+            rt.status(&test_frontend()).output_channels,
+            2,
+            "status must follow a Linear channel-count change"
+        );
         assert!(rt.apply(ChannelCommand::SetFilter2(2), 0.02));
         // The same demodulator is kept because the worker rebuilds it.
         assert!(matches!(rt.demod, Demod::Linear(_)));
+    }
+
+    #[test]
+    fn filter2_blocking_change_requests_rebuild() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.filter2 = 2;
+        let mut rt = runtime_with(cfg);
+        assert!(rt.filter2.is_some());
+        assert!(rt.apply(ChannelCommand::SetFilter2(4), 0.02));
+        rt.rebuild(&test_spec(), 0.02, &test_frontend(), None)
+            .unwrap();
+        let sec = rt.filter2.as_ref().expect("filter2");
+        assert_eq!(sec.blocking, 4);
+        assert_eq!(rt.status(&test_frontend()).filter2, 4);
     }
 
     /// A restart that leaves the destination, TTL and interface alone must

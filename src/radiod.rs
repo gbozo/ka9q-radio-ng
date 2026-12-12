@@ -353,7 +353,9 @@ impl Radiod {
         }
         template.apply_section(&dict, "global", blocktime);
         template.use_dns = dns;
-        template.freq = frontend.frequency;
+        // radio.c's Template starts with tune.freq = 0; a dynamic SSRC is
+        // muted until a command supplies RADIO_FREQUENCY.
+        template.freq = 0.0;
 
         let fft_threads = dict
             .get("global", "fft-threads")
@@ -817,10 +819,11 @@ impl Radiod {
             let mut low = cfg.low;
             let mut high = cfg.high;
             let mut preset = None;
+            let mut first_lo = None;
             for cmd in &pkt.commands {
                 match cmd {
                     ChannelCommand::SetFrequency(v) => f = v.abs(),
-                    ChannelCommand::SetFirstLo(v) => f = v.abs(),
+                    ChannelCommand::SetFirstLo(v) => first_lo = Some(v.abs()),
                     ChannelCommand::SetShift(v) => {
                         f += *v - shift;
                         shift = *v;
@@ -852,7 +855,13 @@ impl Radiod {
             let fudge = 1000.0;
             let current = self.frontend.lock().unwrap().frequency;
             let locked = self.frontend.lock().unwrap().lock;
-            if !locked
+            if let Some(lo) = first_lo {
+                if let Ok(tx) = self.reader_cmd_tx() {
+                    if let Ok(actual) = tune_source(&tx, lo) {
+                        self.frontend.lock().unwrap().frequency = actual;
+                    }
+                }
+            } else if !locked
                 && (f + (high as f64) > current + fe_high as f64 - fudge
                     || f + (low as f64) < current + fe_low as f64 + fudge)
             {

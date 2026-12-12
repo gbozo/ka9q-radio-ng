@@ -34,7 +34,7 @@ use crate::multicast::UdpSender;
 use crate::report::{
     rtcp_compound, sap_destination, sap_packet, RtcpReport, SapMedia, SapMediaKind, SapSession,
 };
-use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
+use crate::status::{encode_channel_status, ChannelStatus, DemodType, FrontendStatus};
 use crate::util::{gps_time_ns, unix_time_ns};
 use crate::{Error, Result, DEFAULT_RTCP_PORT};
 
@@ -745,7 +745,11 @@ pub fn spawn_channel(
                     // a zero block for a small lag; one zero block per lapse is
                     // a close match for the skipped-frame case.
                     if cursor.dropped > dropped_before {
-                        let _ = runtime.send_gap();
+                        // C emits one zero block per skipped job (filter.c),
+                        // not one for the whole lapse.
+                        for _ in dropped_before..cursor.dropped {
+                            let _ = runtime.send_gap();
+                        }
                     }
                 }
                 let fe = frontend.lock().unwrap().clone();
@@ -1027,7 +1031,18 @@ fn send_status(
 ) {
     let fe_packet = encode_channel_status(frontend, status);
     let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
-    for addr in status_destinations(status_dest, *metadata_addr, reply, global_only) {
+    let destinations = if matches!(
+        runtime.cfg.demod,
+        DemodType::Spectrum | DemodType::Spectrum2
+    ) && reply.is_some()
+    {
+        // radio.c sends a spectrum poll reply only to the metadata socket;
+        // the full BIN_DATA vector is not copied to the channel data group.
+        vec![*metadata_addr]
+    } else {
+        status_destinations(status_dest, *metadata_addr, reply, global_only)
+    };
+    for addr in destinations {
         if let Some(s) = &runtime.out {
             let _ = s.send_to(&fe_packet, &addr);
         } else if let Some(s) = &runtime.status_out {
