@@ -284,11 +284,96 @@ pub fn apply_priority(prio: i32) {
     if prio <= 0 {
         return;
     }
-    #[cfg(target_os = "linux")]
+    let _ = set_thread_scheduler(prio, true);
+}
+
+/// Apply a live priority change to the calling channel worker.
+///
+/// A positive priority selects SCHED_FIFO; zero returns the thread to
+/// SCHED_OTHER (the config's "no realtime" value).  Returns false when the
+/// kernel rejects the change, which leaves the old scheduler state intact.
+pub(crate) fn set_runtime_priority(prio: i32) -> bool {
+    set_thread_scheduler(prio.max(0), prio > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_scheduler(prio: i32, realtime: bool) -> bool {
+    let policy = if realtime {
+        libc::SCHED_FIFO
+    } else {
+        libc::SCHED_OTHER
+    };
     unsafe {
         let mut p: libc::sched_param = std::mem::zeroed();
         p.sched_priority = prio;
-        libc::sched_setscheduler(0, libc::SCHED_FIFO, &p);
+        libc::pthread_setschedparam(libc::pthread_self(), policy, &p) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_thread_scheduler(_prio: i32, _realtime: bool) -> bool {
+    // C's realtime()/norealtime() are Linux-only; treat the request as a
+    // successful no-op so status keeps the configured effective value.
+    true
+}
+
+/// Effective channel priority: a section `prio` overrides the global value.
+pub(crate) fn channel_priority(section: i32, global: i32) -> i32 {
+    if section != 0 {
+        section.max(0)
+    } else {
+        global.max(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorityOutcome {
+    Unchanged,
+    Applied,
+    /// The kernel rejected this desired priority; the effective value is kept.
+    Rejected,
+    /// This desired priority already failed once; do not retry or re-report.
+    Suppressed,
+}
+
+/// Tracks the worker's retained priority and rejected attempts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PriorityRuntime {
+    pub effective: i32,
+    rejected: Option<i32>,
+}
+
+impl PriorityRuntime {
+    pub(crate) fn new(effective: i32) -> Self {
+        Self {
+            effective: effective.max(0),
+            rejected: None,
+        }
+    }
+
+    /// Reconcile with a desired priority.  A rejection keeps `effective` and
+    /// remembers the failed value so the worker does not retry (or log) every
+    /// block; a later, different request is attempted normally.
+    pub(crate) fn sync<F>(&mut self, desired: i32, apply: F) -> PriorityOutcome
+    where
+        F: FnOnce(i32) -> bool,
+    {
+        let desired = desired.max(0);
+        if desired == self.effective {
+            self.rejected = None;
+            return PriorityOutcome::Unchanged;
+        }
+        if self.rejected == Some(desired) {
+            return PriorityOutcome::Suppressed;
+        }
+        if apply(desired) {
+            self.effective = desired;
+            self.rejected = None;
+            PriorityOutcome::Applied
+        } else {
+            self.rejected = Some(desired);
+            PriorityOutcome::Rejected
+        }
     }
 }
 
@@ -539,11 +624,7 @@ pub fn spawn_channel(
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
     // A section may opt into a specific real-time priority; otherwise the
     // global `[global] prio` applies (C calls `realtime(chan->prio)`).
-    let prio = if runtime.cfg.prio != 0 {
-        runtime.cfg.prio
-    } else {
-        prio
-    };
+    let initial_priority = channel_priority(runtime.cfg.prio, prio);
     // `[global] status` keeps whatever port the configuration named: C sends
     // front-end and poll-reply metadata to `Frontend.metadata_dest_socket`
     // verbatim.  Only per-channel beacons use `data-group:5006`, which the
@@ -580,7 +661,14 @@ pub fn spawn_channel(
         .name(name)
         .spawn(move || {
             apply_affinity(cpu);
-            apply_priority(prio);
+            let mut priority = PriorityRuntime::new(0);
+            if priority.sync(initial_priority, set_runtime_priority) == PriorityOutcome::Rejected {
+                eprintln!(
+                    "channel {ssrc:08x} realtime priority {initial_priority} rejected; keeping {}",
+                    priority.effective
+                );
+            }
+            runtime.priority = priority.effective;
             let mut last_dropped = 0u64;
             let rtcp_start = gps_time_ns();
             let mut last_rtcp = Instant::now() - Duration::from_secs(1);
@@ -653,7 +741,7 @@ pub fn spawn_channel(
                                         ) {
                                             restart = true;
                                         } else {
-                                            runtime.apply_preset_in_place();
+                                            runtime.apply_preset_in_place(&old_cfg);
                                         }
                                         continue;
                                     }
@@ -704,6 +792,18 @@ pub fn spawn_channel(
                         }
                     }
                 }
+                // A preset may change `prio` while the worker is already
+                // running.  Apply it to this thread; a rejected request keeps
+                // the old priority and is reported once per value.
+                let desired_priority = channel_priority(runtime.cfg.prio, prio);
+                let outcome = priority.sync(desired_priority, set_runtime_priority);
+                if outcome == PriorityOutcome::Rejected {
+                    eprintln!(
+                        "channel {ssrc:08x} priority {desired_priority} rejected; keeping {}",
+                        priority.effective
+                    );
+                }
+                runtime.priority = priority.effective;
                 // Publish the post-command configuration so radiod's channel
                 // list, retune decisions and Avahi records stay current.
                 *cfg_shared.lock().unwrap() = runtime.cfg.clone();
@@ -1094,6 +1194,61 @@ mod tests {
             points,
             spectrum: vec![Complex32::new(job as f32, 0.0); points],
         }
+    }
+
+    #[test]
+    fn channel_priority_prefers_section_then_global() {
+        assert_eq!(channel_priority(1, 5), 1);
+        assert_eq!(channel_priority(0, 5), 5);
+        assert_eq!(channel_priority(2, 0), 2);
+        // Negative priorities mean "no realtime", never a negative nice value.
+        assert_eq!(channel_priority(-1, 0), 0);
+        assert_eq!(channel_priority(0, -3), 0);
+    }
+
+    #[test]
+    fn rejected_priority_change_keeps_old_value_and_reports_once() {
+        let mut state = PriorityRuntime::new(1);
+        let mut attempts = Vec::new();
+        let outcome = state.sync(2, |p| {
+            attempts.push(p);
+            false
+        });
+        assert_eq!(outcome, PriorityOutcome::Rejected);
+        assert_eq!(state.effective, 1, "rejection must keep the old priority");
+        assert_eq!(attempts, vec![2]);
+
+        // The same rejected value is not retried (or logged) every block.
+        let outcome = state.sync(2, |p| {
+            attempts.push(p);
+            true
+        });
+        assert_eq!(outcome, PriorityOutcome::Suppressed);
+        assert_eq!(attempts, vec![2]);
+        assert_eq!(state.effective, 1);
+
+        // Returning to the retained value is a no-op and clears the failure
+        // memory, so the rejected value can be tried again after a new change.
+        assert_eq!(
+            state.sync(1, |_| panic!("no scheduler call for an unchanged value")),
+            PriorityOutcome::Unchanged
+        );
+        let outcome = state.sync(2, |p| {
+            attempts.push(p);
+            true
+        });
+        assert_eq!(outcome, PriorityOutcome::Applied);
+        assert_eq!(state.effective, 2);
+        assert_eq!(attempts, vec![2, 2]);
+
+        // A different value is attempted normally.
+        let outcome = state.sync(3, |p| {
+            attempts.push(p);
+            true
+        });
+        assert_eq!(outcome, PriorityOutcome::Applied);
+        assert_eq!(state.effective, 3);
+        assert_eq!(attempts, vec![2, 2, 3]);
     }
 
     #[test]

@@ -26,6 +26,29 @@ Working rules for this pass:
 
 ## Checkpoints
 
+- `2026-12-12` PRESET-driven Opus and live channel priority:
+  - `channel::opus_apply_plan()` classifies an Opus configuration change
+    without constructing an encoder.  Bitrate, bandwidth, FEC and DTX are
+    applied in place with libopus controls; an application change recreates
+    only the encoder, and rate/channel/encoding changes keep their existing
+    rebuild path.  A PRESET now passes the pre-preset config through
+    `apply_preset_in_place(old)`, so those fields reach the running encoder;
+    `OPUS_*` commands use the same path instead of their old one-field-at-a-
+    time `else if` chain.
+  - An application rebuild preserves `out_queue`, the queue age and the RTP
+    payload type, matching C `setup_opus()` (which destroys the encoder but
+    leaves `output.queue` alone).  Rate/channel changes still flush before
+    rebuilding because the queued PCM layout changes.
+  - The channel worker applies a preset `prio` to its own running thread with
+    `pthread_setschedparam`: positive values select SCHED_FIFO and zero returns
+    to SCHED_OTHER.  A rejected change is logged once per value and the old
+    effective priority is kept; `ChannelStatus.prio` records the retained
+    value and is exposed as extension TLV 134 (C has no priority TLV).
+  - Tests: pure Opus plan classification (in-place vs application/rate/
+    channel/encoding rebuild), an application change preserving queued audio
+    without an early flush, priority selection/policy (section over global,
+    rejection keeps the old value, suppressed retry and recovery), and status
+    carrying the effective priority.  Full lib suite: 524 passed, 1 ignored.
 - `2026-12-12` per-channel complex beam weights: the main downconverter now
   applies C's `filter.c` complex->complex beam synthesis for channels with
   `beam = yes`.  `a-amp`/`a-phase` and `b-amp`/`b-phase` are converted by
@@ -60,9 +83,8 @@ Working rules for this pass:
     blocking, `decoder`, and structural spectrum `resolution-bw`/
     `bin-count`/`crossover`; enabling ISB without stereo/filter2 also
     rebuilds so the setup is forced like `new_inner()`.
-  - not changed by this pass: `prio` still only takes effect when the worker
-    thread starts, and PRESET-driven Opus encoder changes are not applied by
-    `apply_preset_in_place()` (the OPUS_* commands still update the encoder).
+  - superseded by the latest checkpoint above: `prio` and PRESET-driven Opus
+    encoder changes now reach the running worker/encoder in place.
   Tests cover RDS2/TMC-only, spectrum window/shape/overlap and `dc-cut`
   presets reaching the running demod, plus RBW/bin-count rebuilding with the
   expected narrowband FFT size and output rate.

@@ -146,6 +146,12 @@ rebuilds only for demod/rate/channel/encoding/filter2/decoder changes and the
 structural spectrum geometry (`resolution-bw`, `bin-count`, `crossover`);
 window/shape/overlap/avg, RDS2/TMC keys and tables, `dc-cut`, TTL/update and
 the ordinary gain/squelch/filter fields reach the running demod in place.
+PRESET Opus settings are classified by `opus_apply_plan()`: bitrate/bandwidth/
+FEC/DTX update the encoder in place, an application change recreates only the
+encoder (keeping queued PCM and the RTP PT), and rate/channel changes use the
+normal rebuild.  A preset `prio` is applied to the running worker with
+`pthread_setschedparam`; a rejected change is logged once and the old effective
+priority is kept in `ChannelStatus.prio` (extension TLV 134).
 Per-channel C `beam` weights are applied by the main complex->complex filter.
 Spectrum analysis now idles until RBW/bin-count are configured, always windows
 wideband input, uses C's sliding narrowband ring, and handles odd output FFT
@@ -154,8 +160,7 @@ containers and expose per-carrier state; TMC encryption follows the 3A LTN
 while EAGs only update ENCID/LTNBE.
 
 Still open: RFT file reassembly/application-specific type C ODA semantics,
-PRESET-driven Opus encoder/thread priority changes, and `monitor` playing only
-one of multiple input groups.
+and `monitor` playing only one of multiple input groups.
 
 ## Known accepted gaps
 
@@ -168,6 +173,10 @@ See `PARITY_LOG.md` open items. Highlights:
   not exposed by the Rust Opus wrapper.
 - `wd-record -x` is one-shot for files; with `--stdout`/`--exec` it still
   streams until the idle timeout because cat mode has no file length.
+- Live `prio` changes use Linux `pthread_setschedparam`; other platforms treat
+  the request as a successful no-op.  On Linux, lacking CAP_SYS_NICE makes the
+  kernel reject a new realtime priority: the worker logs it once, keeps the old
+  effective priority, and status continues to report that old value.
 - `monitor` accepts repeated `-I` and positional groups, but the current sink
   plays only the first group and reports the rest.
 - `tune` follows C's short options where they conflict: `-s` is SSRC (not the
