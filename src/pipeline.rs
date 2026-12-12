@@ -791,7 +791,7 @@ pub fn spawn_channel(
                     let status = runtime.status(&fe);
                     *status_shared.lock().unwrap() = status.clone();
                     send_status(
-                        &runtime,
+                        &mut runtime,
                         &fe,
                         &status,
                         reply,
@@ -826,7 +826,7 @@ pub fn spawn_channel(
                         let status = runtime.status(&fe);
                         *status_shared.lock().unwrap() = status.clone();
                         send_status(
-                            &runtime,
+                            &mut runtime,
                             &fe,
                             &status,
                             None,
@@ -838,7 +838,7 @@ pub fn spawn_channel(
                             // radio.c `response()` sends a forced update to the
                             // global metadata group as well as the output stream.
                             send_status(
-                                &runtime,
+                                &mut runtime,
                                 &fe,
                                 &status,
                                 None,
@@ -1021,7 +1021,7 @@ fn status_destinations(
 }
 
 fn send_status(
-    runtime: &ChannelRuntime,
+    runtime: &mut ChannelRuntime,
     frontend: &FrontendStatus,
     status: &ChannelStatus,
     reply: Option<SocketAddr>,
@@ -1042,15 +1042,22 @@ fn send_status(
     } else {
         status_destinations(status_dest, *metadata_addr, reply, global_only)
     };
+    let mut failures = 0u64;
     for addr in destinations {
-        if let Some(s) = &runtime.out {
-            let _ = s.send_to(&fe_packet, &addr);
+        let failed = if let Some(s) = &runtime.out {
+            s.send_to(&fe_packet, &addr).is_err()
         } else if let Some(s) = &runtime.status_out {
-            let _ = s.send_to(&fe_packet, &addr);
+            s.send_to(&fe_packet, &addr).is_err()
         } else if let Some(s) = global {
-            let _ = s.send_to(&fe_packet, &addr);
+            s.send_to(&fe_packet, &addr).is_err()
+        } else {
+            false
+        };
+        if failed {
+            failures += 1;
         }
     }
+    runtime.errors = runtime.errors.saturating_add(failures);
 }
 
 /// Convenience wrapper used by the controller to tune the front end.

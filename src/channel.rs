@@ -1748,10 +1748,9 @@ impl ChannelRuntime {
                 self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetPllSquare(v) => {
+                // radio_status.c sets only the square flag; the bundled
+                // client sends PLL_ENABLE separately when needed.
                 self.cfg.square = v;
-                if v {
-                    self.cfg.pll = true;
-                }
                 self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetPllBw(v) => {
