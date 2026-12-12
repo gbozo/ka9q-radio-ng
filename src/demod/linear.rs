@@ -7,7 +7,7 @@ use super::{DemodBlock, DemodStats};
 use crate::dsp::nco::{mixdown, phase_increment, set_nco, Phase};
 use crate::dsp::pll::Pll;
 use crate::modes::ChannelConfig;
-use crate::util::{cargpif, dB2power, power2dB};
+use crate::util::{cargpif, dB2power, voltage2dB};
 
 pub struct LinearDemod {
     fs: u32,
@@ -405,7 +405,7 @@ impl LinearDemod {
     }
 
     pub fn gain_db(&self) -> f32 {
-        power2dB(self.gain_state as f32) / 2.0
+        voltage2dB(self.gain_state as f32)
     }
 
     pub fn set_shift(&mut self, hz: f64) {

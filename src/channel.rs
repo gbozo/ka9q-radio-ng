@@ -1709,8 +1709,8 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetGainDb(x) => {
                 self.cfg.gain = crate::util::dB2voltage(x);
-                // Matches decode_status.c: changing gain turns AGC off.
-                self.cfg.agc = false;
+                // decode_status.c changes only output.gain; control sends a
+                // separate AGC_ENABLE when the user asks to disable AGC.
                 self.demod.apply_config(&self.cfg);
             }
             // Handled by the channel worker (routed to the front-end reader).
@@ -2123,6 +2123,9 @@ impl ChannelRuntime {
         self.opus_rate = fresh.opus_rate;
         self.opus_channels = fresh.opus_channels;
         self.rtp = fresh.rtp;
+        // radio.c re-primes the RTP timestamp when a new demod thread starts;
+        // do the same after a runtime rebuild.
+        self.rtp_primed = false;
         self.payload_type = fresh.payload_type;
         self.source_socket = fresh.source_socket;
         // Adopt the normalized configuration (sample-rate clamp, spectrum
@@ -2463,8 +2466,12 @@ mod stream_tests {
     fn in_place_commands_do_not_restart_the_channel() {
         let mut rt = linear_runtime();
 
+        let agc_before = rt.cfg.agc;
         assert!(!rt.apply(ChannelCommand::SetGainDb(-20.0), 0.02));
-        assert!(!rt.cfg.agc, "setting gain disables AGC");
+        assert_eq!(
+            rt.cfg.agc, agc_before,
+            "GAIN alone must not change AGC (control sends AGC_ENABLE separately)"
+        );
         assert!((rt.cfg.gain - 0.1).abs() < 1e-6);
 
         assert!(!rt.apply(

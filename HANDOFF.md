@@ -33,7 +33,7 @@ PATH=/root/.cargo/bin:$PATH CARGO_HOME=/home/opencode/.cargo cargo check --no-de
 
 Current baseline at handoff:
 
-- `cargo test --lib`: **493 passed (1 hardware probe ignored)**
+- `cargo test --lib`: **496 passed (1 hardware probe ignored)**
 - `cargo test --all-targets`: all suites pass
 - `cargo check --all-targets`: clean
 - `cargo check --no-default-features`: clean
@@ -112,6 +112,22 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   status extension TLVs.
 - WSJT-family foreground decoding remains available through `decoders.rs`.
 - Optional Avahi publication via `avahi-publish-*` or static `/etc/avahi`.
+
+## 2026-12-12 — fresh non-driver audit
+
+Four read-only audits compared the port against C `d6fde79d` (drivers
+excluded).  Fixed: `sig_gen` dBFS/noise semantics, beam file rate and
+real/complex classification, monitor playout/soft-clip/device handling, Ogg
+retune serials, rotator TCP, mandatory `aprsfeed -u`, S16BE xattrs, runtime
+`OUTPUT_CHANNELS`/`FILTER2`, NaN command rejection, ring-lapse padding,
+spectrum poll destinations, Opus `OUTPUT_SAMPLES`, preset TTL/update,
+`FIRST_LO`, dynamic-channel defaults, RTP re-priming, `GAIN`/AGC semantics,
+Linear gain-dB reporting, and the 71.25 kHz RDS2 carrier.
+
+Still open: per-channel C `beam` weights on ordinary dual-I/Q channels, full
+RDS2 version-C/extra-stream semantics, live-preset updates for spectrum/RDS
+geometry, narrowband spectrum publish cadence, TMC EAG/LTN clearing, and the
+larger `tune`/`pcmsend`/`opussend`/`wd-record -x` CLI gaps.
 
 ## Known accepted gaps
 

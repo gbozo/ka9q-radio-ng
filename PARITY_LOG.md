@@ -154,6 +154,16 @@ Working rules for this pass:
 - `4c4cb66` global payload map, decoder reset, TTL sockets.
 - `babfb9e` multicast status socket device binding fix.
 
+## 2026-12-12 — fresh non-driver audit
+
+Read-only audits covered demods/DSP/RDS, daemon/pipeline/control, tools/CLI and
+non-driver front ends.  Actionable fixes landed for sig_gen levels, beam
+rates/real classification, monitor playout/soft clip, Ogg retune serials,
+rotator TCP, aprsfeed `-u`, runtime channel/FILTER2 commands, NaN rejection,
+ring-gap padding, spectrum poll destinations, Opus `OUTPUT_SAMPLES`, preset
+TTL/update, FIRST_LO, dynamic-channel defaults, RTP re-priming and 71.25 kHz
+RDS2.  Remaining findings are tracked in HANDOFF.
+
 ## Open items
 
 1. RDS: EON/ODA/AF/RT+/TMC subsets, RDS2-style UCS-2 text, ISO 14819-6
@@ -200,7 +210,7 @@ Working rules for this pass:
    updates, extra status beacon copies, per-tool TOS defaults, and P2/P3
    tool CLI details (monitor option names, pcmrecord short-option meanings,
    opusd option subset).
-10. Tests: 493 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
+10. Tests: 496 lib tests (1 hardware probe ignored) plus all bin/integration targets pass.
 
 ## Post-serverrs convergence audit (2026-12-12)
 
