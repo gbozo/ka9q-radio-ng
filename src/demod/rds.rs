@@ -56,6 +56,23 @@ const AF_EXPIRY_GROUPS: u64 = 2_000;
 /// ODA registrations older than this many RDS groups are considered stale
 /// (about seven minutes at 11.4 groups/s).
 const ODA_EXPIRY_GROUPS: u64 = 5_000;
+/// Largest file the RFT protocol can carry (IEC 62106-2 Annex C).
+pub const RDS2_RFT_MAX_FILE_BYTES: usize = 163_840;
+/// Largest RFT segment address (15 bits), one 5-byte segment each.
+const RDS2_RFT_MAX_SEGMENTS: usize = 1 << 15;
+/// Number of 64-bit words needed to track every possible RFT segment.
+const RDS2_RFT_SEGMENT_WORDS: usize = (RDS2_RFT_MAX_SEGMENTS + 63) / 64;
+/// Inactivity timeout for an incomplete RFT file, in RDS groups.  A full
+/// 163 kB file occupies 32 768 data groups but refreshes this timer on every
+/// group, so the timeout only catches abandoned transfers.
+pub const RDS2_RFT_TIMEOUT_GROUPS: u64 = 5_000;
+/// Inactivity timeout for an incomplete RFT file when a wall clock is
+/// injected.  A full file normally arrives in a few minutes.
+pub const RDS2_RFT_TIMEOUT_MS: u64 = 60_000;
+/// Completed RFT files retained per data-stream before the oldest is dropped.
+pub const RDS2_RFT_MAX_COMPLETED: usize = 8;
+/// Maximum raw opaque bytes accumulated per group type C ODA channel.
+pub const RDS2_ODA_MAX_BYTES: usize = 7 * 16;
 /// AF age in milliseconds used when a wall-clock source is injected.  It
 /// matches the group-count fallback (about three minutes).
 const AF_EXPIRY_MS: u64 = 180_000;
@@ -347,10 +364,31 @@ pub struct Rds2Group {
 }
 
 /// A group type C ODA channel-to-AID assignment (IEC 62106-2, 4.4.3).
+///
+/// Methods 2 to 4 connect several successive channels in one group.  The
+/// four bytes after block 2 are opaque application data (or RFT variant data
+/// on channels 0-15); [`Rds2OdaChannel::application_data`] returns only the
+/// bytes that belong to this channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rds2OdaChannel {
     pub channel: u8,
     pub aid: u16,
+    /// Assignment method 1..=4 from Table 3.
+    pub method: u8,
+    pub data: [u8; 4],
+    pub data_len: u8,
+}
+
+impl Rds2OdaChannel {
+    /// Opaque application bytes supplied with the assignment.
+    pub fn application_data(&self) -> &[u8] {
+        &self.data[..(self.data_len as usize).min(self.data.len())]
+    }
+
+    /// RFT assignment variant (high nibble of byte 1 on channels 0-15 only).
+    pub fn rft_variant(&self) -> Option<u8> {
+        (self.channel < 16 && self.data_len >= 1).then(|| self.data[0] >> 4)
+    }
 }
 
 /// The most recent 7-byte payload seen on a group type C ODA channel.
@@ -360,11 +398,90 @@ pub struct Rds2OdaPayload {
     pub data: [u8; 7],
 }
 
+/// Accumulated opaque group type C ODA channel data for one AID/channel.
+///
+/// The standard defines only seven opaque bytes per group; it defines no
+/// generic length or sequence field.  `sequence` is therefore a
+/// receiver-assigned group counter, and `data` is a bounded concatenation of
+/// the payloads in reception order.  Applications that do define their own
+/// length/sequence fields remain free to interpret the bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rds2OdaChannelState {
+    pub channel: u8,
+    /// AID currently assigned to the channel, if an assignment was seen.
+    pub aid: Option<u16>,
+    /// Number of 7-byte payload groups observed (receiver sequence).
+    pub sequence: u64,
+    /// Total envelope bytes observed, including bytes dropped after `data`
+    /// reached [`RDS2_ODA_MAX_BYTES`].
+    pub bytes: u64,
+    /// Bounded concatenation of received payloads, oldest first.  Unknown
+    /// applications see this as an opaque byte string.
+    pub data: Vec<u8>,
+    /// True once newly received bytes no longer fit in [`Self::data`].
+    pub truncated: bool,
+    pub last_payload: [u8; 7],
+    /// RDS group counter when the channel was last updated.
+    pub last_group: u64,
+}
+
+/// State of one RFT pipe (IEC 62106-2 Annex C).
+///
+/// A pipe carries the file for the ODA channel with the same number.  The
+/// length comes from assignment variant 0, the segment sequence from the
+/// 15-bit address in each RFT data group, and a toggle bit marks a change of
+/// file content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rds2RftPipe {
+    pub pipe: u8,
+    pub file_version: Option<u8>,
+    pub file_id: Option<u8>,
+    /// Declared file length in bytes, when a valid variant 0 was seen.
+    pub file_size: Option<usize>,
+    /// Number of 5-byte RFT segments needed for `file_size`.
+    pub expected_segments: Option<usize>,
+    /// Distinct in-range segments collected for the current pass.
+    pub received_segments: usize,
+    /// Bytes currently buffered for this pipe (never above the protocol
+    /// maximum, [`RDS2_RFT_MAX_FILE_BYTES`]).
+    pub buffered_bytes: usize,
+    pub duplicate_segments: u64,
+    pub out_of_order_segments: u64,
+    pub dropped_segments: u64,
+    pub toggle: Option<bool>,
+    /// Segment address 0 has been seen for the current pass.
+    pub first_segment_seen: bool,
+    /// The final segment implied by `file_size` has been seen.
+    pub last_segment_seen: bool,
+    pub crc_flag: bool,
+    /// CRC mode from assignment variant 1 (0..=7).
+    pub crc_mode: Option<u8>,
+    /// Number of chunk CRC values received in variant 1.
+    pub crc_chunks: usize,
+    pub last_group: u64,
+}
+
+/// One completed RFT file payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rds2RftFile {
+    pub pipe: u8,
+    pub file_version: Option<u8>,
+    pub file_id: Option<u8>,
+    pub length: usize,
+    /// Reassembled application payload bytes, exactly `length` long.
+    pub data: Vec<u8>,
+    pub crc_flag: bool,
+    /// CRC result when the file declared a CRC and the needed chunk CRCs
+    /// were received; `None` when the CRC cannot yet be checked.
+    pub crc_ok: Option<bool>,
+}
+
 /// RDS2 group type C state for one upper data-stream.
 ///
-/// Only the type C container is decoded here.  Tunnelled legacy groups are
-/// handed to the normal RDS feature decoders; RFT file reassembly and
-/// application-specific group type C ODA semantics are left to callers.
+/// Tunnelled legacy groups are handed to the normal RDS feature decoders.
+/// Group type C ODA channel payloads and RFT files are accumulated here;
+/// application-specific interpretation is left to callers, except for the
+/// standard RFT file metadata/sequence/CRC fields exposed above.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rds2Data {
     /// Most recent group type C container.
@@ -373,6 +490,15 @@ pub struct Rds2Data {
     pub oda_channels: Vec<Rds2OdaChannel>,
     /// Most recent payload per group type C ODA channel.
     pub oda_payloads: Vec<Rds2OdaPayload>,
+    /// Accumulated opaque payload state per ODA channel and AID.
+    pub oda_states: Vec<Rds2OdaChannelState>,
+    /// Active/incomplete RFT pipe state.
+    pub rft_pipes: Vec<Rds2RftPipe>,
+    /// Completed RFT file payloads, oldest first, bounded by
+    /// [`RDS2_RFT_MAX_COMPLETED`].
+    pub rft_files: Vec<Rds2RftFile>,
+    /// Incomplete RFT files dropped after the inactivity timeout.
+    pub rft_expired: u64,
 }
 
 impl Rds2Data {
@@ -389,6 +515,23 @@ impl Rds2Data {
         self.oda_payloads
             .iter()
             .find(|entry| entry.channel == channel)
+    }
+
+    /// Accumulated opaque state for a group type C ODA channel.
+    pub fn channel_state(&self, channel: u8) -> Option<&Rds2OdaChannelState> {
+        self.oda_states
+            .iter()
+            .find(|entry| entry.channel == channel)
+    }
+
+    /// State of an incomplete RFT pipe.
+    pub fn rft_pipe(&self, pipe: u8) -> Option<&Rds2RftPipe> {
+        self.rft_pipes.iter().find(|entry| entry.pipe == pipe)
+    }
+
+    /// Most recently completed file on an RFT pipe.
+    pub fn completed_rft_file(&self, pipe: u8) -> Option<&Rds2RftFile> {
+        self.rft_files.iter().rev().find(|entry| entry.pipe == pipe)
     }
 }
 
@@ -2557,6 +2700,378 @@ struct TmcPending {
     groups: Vec<(u8, u32)>,
 }
 
+/// In-progress reassembly for one RFT pipe.  All variable storage is capped
+/// by the protocol limits, so a hostile or broken stream cannot make the
+/// decoder grow without bound.
+struct RftSession {
+    pipe: u8,
+    file_version: Option<u8>,
+    file_id: Option<u8>,
+    file_size: Option<usize>,
+    metadata_seen: bool,
+    metadata_group: u64,
+    /// Toggle changed but no fresh variant 0 has confirmed the new file yet.
+    metadata_stale: bool,
+    crc_flag: bool,
+    crc_mode: Option<u8>,
+    crc_chunks: HashMap<u16, u16>,
+    toggle: Option<bool>,
+    data: Vec<u8>,
+    received: Vec<u64>,
+    received_segments: usize,
+    contiguous: usize,
+    duplicate_segments: u64,
+    out_of_order_segments: u64,
+    dropped_segments: u64,
+    first_segment_seen: bool,
+    last_segment_seen: bool,
+    last_group: u64,
+    last_ms: Option<u64>,
+}
+
+impl RftSession {
+    fn new(pipe: u8, group: u64, now_ms: Option<u64>) -> Self {
+        Self {
+            pipe,
+            file_version: None,
+            file_id: None,
+            file_size: None,
+            metadata_seen: false,
+            metadata_group: 0,
+            metadata_stale: false,
+            crc_flag: false,
+            crc_mode: None,
+            crc_chunks: HashMap::new(),
+            toggle: None,
+            data: Vec::new(),
+            received: Vec::new(),
+            received_segments: 0,
+            contiguous: 0,
+            duplicate_segments: 0,
+            out_of_order_segments: 0,
+            dropped_segments: 0,
+            first_segment_seen: false,
+            last_segment_seen: false,
+            last_group: group,
+            last_ms: now_ms,
+        }
+    }
+
+    fn expected_segments(&self) -> Option<usize> {
+        self.file_size.map(|size| (size + 4) / 5)
+    }
+
+    fn ensure_segment_map(&mut self) {
+        if self.received.is_empty() {
+            self.received = vec![0; RDS2_RFT_SEGMENT_WORDS];
+        }
+    }
+
+    fn segment_seen(&self, segment: usize) -> bool {
+        self.received
+            .get(segment / 64)
+            .map(|word| word & (1u64 << (segment % 64)) != 0)
+            .unwrap_or(false)
+    }
+
+    fn set_segment(&mut self, segment: usize) {
+        self.received[segment / 64] |= 1u64 << (segment % 64);
+    }
+
+    /// Drop the accumulated bytes and per-pass counters but keep the file
+    /// metadata, so a repeated transmission of the same file can complete
+    /// again.  A completed or timed-out pass does not leak its buffer.
+    fn clear_accumulation(&mut self) {
+        self.data.clear();
+        self.received.clear();
+        self.received_segments = 0;
+        self.contiguous = 0;
+        self.duplicate_segments = 0;
+        self.out_of_order_segments = 0;
+        self.dropped_segments = 0;
+        self.first_segment_seen = false;
+        self.last_segment_seen = false;
+        self.crc_mode = None;
+        self.crc_chunks.clear();
+    }
+
+    fn reset_for_toggle(&mut self, toggle: bool) {
+        // A variant 0 received after the previous data group belongs to the
+        // new file, so its size can be trusted.  An older variant 0 refers to
+        // the file that just ended.
+        let fresh_metadata = self.metadata_seen && self.metadata_group >= self.last_group;
+        let had_metadata = self.metadata_seen;
+        self.clear_accumulation();
+        // The new file may have a different size; do not complete it against
+        // an old file's length until a fresh variant 0 confirms the size.
+        self.metadata_stale = had_metadata && !fresh_metadata;
+        self.toggle = Some(toggle);
+    }
+
+    fn apply_variant0(
+        &mut self,
+        version: u8,
+        file_id: u8,
+        file_size: u32,
+        crc_flag: bool,
+        group: u64,
+        now_ms: Option<u64>,
+    ) {
+        let size = file_size as usize;
+        if size > RDS2_RFT_MAX_FILE_BYTES {
+            // The protocol cannot describe a larger file.  Keep the pipe
+            // state but never allocate or complete it from an invalid size.
+            self.clear_accumulation();
+            self.metadata_seen = false;
+            self.metadata_group = group;
+            self.metadata_stale = false;
+            self.file_version = None;
+            self.file_id = None;
+            self.file_size = None;
+            self.crc_flag = false;
+            self.last_group = group;
+            self.last_ms = now_ms;
+            return;
+        }
+
+        let changed = self.metadata_seen
+            && (self.file_version != Some(version)
+                || self.file_id != Some(file_id)
+                || self.file_size != Some(size)
+                || self.crc_flag != crc_flag);
+        if changed {
+            self.clear_accumulation();
+        }
+        self.file_version = Some(version);
+        self.file_id = Some(file_id);
+        self.file_size = Some(size);
+        self.crc_flag = crc_flag;
+        self.metadata_seen = true;
+        self.metadata_group = group;
+        // A repeated variant 0 confirms the current file after a toggle.
+        self.metadata_stale = false;
+        self.last_group = group;
+        self.last_ms = now_ms;
+
+        // A pre-metadata segment may already have filled the maximum buffer;
+        // trim it to the declared size and recount what still applies.
+        if self.data.len() > size {
+            self.data.truncate(size);
+        }
+        let expected = self.expected_segments().unwrap_or(0);
+        self.recount_received(expected);
+    }
+
+    fn apply_variant1(&mut self, crc_mode: u8, chunk_address: u16, crc: u16) {
+        self.crc_mode = Some(crc_mode);
+        self.crc_chunks.insert(chunk_address, crc);
+    }
+
+    fn recount_received(&mut self, expected: usize) {
+        let mut count = 0;
+        let mut contiguous = 0;
+        let mut found_gap = false;
+        for segment in 0..expected {
+            if self.segment_seen(segment) {
+                count += 1;
+                if !found_gap {
+                    contiguous += 1;
+                }
+            } else {
+                found_gap = true;
+            }
+        }
+        // Segments beyond a newly declared smaller length no longer count.
+        if !self.received.is_empty() && expected < RDS2_RFT_MAX_SEGMENTS {
+            let first_excluded_word = expected / 64;
+            let keep_mask = if expected % 64 == 0 {
+                0
+            } else {
+                (1u64 << (expected % 64)) - 1
+            };
+            for word in self.received.iter_mut().skip(first_excluded_word + 1) {
+                *word = 0;
+            }
+            if let Some(word) = self.received.get_mut(first_excluded_word) {
+                *word &= keep_mask;
+            }
+        }
+        self.received_segments = count;
+        self.contiguous = contiguous;
+        self.first_segment_seen = expected > 0 && self.segment_seen(0);
+        self.last_segment_seen = expected > 0 && self.segment_seen(expected - 1);
+    }
+
+    fn receive_segment(
+        &mut self,
+        toggle: bool,
+        segment_address: u16,
+        bytes: [u8; 5],
+        group: u64,
+        now_ms: Option<u64>,
+    ) {
+        match self.toggle {
+            Some(previous) if previous != toggle => self.reset_for_toggle(toggle),
+            None => self.toggle = Some(toggle),
+            _ => {}
+        }
+        self.last_group = group;
+        self.last_ms = now_ms;
+
+        let segment = segment_address as usize;
+        if segment >= RDS2_RFT_MAX_SEGMENTS {
+            self.dropped_segments = self.dropped_segments.saturating_add(1);
+            return;
+        }
+        if let Some(expected) = self.expected_segments() {
+            if segment >= expected {
+                self.dropped_segments = self.dropped_segments.saturating_add(1);
+                return;
+            }
+        }
+
+        self.ensure_segment_map();
+        if self.segment_seen(segment) {
+            self.duplicate_segments = self.duplicate_segments.saturating_add(1);
+            return;
+        }
+        if segment > self.contiguous {
+            self.out_of_order_segments = self.out_of_order_segments.saturating_add(1);
+        }
+
+        let capacity = self
+            .file_size
+            .unwrap_or(RDS2_RFT_MAX_FILE_BYTES)
+            .min(RDS2_RFT_MAX_FILE_BYTES);
+        let end = ((segment + 1) * 5).min(capacity);
+        if self.data.len() < end {
+            self.data.resize(end, 0);
+        }
+        let start = segment * 5;
+        if start < end {
+            self.data[start..end].copy_from_slice(&bytes[..end - start]);
+        }
+        self.set_segment(segment);
+        self.received_segments = self.received_segments.saturating_add(1);
+        if segment == 0 {
+            self.first_segment_seen = true;
+        }
+        if self.expected_segments() == Some(segment + 1) {
+            self.last_segment_seen = true;
+        }
+        while self.contiguous < RDS2_RFT_MAX_SEGMENTS && self.segment_seen(self.contiguous) {
+            self.contiguous += 1;
+        }
+    }
+
+    fn complete(&mut self) -> Option<(Vec<u8>, Option<bool>)> {
+        if !self.metadata_seen || self.metadata_stale {
+            return None;
+        }
+        let size = self.file_size?;
+        let expected = self.expected_segments()?;
+        if size == 0 || expected == 0 || self.received_segments < expected {
+            return None;
+        }
+        if self.data.len() < size {
+            return None;
+        }
+        let data = self.data[..size].to_vec();
+        let crc_ok = rft_crc_status(self.crc_flag, self.crc_mode, &self.crc_chunks, &data);
+        Some((data, crc_ok))
+    }
+
+    fn summary(&self) -> Rds2RftPipe {
+        Rds2RftPipe {
+            pipe: self.pipe,
+            file_version: self.file_version,
+            file_id: self.file_id,
+            file_size: self.file_size,
+            expected_segments: self.expected_segments(),
+            received_segments: self.received_segments,
+            buffered_bytes: self.data.len(),
+            duplicate_segments: self.duplicate_segments,
+            out_of_order_segments: self.out_of_order_segments,
+            dropped_segments: self.dropped_segments,
+            toggle: self.toggle,
+            first_segment_seen: self.first_segment_seen,
+            last_segment_seen: self.last_segment_seen,
+            crc_flag: self.crc_flag,
+            crc_mode: self.crc_mode,
+            crc_chunks: self.crc_chunks.len(),
+            last_group: self.last_group,
+        }
+    }
+}
+
+/// CRC-16/CCITT used by the RFT protocol (IEC 62106-2 Annex D).
+fn rft_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0xffffu16;
+    for &byte in data {
+        crc = (crc >> 8) | (crc << 8);
+        crc ^= byte as u16;
+        crc ^= (crc & 0x00ff) >> 4;
+        crc ^= (crc << 8) << 4;
+        crc ^= ((crc & 0x00ff) << 4) << 1;
+    }
+    crc ^ 0xffff
+}
+
+/// Return `Some(true/false)` when enough CRCs were received to judge the
+/// file, or `None` when the required chunk CRCs are still missing.
+fn rft_crc_status(
+    crc_flag: bool,
+    crc_mode: Option<u8>,
+    crcs: &HashMap<u16, u16>,
+    data: &[u8],
+) -> Option<bool> {
+    if !crc_flag {
+        return None;
+    }
+    let mode = crc_mode?;
+    if mode == 0 {
+        return crcs.get(&0).map(|&expected| rft_crc16(data) == expected);
+    }
+    let actual = if mode == 7 {
+        if data.len() <= 40_960 {
+            1
+        } else if data.len() <= 81_920 {
+            2
+        } else {
+            3
+        }
+    } else {
+        mode
+    };
+    let groups = match actual {
+        1 => 16,
+        2 => 32,
+        3 => 64,
+        4 => 128,
+        5 => 256,
+        _ => return None,
+    };
+    let chunk_len = groups * 5;
+    let expected_chunks = data.len().div_ceil(chunk_len);
+    if expected_chunks == 0 {
+        return None;
+    }
+    let mut all = true;
+    for address in 0..expected_chunks {
+        let Some(&expected) = crcs.get(&(address as u16)) else {
+            // Completeness of the CRC set is unknown until every chunk CRC
+            // has been received.
+            return None;
+        };
+        let start = address * chunk_len;
+        let end = (start + chunk_len).min(data.len());
+        if rft_crc16(&data[start..end]) != expected {
+            all = false;
+        }
+    }
+    Some(all)
+}
+
 struct Pipeline {
     acc: f64,
     phase: f64,
@@ -2597,6 +3112,8 @@ struct Pipeline {
     now_ms: Option<u64>,
     /// Open TMC multi-group message, if a first group has been seen.
     tmc_pending: Option<TmcPending>,
+    /// In-progress RFT files keyed by pipe number (0..15).
+    rft_sessions: HashMap<u8, RftSession>,
     /// Raw service-provider-name bytes from TMC tuning variants 4 and 5.
     tmc_spn_buf: [u8; 8],
     tmc_spn_mask: u8,
@@ -2649,6 +3166,7 @@ impl Pipeline {
             af_seen_ms: HashMap::new(),
             now_ms: None,
             tmc_pending: None,
+            rft_sessions: HashMap::new(),
             tmc_spn_buf: [b' '; 8],
             tmc_spn_mask: 0,
             missing_pi: 0,
@@ -2722,6 +3240,11 @@ impl Pipeline {
         self.data.rds2.last_group = None;
         self.data.rds2.oda_channels.clear();
         self.data.rds2.oda_payloads.clear();
+        self.data.rds2.oda_states.clear();
+        self.data.rds2.rft_pipes.clear();
+        self.data.rds2.rft_files.clear();
+        self.data.rds2.rft_expired = 0;
+        self.rft_sessions.clear();
         self.tmc_pending = None;
         self.tmc_spn_buf = [b' '; 8];
         self.tmc_spn_mask = 0;
@@ -2808,6 +3331,39 @@ impl Pipeline {
     fn prune_stale(&mut self) {
         self.prune_af();
         self.prune_oda();
+        self.prune_rft();
+    }
+
+    /// Drop incomplete RFT files that have seen no data for too long.  The
+    /// file metadata is kept only while its pipe is active; completed files
+    /// already live in the bounded [`Rds2Data::rft_files`] history.
+    fn prune_rft(&mut self) {
+        let group = self.group_count;
+        let now = self.now_ms;
+        let expired: Vec<u8> = self
+            .rft_sessions
+            .iter()
+            .filter(|(_, session)| match (now, session.last_ms) {
+                (Some(now), Some(at)) => now.saturating_sub(at) >= RDS2_RFT_TIMEOUT_MS,
+                _ => group.saturating_sub(session.last_group) >= RDS2_RFT_TIMEOUT_GROUPS,
+            })
+            .map(|(&pipe, _)| pipe)
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for pipe in &expired {
+            self.rft_sessions.remove(pipe);
+        }
+        self.data
+            .rds2
+            .rft_pipes
+            .retain(|entry| !expired.contains(&entry.pipe));
+        self.data.rds2.rft_expired = self
+            .data
+            .rds2
+            .rft_expired
+            .saturating_add(expired.len() as u64);
     }
 
     fn clear_af(&mut self) {
@@ -3001,9 +3557,110 @@ impl Pipeline {
                     self.record_rds2_oda_payload(channel, payload);
                 }
             }
-            // RFT file reassembly and vendor group type C ODAs are outside
-            // this decoder; the container and payload remain exposed.
-            Rds2Function::Rft { .. } | Rds2Function::Reserved => {}
+            Rds2Function::Rft { pipe } => {
+                if let Some(payload) = payload {
+                    self.parse_rds2_rft(pipe, &payload);
+                }
+            }
+            Rds2Function::Reserved => {}
+        }
+    }
+
+    /// Parse one RFT data group (IEC 62106-2 Annex C.2).  Payload byte 0
+    /// carries the toggle bit and the top seven bits of the 15-bit segment
+    /// address; byte 1 carries the low eight address bits; the remaining
+    /// five bytes are file data.
+    fn parse_rds2_rft(&mut self, pipe: u8, payload: &[u8; 7]) {
+        let toggle = payload[0] & 0x80 != 0;
+        let segment_address = (((payload[0] & 0x7f) as u16) << 8) | payload[1] as u16;
+        let bytes = [payload[2], payload[3], payload[4], payload[5], payload[6]];
+        self.with_rft_session(pipe, |session| {
+            session.receive_segment(toggle, segment_address, bytes, 0, None);
+        });
+    }
+
+    /// Apply the file metadata or CRC carried by a method-1 assignment group
+    /// on an RFT channel (IEC 62106-2 Annex C.1).
+    fn apply_rds2_rft_assignment(&mut self, pipe: u8, data: &[u8; 4]) {
+        if pipe >= 16 {
+            return;
+        }
+        let group = self.group_count;
+        let now_ms = self.now_ms;
+        let variant = data[0] >> 4;
+        match variant {
+            0 => {
+                let crc_flag = data[0] & 0x08 != 0;
+                let version = data[0] & 0x07;
+                let file_id = data[1] >> 2;
+                let file_size =
+                    (((data[1] & 0x03) as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32;
+                self.with_rft_session(pipe, |session| {
+                    session.apply_variant0(version, file_id, file_size, crc_flag, group, now_ms);
+                });
+            }
+            1 => {
+                let crc_mode = (data[0] >> 1) & 0x07;
+                let chunk_address = (((data[0] & 0x01) as u16) << 8) | data[1] as u16;
+                let crc = ((data[2] as u16) << 8) | data[3] as u16;
+                self.with_rft_session(pipe, |session| {
+                    session.apply_variant1(crc_mode, chunk_address, crc);
+                });
+            }
+            // Variants 2..15 are opaque application data.  They remain
+            // visible through the channel assignment, untouched.
+            _ => {}
+        }
+    }
+
+    fn with_rft_session<F>(&mut self, pipe: u8, update: F)
+    where
+        F: FnOnce(&mut RftSession),
+    {
+        let group = self.group_count;
+        let now_ms = self.now_ms;
+        let (completed, summary) = {
+            let session = self
+                .rft_sessions
+                .entry(pipe)
+                .or_insert_with(|| RftSession::new(pipe, group, now_ms));
+            update(session);
+            session.last_group = group;
+            session.last_ms = now_ms;
+            let completed = session.complete().map(|(data, crc_ok)| Rds2RftFile {
+                pipe,
+                file_version: session.file_version,
+                file_id: session.file_id,
+                length: data.len(),
+                data,
+                crc_flag: session.crc_flag,
+                crc_ok,
+            });
+            if completed.is_some() {
+                // Keep the metadata and toggle so a repeated transmission can
+                // be collected and emitted again, but release the file buffer.
+                session.clear_accumulation();
+            }
+            (completed, session.summary())
+        };
+
+        if let Some(file) = completed {
+            if self.data.rds2.rft_files.len() >= RDS2_RFT_MAX_COMPLETED {
+                self.data.rds2.rft_files.remove(0);
+            }
+            self.data.rds2.rft_files.push(file);
+        }
+        if let Some(entry) = self
+            .data
+            .rds2
+            .rft_pipes
+            .iter_mut()
+            .find(|entry| entry.pipe == pipe)
+        {
+            *entry = summary;
+        } else {
+            self.data.rds2.rft_pipes.push(summary);
+            self.data.rds2.rft_pipes.sort_by_key(|entry| entry.pipe);
         }
     }
 
@@ -3012,37 +3669,44 @@ impl Pipeline {
     /// and six-bit first channel; the remaining bytes hold AIDs and any
     /// application data.
     fn parse_rds2_channel_assignment(&mut self, payload: &[u8; 7]) {
-        let method = payload[0] >> 6;
+        let method = (payload[0] >> 6) + 1;
         let first = payload[0] & 0x3f;
         let aid = |offset: usize| u16::from_be_bytes([payload[offset], payload[offset + 1]]);
         match method {
-            0 => self.record_rds2_oda_channel(first, aid(1)),
             1 => {
-                self.record_rds2_oda_channel(first, aid(1));
-                if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
-                    self.record_rds2_oda_channel(channel, aid(5));
-                }
+                let data = [payload[3], payload[4], payload[5], payload[6]];
+                self.record_rds2_oda_channel(first, aid(1), method, &data);
+                self.apply_rds2_rft_assignment(first, &data);
             }
             2 => {
-                self.record_rds2_oda_channel(first, aid(1));
+                self.record_rds2_oda_channel(first, aid(1), method, &payload[3..5]);
                 if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
-                    self.record_rds2_oda_channel(channel, aid(3));
+                    self.record_rds2_oda_channel(channel, aid(5), method, &[]);
                 }
             }
             3 => {
-                self.record_rds2_oda_channel(first, aid(1));
+                self.record_rds2_oda_channel(first, aid(1), method, &[]);
                 if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
-                    self.record_rds2_oda_channel(channel, aid(3));
+                    self.record_rds2_oda_channel(channel, aid(3), method, &payload[5..7]);
+                }
+            }
+            4 => {
+                self.record_rds2_oda_channel(first, aid(1), method, &[]);
+                if let Some(channel) = first.checked_add(1).filter(|ch| *ch < 64) {
+                    self.record_rds2_oda_channel(channel, aid(3), method, &[]);
                 }
                 if let Some(channel) = first.checked_add(2).filter(|ch| *ch < 64) {
-                    self.record_rds2_oda_channel(channel, aid(5));
+                    self.record_rds2_oda_channel(channel, aid(5), method, &[]);
                 }
             }
             _ => unreachable!("method is two bits"),
         }
     }
 
-    fn record_rds2_oda_channel(&mut self, channel: u8, aid: u16) {
+    fn record_rds2_oda_channel(&mut self, channel: u8, aid: u16, method: u8, data: &[u8]) {
+        let mut bytes = [0u8; 4];
+        let len = data.len().min(bytes.len());
+        bytes[..len].copy_from_slice(&data[..len]);
         if let Some(entry) = self
             .data
             .rds2
@@ -3050,17 +3714,60 @@ impl Pipeline {
             .iter_mut()
             .find(|entry| entry.channel == channel)
         {
+            let aid_changed = entry.aid != aid;
             entry.aid = aid;
+            entry.method = method;
+            entry.data = bytes;
+            entry.data_len = len as u8;
+            if aid_changed {
+                self.reset_rds2_oda_state(channel, Some(aid));
+            }
         } else {
-            self.data
-                .rds2
-                .oda_channels
-                .push(Rds2OdaChannel { channel, aid });
+            self.data.rds2.oda_channels.push(Rds2OdaChannel {
+                channel,
+                aid,
+                method,
+                data: bytes,
+                data_len: len as u8,
+            });
             self.data
                 .rds2
                 .oda_channels
                 .sort_by_key(|entry| entry.channel);
+            self.reset_rds2_oda_state(channel, Some(aid));
         }
+    }
+
+    /// Start a fresh accumulation if a channel moves to another AID, or if no
+    /// state exists yet.  Repeating an assignment for the same AID keeps the
+    /// opaque payload history.
+    fn reset_rds2_oda_state(&mut self, channel: u8, aid: Option<u16>) {
+        if let Some(state) = self
+            .data
+            .rds2
+            .oda_states
+            .iter_mut()
+            .find(|entry| entry.channel == channel)
+        {
+            if state.aid.is_none() {
+                // Payloads seen before the assignment belong to this channel
+                // and can now be labelled with the AID.
+                state.aid = aid;
+            } else if state.aid != aid {
+                *state = Rds2OdaChannelState {
+                    channel,
+                    aid,
+                    ..Rds2OdaChannelState::default()
+                };
+            }
+            return;
+        }
+        self.data.rds2.oda_states.push(Rds2OdaChannelState {
+            channel,
+            aid,
+            ..Rds2OdaChannelState::default()
+        });
+        self.data.rds2.oda_states.sort_by_key(|entry| entry.channel);
     }
 
     fn record_rds2_oda_payload(&mut self, channel: u8, data: [u8; 7]) {
@@ -3081,6 +3788,43 @@ impl Pipeline {
                 .rds2
                 .oda_payloads
                 .sort_by_key(|entry| entry.channel);
+        }
+
+        let aid = self.data.rds2.channel_aid(channel);
+        if let Some(state) = self
+            .data
+            .rds2
+            .oda_states
+            .iter_mut()
+            .find(|entry| entry.channel == channel)
+        {
+            if state.aid.is_none() {
+                state.aid = aid;
+            }
+            state.sequence = state.sequence.saturating_add(1);
+            state.bytes = state.bytes.saturating_add(7);
+            state.last_payload = data;
+            state.last_group = self.group_count;
+            if state.data.len() + 7 <= RDS2_ODA_MAX_BYTES {
+                state.data.extend_from_slice(&data);
+            } else {
+                state.truncated = true;
+            }
+        } else {
+            let mut state = Rds2OdaChannelState {
+                channel,
+                aid,
+                sequence: 1,
+                bytes: 7,
+                last_payload: data,
+                last_group: self.group_count,
+                ..Rds2OdaChannelState::default()
+            };
+            if state.data.len() + 7 <= RDS2_ODA_MAX_BYTES {
+                state.data.extend_from_slice(&data);
+            }
+            self.data.rds2.oda_states.push(state);
+            self.data.rds2.oda_states.sort_by_key(|entry| entry.channel);
         }
     }
 
@@ -4337,6 +5081,76 @@ mod tests {
             (((payload[3] as u16) << 8) | payload[4] as u16, Offset::C),
             (((payload[5] as u16) << 8) | payload[6] as u16, Offset::D),
         ]
+    }
+
+    /// Method-1 channel assignment with four application/RFT variant bytes.
+    fn rft_assignment_group(channel: u8, aid: u16, data: [u8; 4]) -> Vec<(u16, Offset)> {
+        type_c_group(
+            0x80,
+            [
+                channel,
+                (aid >> 8) as u8,
+                aid as u8,
+                data[0],
+                data[1],
+                data[2],
+                data[3],
+            ],
+        )
+    }
+
+    fn rft_variant0(
+        channel: u8,
+        aid: u16,
+        version: u8,
+        file_id: u8,
+        size: u32,
+        crc: bool,
+    ) -> Vec<(u16, Offset)> {
+        let data = [
+            ((crc as u8) << 3) | (version & 0x07),
+            ((file_id & 0x3f) << 2) | ((size >> 16) as u8 & 0x03),
+            (size >> 8) as u8,
+            size as u8,
+        ];
+        rft_assignment_group(channel, aid, data)
+    }
+
+    fn rft_variant1(
+        channel: u8,
+        aid: u16,
+        crc_mode: u8,
+        chunk_address: u16,
+        crc: u16,
+    ) -> Vec<(u16, Offset)> {
+        let data = [
+            (1 << 4) | ((crc_mode & 0x07) << 1) | ((chunk_address >> 8) as u8 & 0x01),
+            chunk_address as u8,
+            (crc >> 8) as u8,
+            crc as u8,
+        ];
+        rft_assignment_group(channel, aid, data)
+    }
+
+    fn rft_data_group(pipe: u8, toggle: bool, segment: u16, bytes: [u8; 5]) -> Vec<(u16, Offset)> {
+        let payload = [
+            ((toggle as u8) << 7) | ((segment >> 8) as u8 & 0x7f),
+            segment as u8,
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3],
+            bytes[4],
+        ];
+        type_c_group(0x20 | (pipe & 0x0f), payload)
+    }
+
+    fn rft_segment(data: &[u8], segment: usize) -> [u8; 5] {
+        let mut bytes = [0u8; 5];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = data.get(segment * 5 + i).copied().unwrap_or(0);
+        }
+        bytes
     }
 
     fn feed_rds2_group(pipeline: &mut Pipeline, blocks: &[(u16, Offset)]) -> Vec<[Option<u16>; 4]> {
@@ -5666,6 +6480,292 @@ mod tests {
         assert_eq!(
             pipeline.data.rds2.last_group.expect("container").function,
             Rds2Function::LegacyTunnel
+        );
+    }
+
+    #[test]
+    fn rds2_rft_reassembles_multi_container_file() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data1);
+        let payload: &[u8] = b"hello world!";
+        let size = payload.len() as u32;
+        feed_rds2_group(&mut pipeline, &rft_variant0(0, 0x1234, 2, 7, size, false));
+        let pipe = pipeline.data.rds2.rft_pipe(0).expect("RFT pipe");
+        assert_eq!(pipe.file_size, Some(payload.len()));
+        assert_eq!(pipe.expected_segments, Some(3));
+        assert_eq!(pipe.file_version, Some(2));
+        assert_eq!(pipe.file_id, Some(7));
+
+        for segment in 0..3 {
+            feed_rds2_group(
+                &mut pipeline,
+                &rft_data_group(0, false, segment as u16, rft_segment(payload, segment)),
+            );
+        }
+
+        let data = &pipeline.data.rds2;
+        assert_eq!(data.rft_files.len(), 1);
+        let file = &data.rft_files[0];
+        assert_eq!(file.pipe, 0);
+        assert_eq!(file.length, payload.len());
+        assert_eq!(file.data, payload);
+        assert_eq!(file.file_version, Some(2));
+        assert_eq!(file.file_id, Some(7));
+        assert!(!file.crc_flag);
+        assert_eq!(file.crc_ok, None);
+        // The completed pass released its buffer but kept the metadata for a
+        // repeated transmission.
+        let pipe = data.rft_pipe(0).expect("RFT pipe");
+        assert_eq!(pipe.received_segments, 0);
+        assert_eq!(pipe.buffered_bytes, 0);
+
+        // Repeating the metadata for new content and toggling the RFT bit
+        // starts another pass that can complete immediately.
+        let next: &[u8] = b"HELLO WORLD!";
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_variant0(0, 0x1234, 2, 7, next.len() as u32, false),
+        );
+        for segment in 0..3u16 {
+            feed_rds2_group(
+                &mut pipeline,
+                &rft_data_group(0, true, segment, rft_segment(next, segment as usize)),
+            );
+        }
+        assert_eq!(pipeline.data.rds2.rft_files.len(), 2);
+        assert_eq!(pipeline.data.rds2.rft_files[1].data, next);
+    }
+
+    #[test]
+    fn rds2_rft_handles_missing_duplicate_and_out_of_order_segments() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data2);
+        let payload = [
+            0x10u8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e,
+        ];
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_variant0(3, 0x2222, 1, 9, payload.len() as u32, false),
+        );
+
+        // Segment 1 before segment 0 is out of order and must not complete.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_data_group(3, false, 1, rft_segment(&payload, 1)),
+        );
+        let pipe = pipeline.data.rds2.rft_pipe(3).expect("RFT pipe");
+        assert_eq!(pipe.received_segments, 1);
+        assert_eq!(pipe.out_of_order_segments, 1);
+        assert!(!pipe.first_segment_seen);
+        assert!(pipeline.data.rds2.rft_files.is_empty());
+
+        // A duplicate changes neither the data nor the progress counter.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_data_group(3, false, 1, rft_segment(&payload, 1)),
+        );
+        let pipe = pipeline.data.rds2.rft_pipe(3).expect("RFT pipe");
+        assert_eq!(pipe.received_segments, 1);
+        assert_eq!(pipe.duplicate_segments, 1);
+        assert!(!pipe.last_segment_seen);
+        assert!(pipeline.data.rds2.rft_files.is_empty());
+
+        // Segment 0 fills the hole but the final segment is still missing.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_data_group(3, false, 0, rft_segment(&payload, 0)),
+        );
+        let pipe = pipeline.data.rds2.rft_pipe(3).expect("RFT pipe");
+        assert_eq!(pipe.received_segments, 2);
+        assert!(pipe.first_segment_seen);
+        assert!(!pipe.last_segment_seen);
+        assert!(pipeline.data.rds2.rft_files.is_empty());
+
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_data_group(3, false, 2, rft_segment(&payload, 2)),
+        );
+        let data = &pipeline.data.rds2;
+        assert_eq!(data.rft_files.len(), 1);
+        assert_eq!(data.rft_files[0].data, payload);
+    }
+
+    #[test]
+    fn rds2_rft_times_out_incomplete_files() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data1);
+        pipeline.set_now_ms(Some(1_000));
+        feed_rds2_group(&mut pipeline, &rft_variant0(0, 0x1234, 0, 1, 10, false));
+        feed_rds2_group(&mut pipeline, &rft_data_group(0, false, 0, [1, 2, 3, 4, 5]));
+        assert!(pipeline.data.rds2.rft_pipe(0).is_some());
+
+        pipeline.set_now_ms(Some(1_000 + RDS2_RFT_TIMEOUT_MS));
+        // Any group drives the stale-state prune before it is decoded.
+        feed_rds2_group(&mut pipeline, &type_c_group(0x45, [0; 7]));
+        assert_eq!(pipeline.data.rds2.rft_expired, 1);
+        assert!(pipeline.data.rds2.rft_pipe(0).is_none());
+
+        // A late final segment starts a fresh pass without metadata and must
+        // not complete against the old file.
+        feed_rds2_group(&mut pipeline, &rft_data_group(0, false, 1, [6, 7, 8, 9, 0]));
+        assert!(pipeline.data.rds2.rft_files.is_empty());
+        let pipe = pipeline.data.rds2.rft_pipe(0).expect("new pass");
+        assert_eq!(pipe.file_size, None);
+        assert_eq!(pipe.received_segments, 1);
+    }
+
+    #[test]
+    fn rds2_rft_memory_is_bounded_and_history_limited() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data3);
+        // An invalid declared size must not be accepted or allocate a buffer.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_variant0(0, 0x1234, 0, 1, RDS2_RFT_MAX_FILE_BYTES as u32 + 1, false),
+        );
+        let pipe = pipeline.data.rds2.rft_pipe(0).expect("RFT pipe");
+        assert_eq!(pipe.file_size, None);
+        assert_eq!(pipe.expected_segments, None);
+        assert_eq!(pipe.buffered_bytes, 0);
+
+        // The highest legal address is buffered, but never beyond the
+        // protocol's 163 840-byte maximum; out-of-range addresses are dropped.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_data_group(0, false, (RDS2_RFT_MAX_SEGMENTS - 1) as u16, [9; 5]),
+        );
+        let pipe = pipeline.data.rds2.rft_pipe(0).expect("RFT pipe");
+        assert!(pipe.buffered_bytes <= RDS2_RFT_MAX_FILE_BYTES);
+
+        // A valid length bounds the pipe to two segments; a later segment
+        // outside the declared file is dropped rather than extending it.
+        feed_rds2_group(&mut pipeline, &rft_variant0(0, 0x1234, 0, 1, 10, false));
+        feed_rds2_group(&mut pipeline, &rft_data_group(0, false, 2, [9; 5]));
+        let pipe = pipeline.data.rds2.rft_pipe(0).expect("RFT pipe");
+        assert!(pipe.buffered_bytes <= 10);
+        assert_eq!(pipe.dropped_segments, 1);
+        assert!(pipeline.data.rds2.rft_files.is_empty());
+
+        // Completed-file history is capped as well.
+        for _ in 0..RDS2_RFT_MAX_COMPLETED + 3 {
+            feed_rds2_group(&mut pipeline, &rft_variant0(1, 0x3333, 0, 1, 1, false));
+            feed_rds2_group(
+                &mut pipeline,
+                &rft_data_group(1, false, 0, [0xaa, 0, 0, 0, 0]),
+            );
+        }
+        assert_eq!(pipeline.data.rds2.rft_files.len(), RDS2_RFT_MAX_COMPLETED);
+        assert!(pipeline
+            .data
+            .rds2
+            .rft_files
+            .iter()
+            .all(|file| file.pipe == 1 && file.length == 1 && file.data == [0xaa]));
+    }
+
+    #[test]
+    fn rds2_rft_crc_checks_completed_file() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data1);
+        let payload = b"123456789";
+        let crc = rft_crc16(payload);
+        assert_eq!(crc, 0xd64e);
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_variant0(2, 0x4444, 0, 2, payload.len() as u32, true),
+        );
+        feed_rds2_group(&mut pipeline, &rft_variant1(2, 0x4444, 0, 0, crc));
+        for segment in 0..2 {
+            feed_rds2_group(
+                &mut pipeline,
+                &rft_data_group(2, true, segment, rft_segment(payload, segment as usize)),
+            );
+        }
+        let file = &pipeline.data.rds2.rft_files[0];
+        assert_eq!(file.data, payload);
+        assert!(file.crc_flag);
+        assert_eq!(file.crc_ok, Some(true));
+    }
+
+    #[test]
+    fn rds2_oda_channel_state_accumulates_opaque_payloads() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data2);
+        // Method 1 assignment for an unknown application on channel 20.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_assignment_group(20, 0x9999, [0xde, 0xad, 0xbe, 0xef]),
+        );
+        assert_eq!(pipeline.data.rds2.channel_aid(20), Some(0x9999));
+        let assignment = pipeline.data.rds2.oda_channels[0];
+        assert_eq!(assignment.method, 1);
+        assert_eq!(assignment.application_data(), &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(assignment.rft_variant(), None);
+
+        for value in 0..3u8 {
+            feed_rds2_group(&mut pipeline, &type_c_group(0x54, [value; 7]));
+        }
+        let state = pipeline.data.rds2.channel_state(20).expect("channel");
+        assert_eq!(state.aid, Some(0x9999));
+        assert_eq!(state.sequence, 3);
+        assert_eq!(state.bytes, 21);
+        assert_eq!(state.data.len(), 21);
+        assert_eq!(&state.data[..7], &[0; 7]);
+        assert_eq!(&state.data[14..], &[2; 7]);
+        assert!(!state.truncated);
+
+        for _ in 0..32 {
+            feed_rds2_group(&mut pipeline, &type_c_group(0x54, [0x55; 7]));
+        }
+        let state = pipeline.data.rds2.channel_state(20).expect("channel");
+        assert_eq!(state.sequence, 35);
+        assert_eq!(state.bytes, 245);
+        assert_eq!(state.data.len(), RDS2_ODA_MAX_BYTES);
+        assert!(state.truncated);
+
+        // Reassigning the channel to another AID starts a fresh opaque state.
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_assignment_group(20, 0xaaaa, [1, 2, 3, 4]),
+        );
+        let state = pipeline.data.rds2.channel_state(20).expect("channel");
+        assert_eq!(state.aid, Some(0xaaaa));
+        assert_eq!(state.sequence, 0);
+        assert!(state.data.is_empty());
+        feed_rds2_group(&mut pipeline, &type_c_group(0x54, [0x77; 7]));
+        let state = pipeline.data.rds2.channel_state(20).expect("channel");
+        assert_eq!(state.sequence, 1);
+        assert_eq!(state.data, vec![0x77; 7]);
+    }
+
+    #[test]
+    fn rds2_tunnelled_legacy_and_type_c_coexist() {
+        let mut pipeline = Pipeline::for_stream(0.0, false, RdsDataStream::Data2);
+        for segment in 0..4u16 {
+            let ps: &[u8; 8] = b"COEXIST ";
+            let b = (1u16 << 10) | (10u16 << 5) | segment;
+            let d = ((ps[segment as usize * 2] as u16) << 8) | ps[segment as usize * 2 + 1] as u16;
+            feed_rds2_group(
+                &mut pipeline,
+                &[
+                    (0, Offset::A),
+                    (b, Offset::B),
+                    (0, Offset::C),
+                    (d, Offset::D),
+                ],
+            );
+        }
+        feed_rds2_group(
+            &mut pipeline,
+            &rft_assignment_group(5, 0x4bd7, [0, 0, 0, 0]),
+        );
+        feed_rds2_group(&mut pipeline, &type_c_group(0x45, [1, 2, 3, 4, 5, 6, 7]));
+
+        let data = &pipeline.data;
+        assert_eq!(data.stream, RdsDataStream::Data2);
+        assert_eq!(data.ps, "COEXIST");
+        assert_eq!(data.rds2.channel_aid(5), Some(0x4bd7));
+        let state = data.rds2.channel_state(5).expect("channel");
+        assert_eq!(state.sequence, 1);
+        assert_eq!(state.data, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            data.rds2.last_group.expect("container").function,
+            Rds2Function::OdaChannel { channel: 5 }
         );
     }
 

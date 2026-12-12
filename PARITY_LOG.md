@@ -15,7 +15,7 @@ Working rules for this pass:
 | Threaded reader / FFT pool / ring / channel workers | done | `src/pipeline.rs` |
 | Fast-convolution filter, overlap, exact geometry | done | `src/dsp/filter.rs` |
 | Noise estimator, real-input gain, IQ correction hooks | done | `src/dsp/noise.rs`, filter |
-| Linear / FM / WFM / RDS / spectrum demods | mostly | RDS sync correction, 2A/2B, AF/clock/DI/ECC/PTYN; RDS2 type C containers and per-carrier state |
+| Linear / FM / WFM / RDS / spectrum demods | mostly | RDS sync correction, 2A/2B, AF/clock/DI/ECC/PTYN; RDS2 type C containers, RFT reassembly and per-carrier state |
 | WFM stereo pilot, squelch, RDS feed | done | pilot-cubed coherent RDS feed |
 | Spectrum wideband/narrowband, goodchoice/lcm, bytes | yes | windowed raw wideband, sliding-ring narrowband |
 | Status encode/decode, RTCP, SAP, RTP queue | done | `src/status.rs`, `src/pipeline.rs` |
@@ -153,6 +153,25 @@ Working rules for this pass:
   while the service is encrypted.  Tests cover per-carrier state, type C
   containers/tunnelling, channel assignment, EAG-after-clear, stale clearing,
   encrypted-to-clear transitions and ISO 14819-6 round-trip decryption.
+- `2026-12-12` RDS2 RFT and group type C ODA accumulation:
+  type C RFT containers (`FH=0010yyyy`) are now reassembled per pipe.
+  Assignment method 1 variant 0 supplies the file version/ID/size and CRC
+  flag; variant 1 supplies chunk CRC mode/address/CRC.  The RFT data group's
+  toggle bit and 15-bit segment address drive first/last/completeness, with
+  duplicate and out-of-order segment accounting.  Incomplete files expire
+  after 5 000 groups or 60 s of an injected wall clock; buffers are capped at
+  the protocol's 163 840 bytes per pipe, with at most 16 pipes and 8 retained
+  completed files per data-stream.  Completed payloads, metadata and optional
+  CRC verdict are exposed in `Rds2Data::rft_files`/`completed_rft_file`;
+  active state is in `rft_pipes`/`rft_pipe`.  Group type C ODA channels now
+  keep an opaque bounded payload history per AID/channel in `oda_states`
+  (`channel_state`); assignment methods 1-4 retain their application bytes,
+  and a channel reassignment starts fresh state.  Unknown applications are
+  not interpreted.  Tests cover multi-container reassembly, missing /
+  duplicate / out-of-order segments, timeout, bounded memory/history, CRC,
+  ODA accumulation/truncation/reassignment, and tunnelled legacy groups
+  coexisting with type C ODA data.  Per-carrier `RdsData` and the
+  best-carrier `rds_data()` view are unchanged.
 
 - `2026-12-12` WD stream-skew trigger during status-only periods:
   `AudioStream::recv_with_status()` polls the data and status descriptors
@@ -298,7 +317,9 @@ RDS2.  Remaining findings are tracked in HANDOFF.
    location decryption (`tmc-key = ENCID:KEY`) and optional 66.5/71.25/76 kHz
    RDS2 carriers (`rds2 = yes`) are in.  Upper streams decode group type C
    containers (legacy tunnelling, ODA channel payloads and channel-to-AID
-   assignments); RFT file reassembly and application-specific type C ODA
+   assignments); RFT files are reassembled generically (variant-0 length,
+   segment addresses, toggle, CRC, bounded memory/timeout) and ODA channels
+   keep bounded opaque payload histories.  Application-specific type C ODA
    semantics remain with callers.  A standalone `rdsd` remains.
 2. Config/modes: per-channel beam weights and GlobalConfig are parsed.  The
    main complex->complex filter now applies the per-channel weights exactly

@@ -108,6 +108,9 @@ Everything on the wire is intentionally compatible:
    phase-locked RDS2 data-streams.  Upper streams are decoded as group type C
    (tunnelled legacy A/B groups plus group type C ODA containers), and
    `WfmDemod::rds_data_for`/`rds_carriers` expose each carrier independently.
+   RFT pipes are reassembled from variant-0 length and variant-1 CRC metadata
+   with bounded memory and timeout; group type C ODA channels accumulate
+   opaque payloads per AID/channel.
 3. **Vendor drivers.**  RTL-SDR uses `librtlsdr`; HackRF uses `libhackrf`;
    Airspy uses `libairspy` (INT16 IQ); Airspy HF+ uses `libairspyhf`;
    BladeRF uses `libbladeRF`; HydraSDR uses `libhydrasdr`.  ELAD, RX-888,

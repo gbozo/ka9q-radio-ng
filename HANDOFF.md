@@ -124,7 +124,8 @@ src/bin/             radiod, control, monitor, powers, metadump, pcmrecord,
   group is reported without stopping the others.  WAV output remains one
   stream and records the first joined group's latched SSRC.
 - RDS: group sync correction, PS/RT, AF Method A/B, EON, ODA/RT+/TMC subsets,
-  RDS2 group type C containers with per-carrier state, status extension TLVs.
+  RDS2 group type C containers with per-carrier state, generic RFT file
+  reassembly and ODA channel accumulation, status extension TLVs.
 - TMC: 3A LTN is the conditional-access authority; EAG supplies ENCID/LTNBE
   without forcing encryption, and clear-LTN 3A clears stale administration
   data.
@@ -158,12 +159,13 @@ Per-channel C `beam` weights are applied by the main complex->complex filter.
 Spectrum analysis now idles until RBW/bin-count are configured, always windows
 wideband input, uses C's sliding narrowband ring, and handles odd output FFT
 sizes without a one-bin rotation.  RDS2 upper streams now decode group type C
-containers and expose per-carrier state; TMC encryption follows the 3A LTN
-while EAGs only update ENCID/LTNBE.
+containers and expose per-carrier state; RFT pipes reassemble complete files
+from variant-0 length and variant-1 CRC metadata with bounded memory and
+timeout, and ODA channels accumulate opaque 7-byte payloads per AID/channel.
+TMC encryption follows the 3A LTN while EAGs only update ENCID/LTNBE.
 
-Still open: RFT file reassembly/application-specific type C ODA semantics.
-`monitor` mixes all groups but WAV recording selects the first; live priority
-is Linux-only and may be rejected without CAP_SYS_NICE.
+Still open: application-specific type C ODA semantics.  RFT and legacy
+channels are reassembled/accumulated generically.
 
 ## Known accepted gaps
 
@@ -191,10 +193,13 @@ See `PARITY_LOG.md` open items. Highlights:
   TMC ISO 14819-6 location decryption and optional multi-carrier RDS2 are in.
   RDS2 upper streams (66.5/71.25/76 kHz) decode group type C containers:
   tunnelled legacy A/B groups, ODA channel payloads and channel-to-AID
-  assignments.  RFT file reassembly and application-specific type C ODA
-  semantics are not implemented; `WfmDemod::rds_data_for`/`rds_carriers`
-  expose each carrier independently while `rds_data` keeps the best stream
-  for status beacons.
+  assignments.  RFT files are reassembled from the type C RFT containers
+  (pipe/toggle/segment address, variant-0 length and variant-1 CRC) with a
+  163 840-byte cap and inactivity timeout; group type C ODA channels keep a
+  bounded opaque payload history per AID/channel.  Application-specific ODA
+  interpretation is still left to callers.  `WfmDemod::rds_data_for`/
+  `rds_carriers` expose each carrier independently while `rds_data` keeps the
+  best stream for status beacons.
 - Beam weights are used by the two-file `hardware = beam` source and by the
   live two-front-end `hardware = beam-live` source.  The ordinary single-input
   complex->complex filter also applies C's per-channel `beam` weights
