@@ -83,34 +83,19 @@ impl RtlTcpSource {
     }
 
     fn fill(&mut self) -> Result<()> {
-        self.stream.read_exact(&mut self.header)?;
-        if &self.header[0..4] != b"RTL0" {
-            return Err(Error::frontend("rtl_tcp stream lost sync"));
+        // Standard rtl_tcp sends one 12-byte dongle-info header after connect,
+        // then a continuous stream of unsigned 8-bit I/Q bytes with no
+        // per-packet headers.  Read whatever is available and keep leftovers.
+        let mut chunk = [0u8; 65536];
+        let n = self.stream.read(&mut chunk)?;
+        if n == 0 {
+            return Err(Error::frontend("rtl_tcp stream closed"));
         }
-        self.seq = u32::from_be_bytes([
-            self.header[4],
-            self.header[5],
-            self.header[6],
-            self.header[7],
-        ]);
-        let len = u32::from_be_bytes([
-            self.header[8],
-            self.header[9],
-            self.header[10],
-            self.header[11],
-        ]) as usize;
-        if len > 16 * 1024 * 1024 {
-            return Err(Error::frontend("rtl_tcp packet too large"));
-        }
-        let mut payload = vec![0u8; len];
-        self.stream.read_exact(&mut payload)?;
-        // Keep any unread bytes from the previous packet; packet boundaries
-        // are irrelevant because rtl_tcp is a continuous IQ stream.
         if self.pos > 0 {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
-        self.buf.extend_from_slice(&payload);
+        self.buf.extend_from_slice(&chunk[..n]);
         Ok(())
     }
 }
